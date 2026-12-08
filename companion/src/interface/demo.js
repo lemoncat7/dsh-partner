@@ -54,16 +54,17 @@ const preferences = saved.preferences && typeof saved.preferences === 'object' ?
 const cleanText = (value, fallback, max) => typeof value === 'string' ? value.trim().slice(0,max) || fallback : fallback;
 const isReviewPartner = id => id.startsWith('new-review-');
 const partners = [];
-if (Array.isArray(saved.created)) {
-  for (const item of saved.created) {
-    const group = item?.group === 'boy' || item?.group === 'girl' ? 'child' : item?.group;
-    if (!item || typeof item.id !== 'string' || !item.id.startsWith('new-') || !Object.hasOwn(appearances,group)) continue;
-    if (partners.some(partner => partner.id === item.id)) continue;
-    const level = isReviewPartner(item.id) && Number.isInteger(item.reviewLevel) &&
-      item.reviewLevel >= 1 && item.reviewLevel <= 5 ? item.reviewLevel : 1;
-    partners.push({ id: item.id, level, storedPortrait:item.portrait, ...partnerAppearance(group,item),
-      name: cleanText(item.name,'新伙伴',20), role: cleanText(item.role,'',32), bio: cleanText(item.bio,'',180) });
-  }
+function restorePartner(item) {
+  const group = item?.group === 'boy' || item?.group === 'girl' ? 'child' : item?.group;
+  if (!item || typeof item.id !== 'string' || !item.id.startsWith('new-') || !Object.hasOwn(appearances,group)) return;
+  const level = isReviewPartner(item.id) && Number.isInteger(item.reviewLevel) &&
+    item.reviewLevel >= 1 && item.reviewLevel <= 5 ? item.reviewLevel : 1;
+  return {id:item.id,level,version:item.version,storedPortrait:item.portrait,...partnerAppearance(group,item),
+    name:cleanText(item.name,'新伙伴',20),role:cleanText(item.role,'',32),bio:cleanText(item.bio,'',180)};
+}
+for (const item of saved.created || []) {
+  const partner=restorePartner(item);
+  if (partner && !partners.some(p=>p.id===partner.id)) partners.push(partner);
 }
 const oldFirst = partners.findIndex(partner => partner.id === saved.first);
 if (oldFirst > 0) partners.unshift(partners.splice(oldFirst,1)[0]);
@@ -358,8 +359,31 @@ function cycle(direction, focusCard = false) {
   coastTo(target,0,focusCard);
 }
 
-function savePreferences(changes) {
-  window.parent.postMessage({type:'dsh-companions:preferences',id:profilePartner.id,changes},'*');
+function preferenceForm(form, changes, saved) {
+  const status=make('p','delete-status');
+  status.setAttribute('role','alert');
+  status.hidden=true;
+  form.append(status);
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    if (form.inert) return;
+    const partner=profilePartner;
+    const values=changes();
+    form.inert=true;
+    status.hidden=true;
+    try {
+      await portraits.host('preferences',{id:partner.id,changes:values});
+      localEpoch++;
+      const options=currentOptions(partner);
+      for (const [key,value] of Object.entries(values)) {
+        options[key]=key==='corrections' || key==='channels' ? {...options[key],...value}:value;
+      }
+      if (profilePartner===partner && form.isConnected) saved();
+    } catch (error) {
+      status.textContent=error.message;
+      status.hidden=false;
+    } finally { form.inert=false; }
+  };
 }
 
 const memoryKinds = ['全部','共同经历','偏好','约定'];
@@ -615,22 +639,18 @@ function editMemory(memory) {
   field.id = label.htmlFor;
   field.rows = 3;
   field.required = true;
+  field.oninput=()=>field.setCustomValidity(field.value.trim() ? '' : '请输入记忆内容。');
   field.maxLength = 240;
   field.value = memoryText(memory);
   const confirm = make('button','primary','保存修正');
   confirm.type = 'submit';
   form.append(label,field,confirm);
-  form.onsubmit = event => {
-    event.preventDefault();
-    const value = field.value.trim();
-    if (!value) return;
-    (currentOptions().corrections ??= {})[memory.id] = value;
-    savePreferences({corrections:{[memory.id]:value}});
+  preferenceForm(form,()=>({corrections:{[memory.id]:field.value.trim()}}),()=>{
     inspector.close();
     renderCurrentTab();
     document.getElementById('memory-' + memory.id)?.focus();
     get('profile-feedback').textContent = '记忆已修正';
-  };
+  });
   inspectDialog('修正记忆',[
     make('p','inspect-note','修正将用于后续相处，仍可查看原句。'),form,
   ]);
@@ -700,15 +720,12 @@ function channelSettings(type) {
   const button = make('button','primary',existing ? '保存草稿' : '添加配置草稿');
   button.type = 'submit';
   form.append(scopeLabel,scope,modeLabel,mode,button);
-  form.onsubmit = event => {
-    event.preventDefault();
-    (settings.channels ??= {})[type.id] = {scope:scope.value,continuity:mode.value};
-    savePreferences({channels:{[type.id]:settings.channels[type.id]}});
+  preferenceForm(form,()=>({channels:{[type.id]:{scope:scope.value,continuity:mode.value}}}),()=>{
     inspector.close();
     renderCurrentTab();
     document.getElementById('channel-' + type.id)?.focus();
     get('profile-feedback').textContent = type.name + '配置草稿已保存';
-  };
+  });
   inspectDialog(type.name + '渠道',[
     make('p','inspect-note','这里演示绑定范围与会话方式，正式连接会使用 DSH 里已有的账号。'),form,
   ]);
@@ -751,17 +768,14 @@ function openConfiguration() {
   const submit = make('button','primary','保存配置');
   submit.type = 'submit';
   form.append(themeLabel,theme,moodLabel,modeLabel,mode,submit);
-  form.onsubmit = event => {
-    event.preventDefault();
-    options.mood = mood.checked;
-    options.memoryMode = mode.value;
-    options.spaceTheme = theme.value;
+  const initial={mood:mood.checked,memoryMode:mode.value,spaceTheme:theme.value};
+  preferenceForm(form,()=>Object.fromEntries(Object.entries({mood:mood.checked,memoryMode:mode.value,spaceTheme:theme.value})
+    .filter(([key,value])=>initial[key]!==value)),()=>{
     profile.dataset.spaceTheme = spaceThemeFor(partner);
-    savePreferences({mood:options.mood,memoryMode:options.memoryMode,spaceTheme:options.spaceTheme});
     inspector.close();
     renderCurrentTab();
     get('profile-feedback').textContent = '配置已保存';
-  };
+  });
   const features = make('details');
   features.append(make('summary','','扩展能力（预留）'),factGrid([
     ['工具与权限','为这个伙伴接入工具、Skill 和知识库。'],
@@ -799,9 +813,23 @@ function askToDelete(partner) {
   deleteDialog.showModal();
 }
 
+function clearGallery() {
+  selected = undefined;
+  deckPosition = 0;
+  displayedIndex = -1;
+  galleryAppearance = visibleAppearance = undefined;
+  portraitRevision++;
+  numberAnimation?.cancel();
+  galleryPortrait.replaceChildren();
+  galleryView.style.removeProperty('--gallery-accent');
+  cardCurrent.textContent = cardTotal.textContent = selectionStatus.textContent = '';
+  pin.hidden = true;
+}
+
 function removePartner(partner) {
   const index = partners.indexOf(partner);
   if (index < 0) return;
+  localEpoch++;
   partners.splice(index,1);
   releaseUnusedUpload(partner.portrait);
   const card = cardNodes.get(partner);
@@ -816,16 +844,7 @@ function removePartner(partner) {
   if (neighbor) {
     select(neighbor,false);
   } else {
-    selected = undefined;
-    deckPosition = 0;
-    displayedIndex = -1;
-    galleryAppearance = visibleAppearance = undefined;
-    portraitRevision++;
-    numberAnimation?.cancel();
-    galleryPortrait.replaceChildren();
-    galleryView.style.removeProperty('--gallery-accent');
-    cardCurrent.textContent = cardTotal.textContent = selectionStatus.textContent = '';
-    pin.hidden = true;
+    clearGallery();
   }
   deleteDialog.close();
   inspector.close();
@@ -932,12 +951,20 @@ profile.addEventListener('keydown',event => {
     leaveProfile();
   }
 });
-pin.onclick = () => {
-  if (partners[0] === selected) return;
-  partners.unshift(partners.splice(partners.indexOf(selected),1)[0]);
-  select(selected,true);
-  window.parent.postMessage({type:'dsh-companions:pin',id:selected.id},'*');
-  get('feedback').textContent = '已将' + selected.name + '设为第一张';
+pin.onclick = async () => {
+  const partner=selected;
+  if (!partner || partners[0]===partner || pin.disabled) return;
+  pin.disabled=true;
+  try {
+    await portraits.host('pin',{id:partner.id});
+    const index=partners.indexOf(partner);
+    if (index<0) return;
+    localEpoch++;
+    partners.unshift(...partners.splice(index,1));
+    select(partner,true);
+    get('feedback').textContent='已将'+partner.name+'设为第一张';
+  } catch (error) { showSyncError(error.message); }
+  finally { pin.disabled=false; void refreshIfReady(); }
 };
 for (const tab of tabs) tab.onclick = () => chooseTab(tab.getAttribute('aria-controls'));
 get('profile-tabs').addEventListener('keydown',event => {
@@ -983,9 +1010,12 @@ editForm.onsubmit = async event => {
   picker.setSaving(true);
   editForm.inert = true;
   try {
-    await portraits.host('save-partner',{entry:serializePartner(partner),creating:!editTarget,
-      previous:editTarget?.storedPortrait,identity,image:chosen.image});
+    const result=await portraits.host('save-partner',{entry:serializePartner(partner),creating:!editTarget,
+      version:editTarget?.version,identity,image:chosen.image});
+    partner.version=result.version;
+    localEpoch++;
   } catch (error) {
+    invalidateRoster();
     errorBox.textContent = error.message || '卡面未保存，请重试。';
     errorBox.hidden = false;
     return;
@@ -1082,6 +1112,7 @@ function settleDeck(index, focusCard) {
   galleryTicks.style.removeProperty('transform');
   select(partners[wrapIndex(index)],focusCard);
   deck.classList.remove('tracking','dragging','moving');
+  void refreshIfReady();
 }
 
 function stopDeck() {
@@ -1260,3 +1291,73 @@ deck.addEventListener('wheel',event => {
   wheelTurned = true;
   cycle(Math.sign(wheelDistance),document.activeElement?.classList.contains('card'));
 },{passive:false});
+
+
+let dirty=false,refreshing=false,localEpoch=0;
+function showSyncError(message) {
+  get('sync-message').textContent=message;
+  get('sync-error').hidden=false;
+}
+function applySnapshot(state) {
+  const previous=new Map(partners.map(p=>[p.id,p]));
+  for (const key of Object.keys(preferences)) delete preferences[key];
+  Object.assign(preferences,state.preferences);
+  nativeLinks.splice(0,nativeLinks.length,...state.links);
+  const ordered=[];
+  const oldFirst=partners[0];
+  for (const row of state.created) {
+    const next=restorePartner(row);
+    if (!next) continue;
+    const old=previous.get(next.id);
+    if (old) {
+      const update=old.portrait!==next.portrait || old.level!==next.level || old.group!==next.group || old.cutout!==next.cutout;
+      Object.assign(old,next);
+      previous.delete(next.id);
+      const card=cardNodes.get(old);
+      if (card.firstElementChild.dataset.appearance && (update || card.querySelector('img[data-failed]'))) setCardArt(card,old);
+      ordered.push(old);
+    } else { registerPartner(next); ordered.push(next); }
+  }
+  partners.splice(0,partners.length,...ordered);
+  for (const removed of previous.values()) {
+    const card=cardNodes.get(removed);
+    card.remove();
+    visibleSlots.delete(card);
+    cardNodes.delete(removed);
+    releaseUnusedUpload(removed.portrait);
+  }
+  updateGalleryControls();
+  const focus=partners.includes(selected) && (selected!==oldFirst || profilePartner) ? selected : partners[0];
+  if (focus) select(focus,false);
+  else clearGallery();
+  if (profilePartner) {
+    if (!partners.includes(profilePartner)) leaveProfile(false);
+    else { updateProfile(profilePartner); renderCurrentTab(); }
+  }
+  saved.revision=state.revision;
+}
+function syncBusy() {
+  return Boolean(document.querySelector('dialog[open]') || drag || deck.classList.contains('moving') || pin.disabled || pendingChat);
+}
+async function refreshIfReady() {
+  if (!dirty || refreshing || syncBusy()) return;
+  dirty=false;
+  refreshing=true;
+  const epoch=localEpoch;
+  try {
+    const {state}=await portraits.host('state',{});
+    if (epoch!==localEpoch || syncBusy()) dirty=true;
+    else if (!dirty && state.revision!==saved.revision) applySnapshot(state);
+    get('sync-error').hidden=true;
+  } catch (error) { showSyncError(error.message); }
+  finally { refreshing=false; }
+  if (dirty && !syncBusy()) void refreshIfReady();
+}
+function invalidateRoster() { dirty=true; void refreshIfReady(); }
+window.addEventListener('message',event=>{
+  if (event.source===window.parent && event.data?.type==='dsh-companions:invalidate') invalidateRoster();
+});
+document.addEventListener('close',()=>queueMicrotask(refreshIfReady),true);
+window.addEventListener('pointerup',()=>queueMicrotask(refreshIfReady));
+window.addEventListener('pointercancel',()=>queueMicrotask(refreshIfReady));
+get('sync-retry').onclick=invalidateRoster;

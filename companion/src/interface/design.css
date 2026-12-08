@@ -593,3 +593,5 @@ dialog textarea { resize: vertical; }
 #inspect-body > details { margin-top: 19px; }
 #inspect-body > details summary { cursor: pointer; color: var(--muted); margin-bottom: 9px; }
 #inspect-body > .record { margin-bottom: 10px; }
+
+.sync-error { padding: 10px 18px; color: var(--ink); background: #f3edf2; text-align: center; }

@@ -1,22 +1,40 @@
 import { mkdir } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
+import type {} from '@deepseek-ai/dsh-workspace'
+import type { WebServer } from './http.js'
+import { Roster } from './roster.js'
+import { registerRoster } from './roster-api.js'
 
 export const name = 'dsh-companions'
 export const inject = ['workspaceRegistry']
 
 export interface Config {
   workspacePath: string
+  statePath?: string
 }
 
-/** Register the shared native workspace used for the independent companion sessions. */
 export function apply(ctx: Context, config: Config): void {
   const workspacePath = resolve(config.workspacePath)
-  const host = ctx as Context & { workspaceRegistry: WorkspaceRegistry }
+  const statePath = config.statePath ?? resolve(workspacePath, '.companions', 'roster.sqlite')
+  const workspace = mkdir(workspacePath, { recursive: true, mode: 0o700 }).then(() =>
+    ctx.workspaceRegistry.create(workspacePath, '相伴')
+  )
   ctx.effect(async () => {
-    await mkdir(workspacePath, { recursive: true, mode: 0o700 })
-    await host.workspaceRegistry.create(workspacePath, '相伴')
+    await workspace
     return () => {}
-  }, 'dsh-companions.workspace')
+  })
+  ctx.inject(['webServer', 'sessionController', 'connection'], (scoped) => {
+    scoped.effect(async () => {
+      const registered = await workspace
+      await mkdir(dirname(statePath), { recursive: true, mode: 0o700 })
+      const store = new Roster(statePath)
+      try {
+        return registerRoster(scoped, scoped.get('webServer') as WebServer, store, registered)
+      } catch (error) {
+        store.close()
+        throw error
+      }
+    })
+  })
 }

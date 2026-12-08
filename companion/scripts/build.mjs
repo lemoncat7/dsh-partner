@@ -37,7 +37,7 @@ const html = source.replace('<head>', '<head>\n' + csp)
 try {
   if (!html.includes('const initialState') || !html.includes('<style>') || html.includes('script src=')) throw new Error('Incomplete interface document')
   await writeFile('dist/interface.html',html)
-  await build({ entryPoints:['src/index.ts'], outfile:'dist/index.js', format:'esm', platform:'node', target:'node22' })
+  await build({ entryPoints:['src/index.ts'], outfile:'dist/index.js', bundle:true, packages:'external', format:'esm', platform:'node', target:'node22' })
   for (const [entry, chunk] of [['src/client.tsx','client.js'],['src/panel.tsx',panelChunk]]) {
     const chunkProperty = chunk === 'client.js' ? '' : ', chunk: ' + JSON.stringify(chunk)
     await build({

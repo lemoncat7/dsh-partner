@@ -1,8 +1,10 @@
+import { isUpload, maxImageBytes } from './shared-state.js'
+import { uploadedPortrait } from './api-client.js'
+
 declare const PORTRAIT_LIBRARY: { revision: string; groups: Record<string,number> }
 
 const dbName = '@lemoncat7/dsh-companions/portraits'
 const table = 'images'
-const maxBytes = 2 * 1024 * 1024
 let opening: Promise<IDBDatabase> | undefined
 
 function database(): Promise<IDBDatabase> {
@@ -30,18 +32,9 @@ async function access<T>(mode: IDBTransactionMode, action: (store: IDBObjectStor
   })
 }
 
-export function isUpload(id: unknown): id is string {
-  return typeof id === 'string' && /^upload-[0-9a-f]{32}$/.test(id)
-}
-
-export async function putUpload(id: string, image: Blob): Promise<void> {
-  if (!isUpload(id) || !(image instanceof Blob) || !['image/webp','image/png'].includes(image.type) ||
-      !image.size || image.size > maxBytes) throw Error('卡面文件无效，请重新选择图片。')
-  await access('readwrite',store => store.add(image,id))
-}
-
-export async function removeUpload(id: string): Promise<void> {
-  if (isUpload(id)) await access('readwrite',store => store.delete(id))
+export async function legacyUpload(id: string): Promise<Blob | undefined> {
+  const image: unknown = await access('readonly',store => store.get(id))
+  return image instanceof Blob ? image : undefined
 }
 
 function cataloguePath(id: string): string {
@@ -55,12 +48,11 @@ function cataloguePath(id: string): string {
 }
 
 export async function readPortrait(id: string, signal: AbortSignal): Promise<Blob> {
-  const uploaded = isUpload(id)
-  const path = uploaded ? '' : cataloguePath(id)
-  const key = uploaded ? id : PORTRAIT_LIBRARY.revision + '/' + id
+  if (isUpload(id)) return uploadedPortrait(id,signal)
+  const path = cataloguePath(id)
+  const key = PORTRAIT_LIBRARY.revision + '/' + id
   const cached: unknown = await access('readonly',store => store.get(key)).catch(() => undefined)
   if (cached instanceof Blob) return cached
-  if (uploaded) throw Error('在此浏览器中找不到这张上传的卡面，请重新上传。')
   const revision = PORTRAIT_LIBRARY.revision
   const sources = [
     'https://cdn.jsdelivr.net/gh/lemoncat7/dsh-partner@' + revision + '/' + path,
@@ -73,7 +65,7 @@ export async function readPortrait(id: string, signal: AbortSignal): Promise<Blo
         credentials:'omit',referrerPolicy:'no-referrer'})
       if (!response.ok) continue
       const file = await response.blob()
-      if (!file.size || file.size > maxBytes) continue
+      if (!file.size || file.size > maxImageBytes) continue
       const header = await file.slice(0,12).arrayBuffer()
       const tag = new TextDecoder('ascii').decode(header)
       if (!tag.startsWith('RIFF') || !tag.endsWith('WEBP')) continue
