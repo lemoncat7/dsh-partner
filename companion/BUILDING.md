@@ -27,7 +27,7 @@ npm pack --ignore-scripts
 通过 DSH 的插件命令安装生成的包：
 
 ```sh
-dsh plugin --profile web add /absolute/path/lemoncat7-dsh-companions-0.1.0-alpha.33.tgz
+dsh plugin --profile web add /absolute/path/lemoncat7-dsh-companions-0.1.0-alpha.34.tgz
 ```
 
 打开网页侧栏里的「相伴」。展示名来自 `package.json` 的 `displayName`，修改后重新构建。

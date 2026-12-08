@@ -155,7 +155,7 @@ function setCardArt(card, partner) {
     const top = rankLayer('frameTop');
     const figure = make('span','card-figure');
     const bottom = rankLayer('engraving');
-    surface.append(frame,make('span','rank-halo'),top,figure,bottom,make('span','rank-line'));
+    surface.append(frame,make('span','rank-halo'),top,figure,bottom);
   }
   if (surface.dataset.appearance !== appearance || surface.querySelector('img[data-failed]')) {
     surface.dataset.appearance = appearance;

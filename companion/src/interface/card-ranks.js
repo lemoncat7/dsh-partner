@@ -8,9 +8,9 @@ function namespaceSvg(card,markup) {
 const cardRankTiers=[
  {c:'#a6a5ae',hi:'#e4dfe1'},
  {c:'#7bd2b4',hi:'#d6f1df'},
- {c:'#85c3f5',hi:'#e5f1ff'},
- {c:'#c598e4',hi:'#ffe0f2'},
- {c:'#e9c28b',hi:'#fff0ca'}
+ {c:'#85c3f5',hi:'#e5f1ff',glint:.44},
+ {c:'#c598e4',hi:'#ffe0f2',glint:.68},
+ {c:'#e9c28b',hi:'#fff0ca',glint:.95}
 ];
 const wrap=(transform,art)=>'<g transform="'+transform+'">'+art+'</g>';
 const rankThemes = {
@@ -137,12 +137,25 @@ function frameArt(card,group,lv,t,color){
    drawing+=wrap('translate('+x+' '+y+') scale('+[dx,dy].join(' ')+')',corner);
  });
  drawing+=railInlays(lv,mark,t,color,face,highlight);
+ // Paint the sweep onto the metal. It then follows the frame's existing order around the portrait.
+ let glintDefs='';
+ if(t.glint){
+   const [edge,peak,tail]=lv===5?['#9dcce7','#fff4e2','#ddb3e4']:[t.c,'#fff6ef',t.hi];
+   glintDefs='<linearGradient id="glintColor" x1="-5%" y1="27%" x2="105%" y2="73%">'
+     +'<stop offset=".35" stop-color="'+edge+'" stop-opacity="0"/><stop offset=".44" stop-color="'+edge+'"/>'
+     +'<stop offset=".5" stop-color="'+peak+'"/><stop offset=".55" stop-color="'+tail+'"/>'
+     +'<stop offset=".64" stop-color="'+tail+'" stop-opacity="0"/></linearGradient>'
+     +'<pattern id="railGlint" width="450" height="610" patternUnits="userSpaceOnUse">'
+     +'<rect class="rank-sweep" x="-184" y="68" width="818" height="530" fill="url(#glintColor)"/></pattern>';
+   drawing+='<path d="'+rail+'" fill="none" stroke="url(#railGlint)" stroke-opacity="'+t.glint+'" '
+     +'stroke-width="'+(lv===5?3:2)+'" vector-effect="non-scaling-stroke"/>';
+ }
  const defs='<defs>'
   +'<linearGradient id="frameFace" gradientUnits="userSpaceOnUse" x1="34" y1="75" x2="419" y2="596"'+stain+'>'
   +'<stop stop-color="#8c8592"/><stop offset=".13" stop-color="'+t.c+'"/><stop offset=".42" stop-color="#4a4352"/><stop offset=".62" stop-color="#413d4b"/><stop offset=".92" stop-color="'+t.c+'"/><stop offset="1" stop-color="#7a6d7b"/></linearGradient>'
   +'<linearGradient id="frameHighlight" gradientUnits="userSpaceOnUse" x1="28" y1="71" x2="418" y2="596"'+stain+'>'
   +'<stop stop-color="'+t.hi+'"/><stop offset=".24" stop-color="'+color+'"/><stop offset=".54" stop-color="#8b8190"/><stop offset=".77" stop-color="'+t.c+'"/><stop offset="1" stop-color="'+t.hi+'"/></linearGradient>'
-  +cornerGradients
+  +cornerGradients+glintDefs
   +'<clipPath id="frameTopHalf"><rect width="450" height="389"/></clipPath><clipPath id="frameBottomHalf"><rect y="389" width="450" height="221"/></clipPath>'
   +'<g id="faceEngraving">'+drawing+'</g></defs>';
  // The lower half covers the plaque seam. The upper half remains under the breaking portrait.
