@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#f5f1ed">
+<title>伙伴</title>
+<link rel="stylesheet" href="design.css">
+<script src="profile-samples.js" defer></script>
+<script src="card-ranks.js" defer></script>
+<script src="motion.js" defer></script>
+<script src="portraits.js" defer></script>
+<script src="demo.js" defer></script>
+</head>
+<body>
+<main>
+  <div id="gallery-view">
+    <header class="bar">
+      <div class="bar-inner">
+        <h1><span class="brand-mark" aria-hidden="true"></span>伙伴</h1>
+        <button id="create" class="create-partner" type="button" hidden><span aria-hidden="true">＋</span>创建伙伴</button>
+      </div>
+    </header>
+    <section id="gallery" class="gallery" aria-label="选择伙伴">
+      <div id="gallery-portrait" class="gallery-portrait" aria-hidden="true"></div>
+      <div class="gallery-inner">
+        <div id="gallery-note" class="gallery-note" data-empty hidden>
+          <p id="gallery-place" class="gallery-place"></p>
+          <p id="gallery-intro" class="gallery-intro"></p>
+        </div>
+        <div class="deck" id="deck" role="group" aria-label="伙伴卡片" aria-describedby="card-guide">
+          <div class="deck-ground" aria-hidden="true"></div>
+          <div id="cards" class="cards"></div>
+          <button class="empty-card" id="create-first" type="button">
+            <span class="card-frame" aria-hidden="true"></span>
+            <span class="empty-card-action"><span aria-hidden="true">＋</span>创建第一个伙伴</span>
+          </button>
+          <button class="pin" id="pin" type="button" hidden><span>设为第一张</span></button>
+        </div>
+        <div class="gallery-guide" id="gallery-guide" hidden>
+          <div class="gallery-pager" aria-hidden="true">
+            <span id="card-position"><span id="card-current"></span> / <span id="card-total"></span></span>
+            <span class="gallery-track"><span id="gallery-ticks"></span></span>
+          </div>
+          <span id="card-guide"><span id="card-gesture"></span><span class="sr" id="card-shortcuts"></span></span>
+        </div>
+        <output id="selected" class="sr" aria-live="polite"></output>
+        <output id="feedback" class="sr" aria-live="polite"></output>
+      </div>
+    </section>
+  </div>
+  <section id="profile" class="profile" aria-labelledby="profile-name" hidden>
+    <header class="profile-bar" id="profile-bar">
+      <div class="profile-shell">
+        <button class="back" id="back" type="button"><i aria-hidden="true"></i> 返回伙伴</button>
+        <button class="outline settings" id="settings" type="button">配置</button>
+      </div>
+    </header>
+    <div class="portrait-scene">
+      <div class="profile-background" aria-hidden="true"><div id="portrait-art" class="portrait-art"></div></div>
+      <div class="profile-shell">
+        <div class="portrait-info">
+          <div class="relationship">
+            <span class="affinity" id="affinity"></span>
+            <button id="profile-mood" class="mood-action" type="button" hidden></button>
+            <span class="sample-label" id="profile-sample" hidden>示例资料</span>
+          </div>
+          <h2 id="profile-name" tabindex="-1"></h2>
+          <p class="profile-bio" id="profile-bio"></p>
+          <button id="talk" class="primary" type="button">开始对话<span aria-hidden="true">↗</span></button>
+          <p class="chat-status" id="chat-status" role="status" hidden></p>
+        </div>
+      </div>
+    </div>
+    <div class="profile-copy" id="profile-content">
+      <div class="profile-navigation">
+        <div class="profile-shell">
+          <nav class="tabs" id="profile-tabs" role="tablist" aria-label="伙伴资料">
+            <button id="overview-tab" role="tab" aria-selected="true" aria-controls="overview">小屋</button>
+            <button id="activity-tab" role="tab" aria-selected="false" aria-controls="activity" tabindex="-1">记录</button>
+            <button id="memory-tab" role="tab" aria-selected="false" aria-controls="memory" tabindex="-1">记忆</button>
+            <button id="identity-tab" role="tab" aria-selected="false" aria-controls="identity" tabindex="-1">身份</button>
+            <button id="channels-tab" role="tab" aria-selected="false" aria-controls="channels" tabindex="-1">渠道</button>
+          </nav>
+        </div>
+      </div>
+      <div class="profile-shell profile-panels">
+        <div class="profile-pane" id="overview" role="tabpanel" aria-labelledby="overview-tab" tabindex="0"></div>
+        <div class="profile-pane" id="activity" role="tabpanel" aria-labelledby="activity-tab" tabindex="0" hidden></div>
+        <div class="profile-pane" id="identity" role="tabpanel" aria-labelledby="identity-tab" tabindex="0" hidden></div>
+        <div class="profile-pane" id="memory" role="tabpanel" aria-labelledby="memory-tab" tabindex="0" hidden></div>
+        <div class="profile-pane" id="channels" role="tabpanel" aria-labelledby="channels-tab" tabindex="0" hidden></div>
+      </div>
+    </div>
+  </section>
+</main>
+<output id="profile-feedback" class="sr" aria-live="polite"></output>
+<dialog id="editor" aria-labelledby="editor-title">
+  <form id="edit-form">
+    <div class="dialog-top"><h2 id="editor-title"></h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+    <label for="partner-name">名字</label>
+    <input required maxlength="20" id="partner-name" name="name" autocomplete="off" autofocus>
+    <div class="appearance-fields">
+      <div>
+        <label for="partner-group">人物类型</label>
+        <select id="partner-group" name="group"><option value="female">女性</option><option value="male">男性</option><option value="boy">男童</option><option value="girl">女童</option></select>
+      </div>
+      <div>
+        <label for="partner-appearance">卡面</label>
+        <select id="partner-appearance" name="appearance"><option value="random">随机</option><option value="upload">上传</option></select>
+      </div>
+    </div>
+    <div class="portrait-picker">
+      <div class="portrait-swatch"><img id="card-preview" alt="卡面预览" hidden></div>
+      <div class="portrait-tools">
+        <p id="card-status" role="status"></p>
+        <button id="card-reroll" class="outline" type="button">换一张</button>
+        <input id="card-upload" aria-label="上传卡面" type="file" accept="image/png,image/webp,image/jpeg" hidden>
+        <button id="card-retry" class="outline" type="button" hidden>重新载入</button>
+      </div>
+    </div>
+    <label for="partner-description">设定简介</label><textarea maxlength="180" rows="2" id="partner-description" name="bio"></textarea>
+    <div id="role-setting" hidden>
+      <label for="partner-drive">角色动机</label><input maxlength="100" id="partner-drive">
+      <label for="partner-voice">说话方式</label><input maxlength="100" id="partner-voice">
+      <label for="partner-boundary">相处约定</label><input maxlength="100" id="partner-boundary">
+    </div>
+    <p id="editor-error" class="delete-status" role="alert" hidden></p>
+    <div class="dialog-actions"><button type="button" class="outline" data-close>取消</button><button type="submit" class="primary" id="save"></button></div>
+  </form>
+</dialog>
+<dialog id="inspect" aria-labelledby="inspect-title">
+  <div class="dialog-top"><h2 id="inspect-title"></h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+  <div id="inspect-body"></div>
+</dialog>
+<dialog id="delete-partner" aria-labelledby="delete-title" aria-describedby="delete-description">
+  <div class="dialog-top"><h2 id="delete-title">删除伙伴</h2></div>
+  <p class="inspect-copy" id="delete-description"></p>
+  <p class="delete-status" id="delete-status" role="status" hidden></p>
+  <div class="dialog-actions">
+    <button type="button" class="outline" id="delete-cancel" data-close autofocus>取消</button>
+    <button type="button" class="danger-button" id="delete-confirm">确认删除</button>
+  </div>
+</dialog>
+</body>
+</html>

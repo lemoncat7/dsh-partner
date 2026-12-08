@@ -1,0 +1,5 @@
+- insert:
+    - id: companions
+      name: '@lemoncat7/dsh-companions'
+      config:
+        workspacePath: !!js dshHomePath('dsh-companions')
