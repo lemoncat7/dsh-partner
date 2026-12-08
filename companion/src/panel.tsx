@@ -20,7 +20,7 @@ function addReviewPartners(raw: string): string {
   const review = [
     { id:'new-review-beichen', name:'北辰', group:'male', reviewLevel:2, bio:'收集沿途的地形与天气，习惯把每一条路画进手记。' },
     { id:'new-review-xianyue', name:'弦月', group:'female', reviewLevel:5, bio:'把夜晚的星图画成笔记，喜欢记住人们说过的小事。' },
-    { id:'new-review-lili', name:'栗栗', group:'boy', reviewLevel:3, bio:'在草坡上收集叶片，也会为每一次小小的发现做一张标本卡。' },
+    { id:'new-review-lili', name:'栗栗', group:'child', reviewLevel:3, bio:'在草坡上收集叶片，也会为每一次小小的发现做一张标本卡。' },
   ]
   const added = review
     .filter(partner=>!roster.some(existing=>existing?.id===partner.id))

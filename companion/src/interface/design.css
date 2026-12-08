@@ -504,6 +504,7 @@ dialog textarea { resize: vertical; }
 .danger-button:disabled { opacity: .6; cursor: wait; }
 .delete-status { color: #79333e; font-size: .85rem; line-height: 1.5; }
 .appearance-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+#creation-appearance { display: flex; align-items: center; min-height: 43px; padding-inline: 11px; border-inline-start: 2px solid var(--line); }
 .portrait-picker {
   display: grid; grid-template-columns: 76px minmax(0,1fr); gap: 16px; align-items: center;
   padding: 10px 12px; margin-top: 12px; border: 1px solid var(--line); border-radius: 9px;

@@ -153,7 +153,7 @@ function frameArt(card,group,lv,t,color){
 function drawRankFrame(surface, partner) {
   const level = partner.level;
   const tier = cardRankTiers[level - 1];
-  const group = partner.group === 'boy' || partner.group === 'girl' ? 'child' : partner.group;
+  const group = partner.group;
   const theme = rankThemes[group];
   const { color } = theme;
   surface.dataset.svgId ||= 'rank-' + (++serial);

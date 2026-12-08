@@ -103,19 +103,19 @@
     <div class="appearance-fields">
       <div>
         <label for="partner-group">人物类型</label>
-        <select id="partner-group" name="group"><option value="female">女性</option><option value="male">男性</option><option value="boy">男童</option><option value="girl">女童</option></select>
+        <select id="partner-group" name="group"><option value="female">女性</option><option value="male">男性</option><option value="child">儿童</option></select>
       </div>
       <div>
-        <label for="partner-appearance">卡面</label>
-        <select id="partner-appearance" name="appearance"><option value="random">随机</option><option value="upload">上传</option></select>
+        <label id="appearance-label" for="creation-appearance">卡面</label>
+        <output id="creation-appearance">随机</output>
+        <select id="partner-appearance" name="appearance" hidden><option value="random">随机</option><option value="upload">上传</option></select>
       </div>
     </div>
-    <div class="portrait-picker">
+    <div id="portrait-picker" class="portrait-picker" hidden>
       <div class="portrait-swatch"><img id="card-preview" alt="卡面预览" hidden></div>
       <div class="portrait-tools">
         <p id="card-status" role="status"></p>
-        <button id="card-reroll" class="outline" type="button">换一张</button>
-        <input id="card-upload" aria-label="上传卡面" type="file" accept="image/png,image/webp,image/jpeg" hidden>
+        <input id="card-upload" aria-label="上传卡面" type="file" accept="image/png,image/webp,image/jpeg">
         <button id="card-retry" class="outline" type="button" hidden>重新载入</button>
       </div>
     </div>

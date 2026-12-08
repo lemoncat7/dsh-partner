@@ -54,26 +54,26 @@ const portraits = (() => {
     source?.promise.then(value => URL.revokeObjectURL(value),() => {});
   }
 
-  function key(group,n) { return group + '-' + String(n).padStart(2,'0'); }
+  const assets = Object.fromEntries(Object.entries(portraitGroups).map(([pool,count]) => [
+    pool, Array.from({length:count},(_,index) => pool + '-' + String(index + 1).padStart(2,'0')),
+  ]));
+  const pools = {female:assets.female,male:assets.male,child:[...assets.boy,...assets.girl]};
 
   function legacy(group,id) {
     let hash = 2166136261;
     for (const char of id) hash = Math.imul(hash ^ char.charCodeAt(0),16777619);
-    return key(group,(hash >>> 0) % portraitGroups[group] + 1);
+    // Before individual artwork was saved, the old child type resolved through the boys' catalogue.
+    const pool = assets[group === 'child' ? 'boy' : group];
+    return pool[(hash >>> 0) % pool.length];
   }
 
   function belongs(group,id) {
-    if (typeof id !== 'string') return false;
-    const n = Number(id.slice(-2));
-    return n >= 1 && n <= portraitGroups[group] && id === key(group,n);
+    return pools[group].includes(id);
   }
 
-  function draw(group,previous) {
-    const count = portraitGroups[group];
-    const exclude = belongs(group,previous) ? Number(previous.slice(-2)) : 0;
-    let n = 1 + Math.floor(Math.random() * (count - (exclude ? 1 : 0)));
-    if (exclude && n >= exclude) n++;
-    return key(group,n);
+  function draw(group) {
+    const pool = pools[group];
+    return pool[Math.floor(Math.random() * pool.length)];
   }
 
   function uploaded(id) { return typeof id === 'string' && /^upload-[0-9a-f]{32}$/.test(id); }
@@ -98,7 +98,7 @@ function analyzePortraitAlpha(image) {
     top=Math.min(top,y); bottom=y;
     margins.push(last-first+1);
   }
-  if (visible < 32) throw Error('图片几乎全透明，请换一张含人物的图片。');
+  if (visible < 32) throw Error('图片几乎全透明，请选择含有人物的图片。');
   const w=right-left+1, h=bottom-top+1;
   const shaped = margins.filter(span => span < w*.88).length;
   const cutout = visible < w*h*.92 && shaped >= h*.21 && margins.reduce((sum,span)=>sum+w-span,0) >= w*h*.085;
@@ -150,41 +150,48 @@ async function preparePortraitUpload(file) {
 function makePortraitPicker() {
   const group = get('partner-group'), mode = get('partner-appearance');
   const preview = get('card-preview'), status = get('card-status'), file = get('card-upload');
-  const reroll = get('card-reroll'), retry = get('card-retry');
-  let random, upload, localUrl, rev=0, fileRev=0, original, ready=false, saving=false;
+  const uploadPanel = get('portrait-picker'), retry = get('card-retry');
+  let random, upload, localUrl, rev=0, fileRev=0, original, ready=false, processing=false, saving=false;
 
-  function chosen() { return mode.value === 'upload' ? upload : random; }
-  function existing() { return original && chosen()?.portrait === original.portrait; }
-  function updateSave() { get('save').disabled = saving || (!ready && !existing()); }
+  function forSave() {
+    if (mode.value === 'upload') return upload;
+    if (original?.appearance === 'random' && portraits.belongs(group.value,original.portrait)) {
+      return original;
+    }
+    if (!random || !portraits.belongs(group.value,random.portrait)) {
+      random = {appearance:'random',portrait:portraits.draw(group.value),cutout:true};
+    }
+    return random;
+  }
+
+  function updateSave() {
+    const existing = upload && upload.portrait === original?.portrait;
+    get('save').disabled = saving || (mode.value === 'upload' && (processing || (!ready && !existing)));
+  }
 
   async function paint() {
     const token = ++rev;
-    const value = chosen();
-    reroll.hidden = mode.value !== 'random';
-    file.hidden = mode.value !== 'upload';
+    uploadPanel.hidden = mode.value !== 'upload';
     retry.hidden = true;
     preview.hidden = true;
     preview.removeAttribute('src');
     ready=false;
     updateSave();
-    if (!value) {
-      status.textContent = '请选择人物图片。';
+    if (uploadPanel.hidden) return;
+    if (processing || !upload) {
+      status.textContent = processing ? '正在处理图片…' : '请选择人物图片。';
       return;
     }
     status.textContent = '正在载入卡面…';
     try {
-      const src = value.image ? localUrl : await portraits.url(value.portrait);
+      const src = localUrl || await portraits.url(upload.portrait);
       if (token !== rev) return;
       preview.src = src;
       await preview.decode();
       if (token !== rev) return;
       preview.hidden = false;
       ready = true;
-      const pool = group.value === 'boy' || group.value === 'girl' ? 'child' : 'adult';
-      const number = value.portrait.slice(-2);
-      status.textContent = value.appearance === 'random'
-        ? portraitStyles[pool][Number(number)-1] + ' · ' + number + ' / ' + portraitGroups[group.value]
-        : value.cutout ? '透明立绘' : '完整图片 · 框内展示';
+      status.textContent = upload.cutout ? '透明立绘' : '完整图片 · 框内展示';
     } catch (error) {
       if (token !== rev) return;
       status.textContent = error.message || '图片加载失败。';
@@ -193,61 +200,50 @@ function makePortraitPicker() {
     updateSave();
   }
 
-  function pickRandom() {
-    random = {appearance:'random',portrait:portraits.draw(group.value,random?.portrait),cutout:true};
-    return paint();
-  }
   function reset() {
     ++rev; ++fileRev;
     if (localUrl) URL.revokeObjectURL(localUrl);
     localUrl=undefined; random=undefined; upload=undefined; original=undefined;
     preview.removeAttribute('src');
     file.value='';
-    ready=false; saving=false;
+    ready=false; processing=false; saving=false;
   }
   function open(partner) {
     reset();
     original=partner;
     mode.value=partner?.appearance==='upload' ? 'upload' : 'random';
-    if (partner) {
-      const value = {appearance:partner.appearance,portrait:partner.portrait,cutout:partner.cutout};
-      if (mode.value==='upload') upload=value;
-      else random=value;
-    }
-    if (mode.value==='random' && !random) void pickRandom();
-    else void paint();
+    mode.hidden=!partner;
+    get('creation-appearance').hidden=Boolean(partner);
+    get('appearance-label').htmlFor=partner ? mode.id : 'creation-appearance';
+    if (mode.value === 'upload') upload=partner;
+    void paint();
   }
-  reroll.onclick=pickRandom;
-  retry.onclick=() => { if (chosen()) portraits.forget(chosen().portrait); void paint(); };
-  group.onchange=() => {
-    random=undefined;
-    if (mode.value === 'random') void pickRandom();
-  };
-  mode.onchange=() => {
-    if (mode.value==='random' && !random) void pickRandom();
-    else void paint();
-  };
+  retry.onclick=() => { if (upload) portraits.forget(upload.portrait); void paint(); };
+  mode.onchange=paint;
   file.onchange=async () => {
     const selected = file.files?.[0];
     if (!selected) return;
     const token=++fileRev;
-    ++rev;
-    ready=false;
-    get('save').disabled=true;
-    status.textContent='正在处理图片…';
+    processing=true;
+    void paint();
+    let message;
     try {
       const value=await preparePortraitUpload(selected);
       if (token !== fileRev) return;
       if (localUrl) URL.revokeObjectURL(localUrl);
       localUrl=URL.createObjectURL(value.image);
       upload=value;
-      if (mode.value==='upload') await paint();
     } catch (error) {
-      if (token !== fileRev || mode.value !== 'upload') return;
+      if (token !== fileRev) return;
       file.value='';
-      await paint();
-      if (token === fileRev && mode.value === 'upload') status.textContent=error.message;
+      message=error.message;
+    } finally {
+      if (token === fileRev) {
+        processing=false;
+        await paint();
+        if (message && token === fileRev && mode.value === 'upload') status.textContent=message;
+      }
     }
   };
-  return {open,reset,chosen,setSaving(value) {saving=value;updateSave();},isSaving:()=>saving};
+  return {open,reset,forSave,setSaving(value) {saving=value;updateSave();},isSaving:()=>saving};
 }

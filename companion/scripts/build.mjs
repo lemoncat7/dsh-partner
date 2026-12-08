@@ -26,7 +26,7 @@ for (const file of await readdir(root + '/media')) {
 }
 const css = await readFile(root + '/design.css','utf8')
 const scripts = await Promise.all(['profile-samples.js','card-ranks.js','motion.js','portraits.js','demo.js'].map(file => readFile(root + '/' + file,'utf8')))
-const stateScript = 'const initialState = "__PANEL_STATE__"; const nativeLinks = "__CHAT_LINKS__"; const portraitGroups = '+JSON.stringify(catalogue.groups)+'; const portraitStyles = '+JSON.stringify(catalogue.styles)+'; const bundledImages = new Map(' + JSON.stringify([...images]) + ');'
+const stateScript = 'const initialState = "__PANEL_STATE__"; const nativeLinks = "__CHAT_LINKS__"; const portraitGroups = '+JSON.stringify(catalogue.groups)+'; const bundledImages = new Map(' + JSON.stringify([...images]) + ');'
 const csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: blob:; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
 const html = source.replace('<head>', '<head>\n' + csp)
   .replace('<title>伙伴</title>', '<title>' + displayName + '</title>')

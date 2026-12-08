@@ -3,8 +3,7 @@
 const appearances = {
   female: { color:'#cfbddf', spaceTheme:'violet' },
   male: { color:'#b5c7dc', spaceTheme:'blue' },
-  boy: { color:'#cad8ae', spaceTheme:'olive' },
-  girl: { color:'#dbc4b4', spaceTheme:'olive' },
+  child: { color:'#cad8ae', spaceTheme:'olive' },
 };
 const get = id => document.getElementById(id);
 const galleryView = get('gallery-view');
@@ -57,7 +56,7 @@ const isReviewPartner = id => id.startsWith('new-review-');
 const partners = [];
 if (Array.isArray(saved.created)) {
   for (const item of saved.created) {
-    const group = item?.group === 'child' ? 'boy' : item?.group;
+    const group = item?.group === 'boy' || item?.group === 'girl' ? 'child' : item?.group;
     if (!item || typeof item.id !== 'string' || !item.id.startsWith('new-') || !Object.hasOwn(appearances,group)) continue;
     if (partners.some(partner => partner.id === item.id)) continue;
     const level = isReviewPartner(item.id) && Number.isInteger(item.reviewLevel) &&
@@ -72,6 +71,7 @@ if (oldFirst > 0) partners.unshift(partners.splice(oldFirst,1)[0]);
 let selected = partners.find(partner => partner.id === reviewFocus) || partners[0];
 let profilePartner = null;
 let editTarget = null;
+let editorPartnerId;
 let activeTab = 'overview';
 let memoryFilter = '全部';
 let activityFilter = '全部';
@@ -134,7 +134,7 @@ function partnerAppearance(group, item) {
   if (item.appearance === 'upload' && portraits.uploaded(item.portrait)) {
     return {group,color,appearance:'upload',portrait:item.portrait,cutout:item.cutout === true};
   }
-  const portrait = portraits.belongs(group,item.portrait) ? item.portrait : portraits.legacy(group,item.id);
+  const portrait = portraits.belongs(group,item.portrait) ? item.portrait : portraits.legacy(item.group,item.id);
   return {group,color,appearance:'random',portrait,cutout:true};
 }
 
@@ -310,7 +310,7 @@ function layoutCards(position, moving = false) {
       card.removeAttribute('data-wrap');
     }
     if (!moving) card.style.setProperty('--slot',slot);
-    if (!card.firstElementChild.dataset.appearance) setCardArt(card,partner);
+    if (!card.firstElementChild.dataset.appearance || (oldSlot === undefined && card.querySelector('img[data-failed]'))) setCardArt(card,partner);
     nextSlots.set(card,slot);
   }
   for (const card of visibleSlots.keys()) {
@@ -889,6 +889,7 @@ window.addEventListener('message',event => {
 
 function openEditor(partner) {
   editTarget = partner;
+  editorPartnerId = partner?.id || 'new-'+portraits.uid();
   editor.toggleAttribute('data-profile',Boolean(partner));
   editForm.reset();
   get('partner-name').setCustomValidity('');
@@ -916,6 +917,12 @@ create.onclick = createFirst.onclick = () => {
   stopDeck();
   openEditor(null);
 };
+window.addEventListener('online',() => {
+  for (const img of document.querySelectorAll('#gallery-view:not([hidden]) .card:not([data-slot="off"]) img[data-failed], #profile:not([hidden]) #portrait-art img[data-failed]')) {
+    img.replaceWith(artwork(img.dataset.portrait,img.className));
+  }
+  if (selected && !galleryView.hidden && !visibleAppearance) showGalleryPortrait(selected);
+});
 get('settings').onclick = openConfiguration;
 get('talk').onclick = openNativeConversation;
 get('back').onclick = () => leaveProfile();
@@ -962,9 +969,9 @@ editForm.onsubmit = async event => {
   }
   const bio = get('partner-description').value.trim();
   const group = get('partner-group').value;
-  const chosen = picker.chosen();
+  const chosen = picker.forSave();
   if (!chosen) return;
-  const partner = {...(editTarget || {id:'new-'+portraits.uid(),level:1,role:''}),
+  const partner = {...(editTarget || {id:editorPartnerId,level:1,role:''}),
     name,bio,...partnerAppearance(group,chosen)};
   const identity = editTarget ? {
     drive:get('partner-drive').value.trim(),
