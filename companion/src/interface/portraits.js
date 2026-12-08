@@ -212,9 +212,6 @@ function makePortraitPicker() {
     reset();
     original=partner;
     mode.value=partner?.appearance==='upload' ? 'upload' : 'random';
-    mode.hidden=!partner;
-    get('creation-appearance').hidden=Boolean(partner);
-    get('appearance-label').htmlFor=partner ? mode.id : 'creation-appearance';
     if (mode.value === 'upload') upload=partner;
     void paint();
   }
