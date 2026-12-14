@@ -23,7 +23,7 @@ import {taskFollowup,renderTaskFollowup} from './chat/task-followup.js'
 import {channelReplyAllowed} from './channels/reply-access.js'
 import {pendingGroupInput,GROUP_INPUT_PENDING} from './channels/qq/pending-input.js'
 import {sendPreferredVoice} from './chat/preferred-voice.js'
-import { nativePresentation } from './compat/native-presentation.js'
+import { nativePresentation, toolSchemas } from './compat/native-presentation.js'
 import { renderHabits, habitScope } from './character/habits.js'
 import { renderPersonaDelivery } from './chat/persona-delivery.js'
 import {collectActivityJournal,mergeActivityJournal,activityJournalRecall,renderActivityJournal} from './character/activity-journal.js'
@@ -355,7 +355,7 @@ export class PartnerAgentRuntime {
         const rollingMemory = this.configurations.forSession(context.agent.session.id)?.companion.automation.memory
         if (rollingMemory?.rollingContextEnabled) rollConversationContext(context.agent.session, rollingMemory)
         const enforce = (presentation: typeof _assembly) => {
-          const assembly={...presentation,tools:'tools' in presentation ? (presentation as import('@deepseek-ai/dsh-system-prompt').PromptAssembly).tools : context.agent!.ctx.tools.schemas(context.agent,context.toolSet)}
+          const assembly={...presentation,tools:'tools' in presentation ? (presentation as import('@deepseek-ai/dsh-system-prompt').PromptAssembly).tools : toolSchemas(context.agent!.ctx.tools,context.agent!,context.toolSet)}
           const configuration=this.configurations.forSession(context.agent!.session.id)
           if(configuration)assembly.tools=assembly.tools.filter(tool=>!isPartnerMcpOperation(this.store,configuration.companion.id,tool.name))
           const project = (value: import('@deepseek-ai/dsh-system-prompt').PromptAssembly) => {
@@ -1248,7 +1248,7 @@ export class PartnerAgentRuntime {
     const access = this.configurations.toolAccess(agent, this.admittedInputs.get(agent)?.length ? this.inputEvents(agent) : undefined)
     let presentationChanged = false
     const stableNative=configuration.companion.toolDiscovery||configuration.companion.capabilities.includes('mcp')||!!access.allowedTools||!!this.continuousClaim(agent.session.id)
-    if (stableNative && !this.replyPresentations.has(agent) && (typeof agent.ctx.tools?.setExecutor === 'function' || typeof (agent.ctx.tools as unknown as {presentAs?:unknown})?.presentAs === 'function')) {
+    if (stableNative && !this.replyPresentations.has(agent) && (typeof agent.ctx.tools?.setExecutor === 'function' || (agent.ctx.tools && 'setRoot' in agent.ctx.tools) || typeof (agent.ctx.tools as unknown as {presentAs?:unknown})?.presentAs === 'function')) {
       const selectTools = createToolPresentationSelector(this.store)
       this.replyPresentations.set(agent, nativePresentation(agent.ctx, tools => {
         const {current,access,decisionRequired,followup}=this.configurations.toolPresentation(agent,this.inputEvents(agent))

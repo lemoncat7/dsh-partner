@@ -43,7 +43,7 @@ export async function sendPreferredVoice(owner:string,store:PartnerStore,exec:To
  const subCallId=ToolCallId(`${exec.callId}:reply-voice${index?':'+(index+1):''}`),rootCallId=exec.rootCallId??exec.callId
  const args={action:'speak',text,continueTurn:true},log={rootCallId,parentCallId:exec.callId,subCallId,name:'partner_voice_reply',arguments:JSON.stringify(args)}
  agent.session.append('tool/ptc-dispatch-start',log)
- const result=await dispatchTool(runtime,{name:log.name,arguments:args,agent,signal:exec.signal,callId:subCallId,rootCallId,parent:exec.token,...(exec.toolSet?{toolSet:exec.toolSet}:{})})
+ const result=await dispatchTool(runtime,{name:log.name,arguments:args,agent,signal:exec.signal,callId:subCallId,rootCallId,parent:exec.token,...(exec.toolSet?{toolSet:exec.toolSet}:{})},exec)
  let content=result.content
  try{content=await agent.ctx.waterfall(scopeTarget(runtime,agent),'tools/ptc-dispatch-log',{exec,agent,subCallId,name:log.name,isError:result.isError,content},()=>Promise.resolve(content))}catch{/* Retain the settled receipt. */}
  agent.session.append('tool/ptc-dispatch',{...log,isError:result.isError,content,...(result.meta===undefined?{}:{meta:result.meta}),...(result.error?.info===undefined?{}:{error:result.error.info})})

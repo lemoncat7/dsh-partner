@@ -1,3 +1,4 @@
+import {toolSchemas} from '../compat/native-presentation.js'
 import { dispatchTool } from '../compat/tool-dispatch.js'
 import { WorkProgressReporter } from './work-progress.js'
 import { renderReplyRhythm } from '../character/conversation-behavior.js'
@@ -62,7 +63,7 @@ export function workExecutionTool(owner:string,store:PartnerStore,executor:Ephem
    const available=()=>{
     guard()
     const access=resolveToolAccess({agent,state:store.snapshot()})
-    return runtime.schemas(agent,exec.toolSet).filter(t=>!excluded.has(t.name)&&(!access.allowedTools||access.allowedTools.includes(t.name)))
+    return toolSchemas(runtime,agent,exec.toolSet).filter(t=>!excluded.has(t.name)&&(!access.allowedTools||access.allowedTools.includes(t.name)))
    }
    const companion=guard(),receipts:Receipt[]=[]
    let final:WorkResult|undefined
@@ -91,7 +92,7 @@ export function workExecutionTool(owner:string,store:PartnerStore,executor:Ephem
      const signal=AbortSignal.any([sourceSignal,child.signal])
      // Execute in the original scope: original approvals, preamble, account,
      // memory scope, capability revocation and plugin guards remain authoritative.
-     const dispatch=await dispatchTool(runtime, {name,arguments:parameters,agent,signal,callId,rootCallId:exec.rootCallId??exec.callId,parent:exec.token,...(exec.toolSet?{toolSet:exec.toolSet}:{})})
+     const dispatch=await dispatchTool(runtime, {name,arguments:parameters,agent,signal,callId,rootCallId:exec.rootCallId??exec.callId,parent:exec.token,...(exec.toolSet?{toolSet:exec.toolSet}:{})},exec)
      const action=parameters&&typeof parameters==='object'?(parameters as {action?:unknown}).action:undefined
      let value=dispatch.value
      try{if(typeof value==='string')value=JSON.parse(value)}catch{ /* ordinary text output */ }

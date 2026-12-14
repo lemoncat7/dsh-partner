@@ -1,4 +1,4 @@
-import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, type Session } from '../compat/session-store.js'
 import type { WorkProgress, WorkProgressPhase } from './work-progress-state.js'
 const safeName = (value: unknown): string => typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(value) ? value : '工具'
 function activity(raw: unknown): { label: string; catalogue: boolean } {

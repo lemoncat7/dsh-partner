@@ -1,4 +1,4 @@
-import {appendPluginRecord,pluginRecordOf,type Session,type SessionEvent} from '@deepseek-ai/dsh-session'
+import {appendPluginRecord,pluginRecordOf,type Session,type SessionEvent} from '../compat/session-store.js'
 import type {ImageAttachmentRef} from '@deepseek-ai/dsh-attachment'
 
 export interface ImageInputOrigin {

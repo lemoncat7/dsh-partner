@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentActivation, SubagentRuntime } from '@deepseek-ai/dsh-subagent'
-import { validateJsonSchemaValue, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import { ToolRuntime, validateJsonSchemaValue, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 
 export type BackgroundResult = { stopReason: string; structured?: unknown }
@@ -54,6 +54,7 @@ type Resuming = {
   spec: BackgroundActivationSpec
   runId?: string
   settled: boolean
+  interrupted?: boolean
   captured?: { value: unknown }
   acceptsInput?: () => boolean
   result: { promise: Promise<BackgroundResult>; resolve(value: BackgroundResult): void }
@@ -77,7 +78,11 @@ export class PartnerBackgroundAgents implements BackgroundAgentRuntime {
     if (this.native) return this.native
     const native = this.ctx.get('subagents')
     if (!native) throw Error('伙伴后台任务需要加载原生 subagents 服务')
+    // DSH 0.3 declares native continuation on the provider. Older hosts
+    // still call prepareContinuable to import pre-descriptor history.
+    const continuation = { continuable: true } as const
     this.disposers.push(native.registerProvider({
+      ...continuation,
       name: 'partner-background',
       capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true },
       inheritsParentContext: false,
@@ -98,6 +103,7 @@ export class PartnerBackgroundAgents implements BackgroundAgentRuntime {
       const pending = this.resuming.get(info.id)
       if (!pending || pending.runId !== info.runId) return
       pending.settled = true
+      if (pending.interrupted) return pending.result.resolve({stopReason: 'aborted'})
       pending.result.resolve({ stopReason: info.stopReason, ...(info.stopReason === 'completed' && pending.captured ? { structured: pending.captured.value } : {}) })
     }))
     this.disposers.push(this.ctx.on('agent/created', async ({ agent }) => {
@@ -146,6 +152,9 @@ export class PartnerBackgroundAgents implements BackgroundAgentRuntime {
       const descriptor = foldSubagentDescriptor(source.events.slice(source.inheritedEventCount))
       if (descriptor?.mode === 'continuable' && descriptor.provider === 'partner-background') return { childId }
       if (descriptor && (descriptor.mode !== 'one-shot' || descriptor.provider !== 'partner-background')) throw Error('后台子会话不属于伙伴任务')
+      // The 0.3 provider cannot accept an arbitrary historical seed. Never
+      // silently rerun a legacy one-shot task with an empty child session.
+      if ('setRoot' in ToolRuntime.prototype) throw Error('当前 DSH 不支持导入旧式后台任务的历史，已保留原记录，未重复执行。')
       // The native factory validates the complete seed, including unfinished
       // or corrupt logs. Never fall back to executing the original prompt anew.
       return { childId: 'session-' + randomUUID(), seed: structuredClone(source.events) }
@@ -189,6 +198,7 @@ export class PartnerBackgroundAgents implements BackgroundAgentRuntime {
     this.deliveryOwners.set(spec.parent, owned)
     let disposal: Promise<void> | undefined
     const dispose = () => pending.settled || !pending.runId ? Promise.resolve() : disposal ??= (async () => {
+      pending.interrupted = true
       native.interrupt(spec.childId as SessionId, { kind: 'ancestor', agent: spec.parent })
       // A Partner pause cancels unstarted supplements too. Native interrupt
       // preserves its inbox; clearing that public inbox lets native settlement
@@ -249,7 +259,7 @@ export class PartnerBackgroundAgents implements BackgroundAgentRuntime {
         staged.delete(exec)
         if (result.isError) return
         if (exec.parent === undefined) pending.captured = { value }
-        else transport = { token: exec.parent, value }
+        else transport = { token: (exec.parent as {token?: unknown}).token ?? exec.parent, value }
       } else if (transport?.token === exec.token) {
         if (!result.isError) pending.captured = { value: transport.value }
         transport = undefined

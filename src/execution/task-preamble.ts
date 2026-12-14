@@ -15,9 +15,13 @@ export function needsTaskPreamble(name:string,args:unknown):boolean {
   if(name === 'partner_qq' && action === 'call' && ['fetch_custom_face_detail','set_msg_emoji_like','get_msg_emoji_likes','get_emoji_likes'].includes(String(input?.operation)))return false
   return !['list','describe','load','unload','reference','inspect'].includes(String(action))
 }
+const boundedLookups = new Set([
+  'web_search', 'web_fetch', 'read', 'read_image', 'glob', 'grep',
+  'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
+])
 /** Read-only calls that return a bounded result without starting a workflow. */
 export function isLightweightLookup(name:string,args:unknown):boolean {
-  if(name==='web_search'||name==='web_fetch')return true
+  if(boundedLookups.has(name))return true
   const input=args as {action?:string;operation?:string}|undefined
   if(!input?.operation||input.action!==undefined&&input.action!=='call')return false
   if(name==='partner_bilibili')return BILI_ACTION_MAP.get(input.operation)?.write===false

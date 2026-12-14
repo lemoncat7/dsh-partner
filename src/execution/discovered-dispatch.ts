@@ -8,7 +8,7 @@ export async function dispatchDiscoveredTool(runtime:ToolRuntime,name:string,arg
   const subCallId=ToolCallId(`${exec.callId}:capability`),rootCallId=exec.rootCallId??exec.callId
   const log={rootCallId,parentCallId:exec.callId,subCallId,name,arguments:JSON.stringify(args)}
   exec.agent!.session.append('tool/ptc-dispatch-start',log)
-  const result=await dispatchTool(runtime, {name,arguments:args,agent:exec.agent!,signal:exec.signal,callId:subCallId,rootCallId,parent:exec.token,...(exec.toolSet?{toolSet:exec.toolSet}:{})})
+  const result=await dispatchTool(runtime, {name,arguments:args,agent:exec.agent!,signal:exec.signal,callId:subCallId,rootCallId,parent:exec.token,...(exec.toolSet?{toolSet:exec.toolSet}:{})},exec)
   let content=result.content
   // Honor the host's durable-log projection (large output locators/redaction).
   try {content=await exec.agent!.ctx.waterfall(scopeTarget(runtime,exec.agent!), 'tools/ptc-dispatch-log',{exec,agent:exec.agent!,subCallId,name,isError:result.isError,content},()=>Promise.resolve(content))}catch { /* the settled result must still be recorded */ }

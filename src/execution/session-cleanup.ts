@@ -1,7 +1,7 @@
 import {runtimePolicy,runtimeSnapshot} from '../companions/runtime-policy.js'
 import {lstat,realpath,rm} from 'node:fs/promises'
 import {basename,dirname,resolve} from 'node:path'
-import {appendPluginRecord,pluginRecordOf,Session,type SessionEvent} from '@deepseek-ai/dsh-session'
+import {appendPluginRecord,pluginRecordOf,Session,type SessionEvent} from '../compat/session-store.js'
 import type {Context} from '@deepseek-ai/cordis'
 import type {PartnerStore} from '../store.js'
 import type {ExecutionRun} from './domain.js'

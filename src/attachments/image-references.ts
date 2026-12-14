@@ -5,7 +5,7 @@ import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
-import {appendPluginRecord,pluginRecordOf,type SessionEvent} from '@deepseek-ai/dsh-session'
+import {appendPluginRecord,pluginRecordOf,type SessionEvent} from '../compat/session-store.js'
 import type { ChannelSession } from '../domain.js'
 import type { PartnerState } from '../domain.js'
 import {isIdleContactNotice} from '../character/idle-contact.js'

@@ -1,7 +1,7 @@
 import {realpath, stat} from 'node:fs/promises'
 import {basename, dirname, isAbsolute, relative, resolve, sep} from 'node:path'
 import {ToolCallId} from '@deepseek-ai/dsh-llm'
-import {appendPluginRecord, type Session, type SessionEvent} from '@deepseek-ai/dsh-session'
+import {appendPluginRecord, type Session, type SessionEvent} from '../compat/session-store.js'
 import type {PresentedFile} from '@deepseek-ai/dsh-tool-present/types'
 import {runtimeSnapshot} from '../companions/runtime-policy.js'
 import type {ChannelSession} from '../domain.js'

@@ -20,7 +20,7 @@ import {backgroundOrigin,backgroundInput,backgroundSourceAllowed,backgroundRunRo
 import {bindBackgroundScope} from './background-scope.js'
 import {browserAudience} from '../browser/context.js'
 import {isPartnerMcpOperation} from '../mcp/tool-entry.js'
-import {nativePresentation} from '../compat/native-presentation.js'
+import {nativePresentation,toolDefinitions} from '../compat/native-presentation.js'
 import {channelReplyAllowed,directReplyTarget} from '../channels/reply-access.js'
 import {qqIdentityRelation} from '../channels/qq/identity-binding.js'
 import {qqGroupPeer} from '../channels/qq/settings.js'
@@ -70,11 +70,18 @@ export class NativeBackgroundTasks {
    if(!child){
     if(!exec.agent||isObservationAgent(exec.agent)||!runtimeSessionPolicy(this.store,exec.agent.session.id)?.rules.forceBackground)return
     if(exec.agent&&backgroundWork(exec.name,exec.arguments)){
-     const events=exec.agent.session.snapshotEvents();if(!backgroundRequired(exec.name,exec.arguments,events,exec.callId))return
+     const events=exec.agent.session.snapshotEvents()
+     const reason=backgroundRequired(exec.name,exec.arguments,events,exec.callId)
+     if(!reason)return
      const state=runtimeSnapshot(this.store),input=backgroundInput(events),route=backgroundOrigin(exec.agent.session.id,events,state.sessions,input),channel=state.channels.find(c=>c.id===route?.channelId)
      const eligible=route&&(route.kind==='local'||channel?.enabled&&channelReplyAllowed(state,route.channelId,route.userId))
      if(!eligible&&input&&isIdleContactNotice(input))return '当前自主活动的投递来源已失效，本次工作未执行'
-     if(eligible)return '本次工作尚未执行：单条长命令用原生后台 Jobs：bash/terminal_send run_in_background:true，job_list/job_output/job_kill 管理；需要独立分析或连续多步处理的目标必须先通过 partner_background_task action=start 委派子 agent；同一任务正在执行且本轮是补充或修正时使用 update 和原 taskId。input 带完整要求和已完成进度，referenceImages 按顺序传需要使用的会话图片。接收后前台简短确认并结束，不等待、轮询或重复执行。'
+     if(eligible){
+      const name=actualAction(exec.name,exec.arguments).name
+      if(reason.includes('不能重复'))return reason+'。如需补充，请用 partner_background_task action=update 和原 taskId。'
+      const job=['bash','terminal_send'].includes(name)?'单条长命令用 run_in_background:true，使用 job_list/job_output/job_kill 管理。':''
+      return name+' 本次未执行。'+reason+'。'+job+'多步任务请用 partner_background_task action=start，input 带完整要求和已完成的进度，referenceImages 按顺序传需要的会话图片。已有任务用 update 和原 taskId。接收后简短确认并结束，不等待、轮询或重复执行。'
+     }
     }
     return
    }
@@ -95,7 +102,7 @@ export class NativeBackgroundTasks {
    const child=this.children.get(agent.session.id);if(!child)return
    this.authorize(child.run,child.parent)
    if(child.resumeModel)agent.model.select(child.resumeModel)
-   const definitions=child.parent.ctx.tools.definitions(child.parent).filter(t=>this.childToolAllowed(child.run,t.name)&&(workTools.has(t.name)||isPartnerMcpOperation(this.store,child.run.ownerCompanionId,t.name)))
+   const definitions=toolDefinitions(child.parent.ctx.tools,child.parent).filter(t=>this.childToolAllowed(child.run,t.name)&&(workTools.has(t.name)||isPartnerMcpOperation(this.store,child.run.ownerCompanionId,t.name)))
    const workspace='\n任务文件位置：'+JSON.stringify({sourceDirectory:child.run.background!.sourceCwd,taskDirectory:child.run.background!.cwd})+'\n前台随任务交接参考图时，调用 generate_image 留空 referenceImages，由平台直接带入。任务列出可用的历史图编号时，可按要求选取。'
    child.disposers=[agent.ctx.systemPrompt.section({name:'partner-background-task',order:-8,interpolate:false,text:instruction+workspace}),...definitions.map(t=>agent.ctx.tools.register({...t}))]
    child.agent=agent
@@ -158,7 +165,7 @@ export class NativeBackgroundTasks {
     }
     const visible=(runs:readonly ExecutionRun[])=>runs.filter(r=>owned(r)||inGroup(r))
     const admittedTools=()=>{
-     if(!exec.toolSet)return parent.ctx.tools.definitions(parent).map(t=>t.name)
+     if(!exec.toolSet)return toolDefinitions(parent.ctx.tools,parent).map(t=>t.name)
      let admitted=exec.toolSet.view(offered)
      if(!admitted.size&&parent!==offered)admitted=exec.toolSet.view(parent)
      if(!admitted.size)throw Error('当前回合的工具授权已结束')

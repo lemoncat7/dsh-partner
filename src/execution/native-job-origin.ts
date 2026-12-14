@@ -1,4 +1,4 @@
-import { appendPluginRecord, pluginRecordOf, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, pluginRecordOf, type Session, type SessionEvent } from '../compat/session-store.js'
 import type { ChannelSession, PartnerState } from '../domain.js'
 import { inputOrigin } from '../channels/input-origin.js'
 import { directReplyTarget, channelReplyAllowed } from '../channels/reply-access.js'

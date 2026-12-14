@@ -23,7 +23,7 @@ test('bounded lookups and their announced tool list stay foreground even after r
 })
 
 test('executable or continuing work must hand off; discovery and failed attempts do not count',()=>{
- for(const name of ['generate_image','edit_image','bash','write','partner_browser'])assert.match(backgroundRequired(name,{action:'open'},[user]),/后台/)
+ for(const name of ['generate_image','edit_image','bash','partner_browser'])assert.match(backgroundRequired(name,{action:'open'},[user]),/后台/)
  assert.equal(backgroundRequired('partner_browser',{action:'recent'},[user]),undefined)
  assert.match(backgroundRequired('partner_tools',{action:'call',name:'partner_browser',argumentsJson:'{"action":"open"}'},[user]),/后台/)
  const wrappedFailure=call('partner_tools',{action:'call',name:'custom_work',argumentsJson:'{}'},'wrapped')
@@ -90,4 +90,24 @@ test('single native background commands and job controls stay in the parent with
  const accepted=[user,call('partner_background_task',{action:'start'},'start'),{type:'tool/result',data:{message:{toolCallId:'start',content:[{type:'text',text:JSON.stringify({kind:'partner-background-v1',taskId:'t',status:'running'})}]}}}]
  assert.match(backgroundRequired('bash',{run_in_background:true},accepted),/不能重复/)
  assert.equal(backgroundRequired('job_output',{job_id:'existing'},accepted),undefined)
+})
+
+test('file and resource lookups leave two foreground edits available in a role turn',()=>{
+ const events=[user]
+ for(const name of ['read','glob','read_image','grep','list_mcp_resources','list_mcp_resource_templates','read_mcp_resource','read']){
+  const id=String(events.length)
+  assert.equal(backgroundRequired(name,{},events),undefined)
+  events.push(call(name,{},id),result(id))
+ }
+ const wrapped={action:'call',name:'read',argumentsJson:'{}'}
+ events.push(call('partner_tools',wrapped,'nested'),result('nested'))
+ for(const name of ['write','edit']){
+  assert.equal(backgroundRequired(name,{},events),undefined)
+  events.push(call(name),result(name))
+ }
+ assert.equal(backgroundRequired('partner_tools',wrapped,events),undefined)
+ assert.equal(backgroundRequired('glob',{},events),undefined)
+ assert.match(backgroundRequired('edit',{},events),/两个执行步骤/)
+ assert.match(backgroundRequired('bash',{},[user]),/执行型任务/)
+ assert.match(backgroundRequired('read_and_write',{},events),/两个执行步骤/)
 })

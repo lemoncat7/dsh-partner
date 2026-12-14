@@ -1,4 +1,4 @@
-import { nativePresentation } from '../compat/native-presentation.js'
+import { nativePresentation, toolSchemas } from '../compat/native-presentation.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolRuntime } from '@deepseek-ai/dsh-tools'
@@ -39,7 +39,7 @@ export function operationToolAccess(requested: readonly string[], visible: reado
 
 /** Model visibility and execution use one policy, including scope-local MCP tools. */
 export function restrictExecutionTools(ctx: Context & { tools: ToolRuntime }, agent: Agent, requested: readonly string[]): void {
-  const policy = operationToolAccess(requested, ctx.tools.schemas(agent).map(tool => tool.name))
+  const policy = operationToolAccess(requested, toolSchemas(ctx.tools,agent).map(tool => tool.name))
   const allowed = new Set(policy.allowed)
   ctx.tools.guard(exec => policy.denial(exec.name, exec.arguments))
   nativePresentation(ctx, tools => tools.filter(tool => allowed.has(tool.name)))

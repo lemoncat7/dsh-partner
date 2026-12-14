@@ -51,7 +51,7 @@ function work(name:string,args:Record<string,any>):boolean {
  return needsTaskPreamble(name,args)
 }
 function substantial(name:string,args:Record<string,any>):boolean {
- return ['subagent','subagent_fork','spawn_agent','fork_agent','generate_image','edit_image','image_gen.imagegen','bash','exec','exec_command','terminal','run_code','write','edit','str_replace_editor','ssh','ssh_exec','ssh_terminal_open','ssh_terminal_send','partner_browser','partner_work_execute'].includes(name)
+ return ['subagent','subagent_fork','spawn_agent','fork_agent','generate_image','edit_image','image_gen.imagegen','bash','exec','exec_command','terminal','run_code','str_replace_editor','ssh','ssh_exec','ssh_terminal_open','ssh_terminal_send','partner_browser','partner_work_execute'].includes(name)
   ||['run','execute'].includes(args.action)
 }
 export function backgroundWork(name:string,args:unknown):boolean {const action=actualAction(name,args);return work(action.name,action.args)}
@@ -81,6 +81,6 @@ export function backgroundRequired(name:string,args:unknown,events:readonly Sess
   const c=actualAction(e.data.name,e.data.arguments)
   if(!work(c.name,c.args)||isLightweightLookup(c.name,c.args))continue
   calls++
-  if(calls>=2)return '本轮已有多步实际执行，后续工作必须先交原生后台'
+  if(calls>=2)return '本轮已完成两个执行步骤，后续工作必须先交原生后台'
  }
 }

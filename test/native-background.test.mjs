@@ -787,3 +787,15 @@ test('pending completion review survives recovery and explicit stop prevents a l
  gate.resolve();await waitFor(()=>!f.service.reviews.size)
  assert.equal(run.status,'canceled');assert.ok(run.background.stoppedAt);assert.equal(f.sent.length,0)
 })
+
+test('foreground denials explain the actual rule and reserve Jobs advice for commands',async t=>{
+ const f=await fixture(t),guard=(name)=>f.guards[0]({...f.exec,name,arguments:{}})
+ f.setEvents([f.event('input'),...['write','edit'].flatMap(name=>[
+  {type:'tool/call',data:{name,arguments:{},callId:name}},
+  {type:'tool/result',data:{message:{toolCallId:name,isError:false,content:[]}}}
+ ])])
+ assert.equal(guard('read'),undefined)
+ assert.match(guard('write'),/两个执行步骤/)
+ assert.doesNotMatch(guard('edit'),/run_in_background|长命令/)
+ assert.match(guard('bash'),/run_in_background/)
+})
