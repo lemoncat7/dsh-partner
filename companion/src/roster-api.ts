@@ -1,3 +1,4 @@
+import type { AnimaRuntime } from './anima-runtime.js'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ServerResponse } from 'node:http'
@@ -8,47 +9,136 @@ import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import type { WebServer, Connection } from './http.js'
 import { httpError, readObject, sendError, sendJson } from './http.js'
 import { partnerId, Roster } from './roster.js'
-import { apiPath, maxImageBytes } from './shared-state.js'
+import { Channels } from './channels.js'
+import { DailyJournal } from './journal.js'
+import { nativeDirect } from './native-direct.js'
+import { createTrial } from './trial.js'
+import { legacyImport } from './legacy-import.js'
+import { conversationHistory, recentConversation } from './recent-conversation.js'
+import type { localPortraits } from './portrait-library.js'
+import { GroupSessions } from './group-sessions.js'
+import { apiPath, maxImageBytes, publicRoomId } from './shared-state.js'
 
-export function registerRoster(ctx: Context, web: WebServer, store: Roster, workspace: Workspace): () => void {
+export function registerRoster(
+  ctx: Context, web: WebServer, store: Roster, workspace: Workspace,
+  portraits: Awaited<ReturnType<typeof localPortraits>>, engine?: AnimaRuntime
+): () => void {
   const connection = ctx.get('connection') as Connection
-  const pending = new Map<string, Promise<{ session: string; initialize: boolean }>>()
+  const lifetime = new AbortController()
+  const groups = new GroupSessions(ctx,workspace,store.rooms,lifetime.signal)
+  const journal = new DailyJournal(ctx,store,engine)
+  const channels:Channels = new Channels(ctx,store,undefined,workspace.path,undefined,
+    event=>groups.recordPrivate(event),engine?journal:undefined,nativeDirect(ctx,workspace,store,conversation),
+    input=>groups.nativeGroup(input))
+  store.rooms.groups.recent=(owner,group)=>channels.recentGroup(owner,group)
+  const trial=createTrial(ctx)
+  const recent = recentConversation(ctx)
+  const history = conversationHistory(ctx)
+  const pending = new Map<string, Promise<{ session: SessionId }>>()
   const streams = new Set<ServerResponse>()
   let closed = false
 
-  async function conversation(id: string, source: string) {
-    const { session, ready, name } = store.reserveChat(id, source)
-    let sessionId = session as SessionId
-    if (ctx.workspaceRegistry.archivedSessionIds.includes(sessionId))
-      throw httpError(409, '这段对话已归档，请在 DSH 中恢复后再打开。')
-    const attached = workspace.sessionIds.includes(sessionId)
-    if (ready && !attached) throw httpError(409, '关联的对话已移出相伴工作区，请在 DSH 会话列表中查看。')
+  async function details(id:string,brief=false) {
+    if (brief) return store.mind(id)
+    store.channelProfile(id)
+    const page=await journal.view(id)
+    if (closed || channels.isRemoving(id)) throw httpError(409,'角色已发生变化，请重新打开。')
+    return {...store.mind(id),journal:page}
+  }
+
+  async function groupConversation(id:string, version:unknown) {
+    const room=store.rooms.opening(id,version)
+    const sid=room.session as SessionId
+    const current=ctx.workspaceRegistry.get(workspace.id)
+    if (!current) throw httpError(409,'同伴工作区已移除。')
+    const attached=current.sessionIds.includes(sid)
+    if (ctx.workspaceRegistry.archivedSessionIds.includes(sid) || (room.ready&&!attached))
+      throw httpError(409,'原群会话已归档或移出工作区，在群设置中可以开始新会话。')
+    if (!room.ready) {
+      if (!attached) {
+        const created=await ctx.sessionController.create({sessionId:sid,workspaceId:workspace.id})
+        if(created.sessionId!==sid)throw httpError(409,'未能创建独立群会话，请重试。')
+      }
+      await ctx.sessionController.rename({sessionId:sid,title:'群聊 · '+room.name})
+      lifetime.signal.throwIfAborted()
+      store.rooms.finish(id,room.version,sid)
+    }
+    return {session:sid}
+  }
+
+  // An owner click and an authorized channel message can arrive together.
+  // Both must wait for the same fully attached and named session.
+  async function conversation(id: string, source: string): Promise<{ session: SessionId }> {
+    if (closed || channels.isRemoving(id)) throw httpError(409, '这位伙伴正在更新，请稍后重试。')
+    let job = pending.get(id)
+    if (!job) {
+      job = openConversation(id, source).finally(() => pending.delete(id))
+      pending.set(id, job)
+    }
+    return job
+  }
+  async function openConversation(id: string, source: string) {
+    const registry = ctx.workspaceRegistry
+    if (!registry.get(workspace.id)) throw httpError(409, '同伴工作区已移除，请恢复后再打开。')
+    const { session, ready, name } = store.reserveChat(id, source, registry.archivedSessionIds)
+    const sessionId = session as SessionId
+    const attached = () => registry.get(workspace.id)?.sessionIds.includes(sessionId)
+    const verify = () => {
+      lifetime.signal.throwIfAborted()
+      if (registry.archivedSessionIds.includes(sessionId) || !attached())
+        throw httpError(409, '会话已归档或移出同伴工作区，请重新打开。')
+    }
     if (!ready) {
       await mkdir(join(workspace.path, id), { recursive: true, mode: 0o700 })
-      if (!attached) {
+      lifetime.signal.throwIfAborted()
+      if (!attached()) {
         const created = await ctx.sessionController.create({ sessionId, workspaceId: workspace.id })
-        sessionId = created.sessionId
+        if (created.sessionId !== sessionId) throw httpError(409, '未能创建专属会话，请重试。')
       }
+      verify()
       await ctx.sessionController.rename({ sessionId, title: name })
-      store.finishChat(id, sessionId, source)
     }
-    return { session: sessionId, initialize: !ready }
+    verify()
+    if (!ready) store.finishChat(id, sessionId, source)
+    return { session: sessionId }
   }
 
   const unregister = web.register({
     kind: 'prefix',
     path: apiPath,
-    handler: async (req, res) => {
+    handler: async (req, res, authenticated) => {
       try {
-        const admission = connection.admit(req)
-        if ('rejection' in admission) throw httpError(admission.rejection, '请登录当前 DSH 后访问相伴。')
+        // DSH 0.3 calls required web routes with its authenticated Peer.
+        // Only older carriers need the explicit Node request admission.
+        const admission = authenticated ? {peer:authenticated} : connection.admit(req)
+        if ('rejection' in admission) throw httpError(admission.rejection, '请登录当前 DSH 后访问同伴。')
         const { peer } = admission
-        if (peer.principal.kind !== 'owner' || peer.signal.aborted)
+        if (peer?.principal?.kind !== 'owner' || !peer.signal || peer.signal.aborted)
           throw httpError(403, '需要当前 DSH 所有者权限。')
         const url = new URL(req.url ?? '/', 'http://companions.local')
         const action = url.pathname.slice(apiPath.length + 1)
         if (req.method === 'GET') {
-          if (action === 'state') return sendJson(res, 200, store.snapshot())
+          if (action.startsWith('rooms/mentions/')) return sendJson(res,200,groups.mentions(action.slice('rooms/mentions/'.length)))
+          if (action === 'state') return sendJson(res, 200, { ...store.snapshot(), portraitRevision: portraits?.revision })
+          if (action.startsWith('mind/')) return sendJson(res, 200, await details(partnerId(action.slice(5)),url.searchParams.get('brief')==='1'))
+          if (action.startsWith('recent/') || action.startsWith('history/')) {
+            const timeline = action.startsWith('history/')
+            const id = partnerId(action.slice(timeline ? 8 : 7))
+            const cursor = timeline ? url.searchParams.get('before') : null
+            if (cursor !== null && (!/^[1-9]\d{0,15}$/.test(cursor) || !Number.isSafeInteger(Number(cursor))))
+              throw httpError(400,'时间线位置无效。')
+            const sessionId = store.linkedSession(id) as SessionId | undefined
+            if (!sessionId) return sendJson(res, 200, { turns: [] })
+            const available = () => !ctx.workspaceRegistry.archivedSessionIds.includes(sessionId) &&
+              ctx.workspaceRegistry.get(workspace.id)?.sessionIds.includes(sessionId)
+            if (!available())
+              throw httpError(409, '关联的会话已归档或移出同伴工作区。')
+            const page = timeline ? await history(sessionId,peer.signal,cursor === null ? undefined : Number(cursor))
+              : { turns: await recent(sessionId,peer.signal) }
+            if (closed || peer.signal.aborted || !available() || store.linkedSession(id)!==sessionId)
+              throw httpError(409,'关联的会话已变更，请重新打开。')
+            return sendJson(res, 200, page)
+          }
           if (action === 'events') {
             res.writeHead(200, {
               'Content-Type': 'text/event-stream',
@@ -72,46 +162,101 @@ export function registerRoster(ctx: Context, web: WebServer, store: Roster, work
             if (String(store.revision) !== String(last)) notify(store.revision, '')
             return
           }
-          if (action.startsWith('images/')) {
-            const image = store.image(action.slice(7))
+          if (action.startsWith('images/') || action.startsWith('portraits/')) {
+            const uploaded = action.startsWith('images/') ? store.image(action.slice(7)) : undefined
+            const bytes = uploaded?.bytes ?? await portraits?.read(action.slice(10), peer.signal)
+            if (!bytes || peer.signal.aborted) throw httpError(404, '当前服务器没有这张卡面。')
             res.writeHead(200, {
-              'Content-Type': image.mime,
-              'Content-Length': image.bytes.byteLength,
-              'Cache-Control': 'private, no-store',
+              'Content-Type': uploaded?.mime ?? 'image/webp',
+              'Content-Length': bytes.byteLength,
+              'Cache-Control': uploaded ? 'private, no-store' : 'private, max-age=31536000, immutable',
               'X-Content-Type-Options': 'nosniff',
             })
-            res.end(image.bytes)
+            res.end(bytes)
             return
           }
         }
-        if (req.method !== 'POST') throw httpError(404, '未知的相伴接口。')
+        if (req.method !== 'POST') throw httpError(404, '未知的同伴接口。')
         if (req.headers['x-dsh-companions-request'] !== '1') throw httpError(403, '请求来源无效。')
         const source = String(req.headers['x-companions-client'] ?? '').slice(0, 64)
-        const body = await readObject(req, Math.ceil(maxImageBytes / 3) * 4 + 128_000)
+        const body = await readObject(req, ['channels','continuity','legacy','rooms','room-chat','journal'].includes(action)?32_768:Math.ceil(maxImageBytes / 3) * 4 + 512_000)
         if (peer.signal.aborted) throw httpError(401, 'DSH 登录已失效。')
-        if (closed) throw httpError(503, '相伴正在更新，请稍后重试。')
-        if (action === 'chat') {
-          const id = partnerId(body.id)
-          let job = pending.get(id)
-          if (!job) {
-            job = conversation(id, source).finally(() => pending.delete(id))
-            pending.set(id, job)
+        if (closed) throw httpError(503, '同伴正在更新，请稍后重试。')
+        if (action==='journal' || action==='mind') {
+          const id=partnerId(body.id)
+          if (channels.isRemoving(id)) throw httpError(409,'角色正在移除。')
+          store.channelProfile(id)
+          if (action==='journal') await journal.manage(id,body,source)
+          else {
+            const old=(body.op==='remove' || body.op==='edit') ?
+              store.mind(id).notes.find(n=>n.id===body.noteId) : undefined
+            store.change('mind',body,source)
+            if (old && old.status==='active' && (body.op==='remove' || old.text!==body.text))
+              await journal.invalidate(id,old.text,old.at)
+            if (body.op==='policy' && body.policy==='automatic') void journal.catchUp(id)
           }
-          return sendJson(res, 200, await job)
+          return sendJson(res,200,await details(id,action==='mind' && body.brief===true))
         }
-        if (action === 'remove' && pending.has(partnerId(body.id)))
-          throw httpError(409, '这位伙伴的对话正在打开，请稍后重试。')
+        if (action === 'continuity') return sendJson(res,200,store.privateWindows(body))
+        if (action === 'channels') return sendJson(res,200,await channels.manage(body,peer.signal))
+        if (action === 'trial') {
+          const controller=new AbortController()
+          const stop=()=>controller.abort()
+          res.once('close',stop)
+          try {
+            const signal=AbortSignal.any([peer.signal,lifetime.signal,controller.signal])
+            const result=await trial(body,signal)
+            if(!signal.aborted) sendJson(res,200,result)
+          } finally { res.off('close',stop) }
+          return
+        }
+        if (action === 'legacy') return sendJson(res,200,await legacyImport(workspace.path,store,body,source,
+          AbortSignal.any([peer.signal,lifetime.signal])))
+        if (action === 'rooms') return sendJson(res,200,store.rooms.manage(body,id=>pending.has(id)))
+        if (action === 'room-chat') {
+          if(body.id===publicRoomId)return sendJson(res,200,await groups.open())
+          const {id,version}=store.rooms.opening(body.id,body.version)
+          let job=pending.get(id)
+          if(!job) {
+            job=groupConversation(id,version).finally(()=>pending.delete(id))
+            pending.set(id,job)
+          }
+          return sendJson(res,200,await job)
+        }
+        if (action === 'engine') {
+          if (!engine && body.op !== 'status') throw httpError(503, '当前宿主未配置原版引擎。')
+          return sendJson(res,200,engine ? await engine.manage(body) : {available:false})
+        }
+        if (action === 'chat') return sendJson(res, 200, await conversation(partnerId(body.id), source))
+        if (action === 'remove') {
+          const id=partnerId(body.id)
+          if (pending.has(id)) throw httpError(409, '这位伙伴的对话正在打开，请稍后重试。')
+          return sendJson(res,200,await channels.deleting(id,async()=>{
+            journal.cancel(id)
+            if (engine) {
+              store.mind(id)
+              await engine.remove(id)
+            }
+            return store.change(action,body,source)
+          }))
+        }
         sendJson(res, 200, store.change(action, body, source))
       } catch (error) {
         sendError(res, error)
       }
     },
   })
+  channels.start()
+  journal.start()
   return () => {
     closed = true
+    journal.close()
+    lifetime.abort()
+    channels.close()
     unregister()
     for (const res of streams) res.end()
-    if (pending.size) void Promise.allSettled(pending.values()).then(() => store.close())
+    const jobs=[...pending.values(),...groups.pending()]
+    if (jobs.length) void Promise.allSettled(jobs).then(() => store.close())
     else store.close()
   }
 }

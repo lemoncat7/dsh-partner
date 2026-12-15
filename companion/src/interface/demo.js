@@ -24,12 +24,13 @@ const selectionStatus = get('selected');
 const editor = get('editor');
 const editForm = get('edit-form');
 const picker = makePortraitPicker();
+const recentChats = new Map();
 const inspector = get('inspect');
 const deleteDialog = get('delete-partner');
 const deleteConfirm = get('delete-confirm');
 const deleteCancel = get('delete-cancel');
 const deleteStatus = get('delete-status');
-const tabs = [...get('profile-tabs').querySelectorAll('button')];
+
 const cardNodes = new Map();
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 let visibleSlots = new Map();
@@ -58,8 +59,8 @@ function restorePartner(item) {
   const group = item?.group === 'boy' || item?.group === 'girl' ? 'child' : item?.group;
   if (!item || typeof item.id !== 'string' || !item.id.startsWith('new-') || !Object.hasOwn(appearances,group)) return;
   const level = isReviewPartner(item.id) && Number.isInteger(item.reviewLevel) &&
-    item.reviewLevel >= 1 && item.reviewLevel <= 5 ? item.reviewLevel : 1;
-  return {id:item.id,level,version:item.version,storedPortrait:item.portrait,...partnerAppearance(group,item),
+    item.reviewLevel >= 1 && item.reviewLevel <= 5 ? item.reviewLevel : item.mind?.level || 1;
+  return {id:item.id,level,mind:item.mind,version:item.version,storedPortrait:item.portrait,...partnerAppearance(group,item),
     name:cleanText(item.name,'新伙伴',20),role:cleanText(item.role,'',32),bio:cleanText(item.bio,'',180)};
 }
 for (const item of saved.created || []) {
@@ -73,19 +74,17 @@ let selected = partners.find(partner => partner.id === reviewFocus) || partners[
 let profilePartner = null;
 let editTarget = null;
 let editorPartnerId;
-let activeTab = 'overview';
-let memoryFilter = '全部';
-let activityFilter = '全部';
 let pendingChat;
 let pendingDeletion;
 
 function enterProfile() {
   if (!profile.hidden || !selected) return;
-  companionMotion.open(galleryView,profile,cardNodes.get(selected),() => openProfile(selected));
+  companionMotion.open(galleryView,profile,cardNodes.get(selected),keepGallery => openProfile(selected,keepGallery));
 }
 
 function leaveProfile(animate = true) {
   if (profile.hidden) return;
+  clearFeedback();
   const card = cardNodes.get(selected);
   const show = () => {
     profile.hidden = true;
@@ -184,7 +183,11 @@ function setCardLabel(card, partner, active) {
   const name = caption.querySelector('strong');
   const level = caption.querySelector('.level');
   const levelText = 'Lv. ' + partner.level;
-  if (name.textContent !== partner.name) name.textContent = partner.name;
+  if (name.textContent !== partner.name) {
+    name.textContent = partner.name;
+    const length = Array.from(partner.name).length;
+    name.dataset.size=length<=3?'short':length<=5?'medium':'long';
+  }
   if (level.textContent !== levelText) level.textContent = levelText;
   card.setAttribute('aria-label',(active ? '进入' : '选择') + partner.name + '，亲密度 ' + partner.level + ' 级');
 }
@@ -200,7 +203,15 @@ function registerPartner(partner) {
   art.setAttribute('aria-hidden','true');
   const caption = make('span','card-caption');
   caption.setAttribute('aria-hidden','true');
-  caption.append(make('strong','',partner.name),make('span','level','Lv. ' + partner.level));
+  const title=make('span','inscription');
+  title.append(make('strong',''));
+  const rank=make('span','bond-rank');
+  const gems=make('i','gems');
+  for (let n=0;n<5;n++) gems.append(make('i','gem'));
+  rank.append(make('span','level'),gems);
+  const inset=make('span','legend');
+  inset.append(title,rank);
+  caption.append(inset);
   card.append(art,caption);
   card.onclick = () => {
     if (deck.classList.contains('moving')) return;
@@ -251,6 +262,8 @@ function showGalleryPortrait(partner) {
     const previous = galleryPortrait.lastElementChild;
     const layer = make('div','gallery-portrait-layer');
     if (image.classList.contains('silhouette')) layer.classList.add('silhouette-layer');
+    layer.dataset.form=partner.group;
+    layer.toggleAttribute('data-photo',!partner.cutout);
     layer.append(image);
     if (previous && !reducedMotion.matches) {
       previous.classList.add('receding');
@@ -282,7 +295,8 @@ function updatePager(index) {
 }
 
 function updateGalleryPreview(partner) {
-  const intro = preferences[partner.id]?.identity?.drive || partner.bio;
+  const identity = preferences[partner.id]?.identity;
+  const intro = cleanExcerpt(identity?.roleText).slice(0,120) || identity?.drive || partner.bio || '';
   if (galleryIntro.textContent !== intro) galleryIntro.textContent = intro;
   if (!galleryPlace.textContent) galleryPlace.textContent = '角色设定';
   galleryNote.toggleAttribute('data-empty',!intro);
@@ -310,7 +324,10 @@ function layoutCards(position, moving = false) {
     } else if (card.hasAttribute('data-wrap')) {
       card.removeAttribute('data-wrap');
     }
-    if (!moving) card.style.setProperty('--slot',slot);
+    if (!moving) {
+      card.style.setProperty('--slot',slot);
+      card.lastElementChild.firstElementChild.style.removeProperty('translate');
+    }
     if (!card.firstElementChild.dataset.appearance || (oldSlot === undefined && card.querySelector('img[data-failed]'))) setCardArt(card,partner);
     nextSlots.set(card,slot);
   }
@@ -359,434 +376,6 @@ function cycle(direction, focusCard = false) {
   coastTo(target,0,focusCard);
 }
 
-function preferenceForm(form, changes, saved) {
-  const status=make('p','delete-status');
-  status.setAttribute('role','alert');
-  status.hidden=true;
-  form.append(status);
-  form.onsubmit=async event=>{
-    event.preventDefault();
-    if (form.inert) return;
-    const partner=profilePartner;
-    const values=changes();
-    form.inert=true;
-    status.hidden=true;
-    try {
-      await portraits.host('preferences',{id:partner.id,changes:values});
-      localEpoch++;
-      const options=currentOptions(partner);
-      for (const [key,value] of Object.entries(values)) {
-        options[key]=key==='corrections' || key==='channels' ? {...options[key],...value}:value;
-      }
-      if (profilePartner===partner && form.isConnected) saved();
-    } catch (error) {
-      status.textContent=error.message;
-      status.hidden=false;
-    } finally { form.inert=false; }
-  };
-}
-
-const memoryKinds = ['全部','共同经历','偏好','约定'];
-const activityKinds = ['全部','进行中','对话','记忆'];
-const memoryModes = { review: '确认后收录', automatic: '自动收录', paused: '暂停收录' };
-const spaceThemes = { violet:'暮紫', blue:'深海蓝', olive:'青苔绿' };
-
-function sampleFor(partner = profilePartner) {
-  return profileSamples[partner.id] || {};
-}
-
-function currentOptions(partner = profilePartner) {
-  return preferences[partner.id] ??= {};
-}
-
-function spaceThemeFor(partner) {
-  const theme = preferences[partner.id]?.spaceTheme;
-  return Object.hasOwn(spaceThemes,theme) ? theme : appearances[partner.group].spaceTheme;
-}
-
-function makeButton(label, method, className = 'text-action') {
-  const button = make('button',className,label);
-  button.type = 'button';
-  button.onclick = method;
-  return button;
-}
-
-function record(title, copy, date, heading = 'h3') {
-  const item = make('article','record');
-  const label = make(heading,'',title);
-  if (date) label.append(make('time','',date));
-  item.append(label,make('p','',copy));
-  return item;
-}
-
-function paneHeading(title, button) {
-  const header = make('header','pane-heading');
-  header.append(make('h3','',title));
-  if (button) header.append(button);
-  return header;
-}
-
-function factGrid(data) {
-  const list = make('dl','fact-grid');
-  for (const [label,value] of data) {
-    const row = make('div');
-    row.append(make('dt','',label),make('dd','',value));
-    list.append(row);
-  }
-  return list;
-}
-
-function profileSetting(field, partner = profilePartner) {
-  return preferences[partner.id]?.identity?.[field] ?? sampleFor(partner)[field] ?? '';
-}
-
-function memoryText(memory) {
-  return currentOptions().corrections?.[memory.id] ?? memory.detail;
-}
-
-function inspectDialog(title, nodes) {
-  get('inspect-title').textContent = title;
-  get('inspect-body').replaceChildren(...nodes);
-  if (!inspector.open) inspector.showModal();
-}
-
-function renderCurrentTab() {
-  updateMood();
-  const renders = { overview: renderOverview, activity: renderActivity, memory: renderMemory, identity: renderIdentity, channels: renderChannels };
-  get(activeTab).replaceChildren(...renders[activeTab]());
-}
-
-function chooseTab(id, focus = false) {
-  const contentTop = get('profile-content').getBoundingClientRect().top + window.scrollY;
-  const stickyOffset = get('profile-bar').offsetHeight;
-  const contentScroll = Math.max(0,contentTop - stickyOffset);
-  const restoreScroll = window.scrollY > contentScroll;
-  activeTab = id;
-  for (const tab of tabs) {
-    const picked = tab.getAttribute('aria-controls') === id;
-    tab.setAttribute('aria-selected',String(picked));
-    tab.tabIndex = picked ? 0 : -1;
-    get(tab.getAttribute('aria-controls')).hidden = !picked;
-    if (picked && focus) tab.focus({ preventScroll: true });
-  }
-  renderCurrentTab();
-  if (restoreScroll) window.scrollTo(0,contentScroll);
-}
-
-function updateProfile(partner) {
-  const heading = get('profile-name');
-  heading.textContent = partner.name;
-  heading.classList.toggle('long-name',[...partner.name].length > 7);
-  const bio = get('profile-bio');
-  bio.textContent = partner.bio;
-  bio.hidden = !partner.bio;
-  get('affinity').textContent = '亲密度 Lv.' + partner.level;
-  get('profile-sample').hidden = !Object.hasOwn(profileSamples,partner.id);
-  get('talk').firstChild.textContent = nativeLinks.includes(partner.id) ? '继续对话' : '开始对话';
-  get('portrait-art').replaceChildren(artwork(partner.portrait));
-  get('chat-status').hidden = true;
-  get('talk').disabled = Boolean(pendingChat);
-  profile.style.setProperty('--accent',partner.color);
-  profile.dataset.spaceTheme = spaceThemeFor(partner);
-}
-
-function updateMood() {
-  const mood = get('profile-mood');
-  const sample = sampleFor();
-  mood.hidden = !sample.mood || currentOptions().mood === false;
-  if (mood.hidden) return;
-  mood.textContent = sample.mood;
-  mood.setAttribute('aria-label','伙伴情绪 · ' + sample.mood);
-  mood.onclick = () => inspectDialog('伙伴情绪',[
-    record(sample.mood,sample.moodNote),
-    make('p','inspect-note','示例角色状态，可在配置中隐藏。'),
-  ]);
-}
-
-function openProfile(partner) {
-  profilePartner = partner;
-  galleryView.hidden = true;
-  profile.hidden = false;
-  memoryFilter = '全部';
-  activityFilter = '全部';
-  updateProfile(partner);
-  chooseTab('overview');
-  window.scrollTo(0,0);
-  get('profile-name').focus({preventScroll:true});
-}
-
-function showProgress(run) {
-  inspectDialog(run.title,[
-    factGrid([['状态','进行中'],['最近更新',run.updated]]),record('当前进度',run.detail),
-  ]);
-}
-
-function runCard(run) {
-  const card = record(run.title,run.detail,run.updated);
-  card.append(makeButton('查看进展 ↗',() => showProgress(run)));
-  return card;
-}
-
-function renderOverview() {
-  const {run, activity = [], memories = []} = sampleFor();
-  const feature = make('section','overview-panel overview-feature');
-  const actions = make('div','overview-actions');
-  if (run) {
-    feature.append(make('p','overview-kicker running','进行中'),make('h3','',run.title),make('p','',run.detail));
-    actions.append(makeButton('查看进展 ↗',() => showProgress(run)),make('time','',run.updated));
-  } else if (memories.length) {
-    const latest = memories[0];
-    feature.append(make('p','overview-kicker','最近记忆'),make('h3','',latest.title),make('p','',memoryText(latest)));
-    actions.append(makeButton('查看来源 ↗',() => showMemorySource(latest)));
-  } else {
-    const returning = nativeLinks.includes(profilePartner.id);
-    feature.append(
-      make('p','overview-kicker',returning ? '对话' : '初次见面'),
-      make('h3','',returning ? '已关联 DSH 会话' : '认识这位伙伴'),
-      make('p','',returning ? '从上方继续对话，接着之前的内容聊。' : '身份里可以补充角色动机、说话方式和相处约定。'),
-    );
-    actions.append(makeButton('查看身份 ↗',() => chooseTab('identity',true)));
-  }
-  feature.append(actions);
-
-  const recent = make('section','overview-panel overview-activity');
-  const recentHeader = make('header');
-  recentHeader.append(make('h3','','最近互动'),makeButton('全部记录 ↗',() => chooseTab('activity',true)));
-  recent.append(recentHeader);
-  if (activity.length) {
-    const list = make('ul','room-recent');
-    for (const entry of activity.slice(0,2)) {
-      const item = make('li');
-      item.append(make('span','',entry.title),make('time','',entry.time));
-      list.append(item);
-    }
-    recent.append(list);
-  } else {
-    recent.append(make('p','overview-empty','还没有互动记录。'));
-  }
-  const memory = make('div','overview-memory');
-  memory.append(make('p','',memories.length ? memories.length + ' 条共同记忆' : '暂无记忆'),
-    makeButton('查看记忆 ↗',() => chooseTab('memory',true)));
-  recent.append(memory);
-  const layout = make('div','overview-layout');
-  layout.append(feature,recent);
-  return [layout];
-}
-
-function filterGroup(items, value, label, onChoose) {
-  const group = make('div','memory-filters');
-  group.setAttribute('role','group');
-  group.setAttribute('aria-label',label);
-  for (const item of items) {
-    const button = makeButton(item,() => {
-      onChoose(item);
-      [...get(activeTab).querySelectorAll('.memory-filters button')].find(node => node.textContent === item)?.focus();
-    },'');
-    button.setAttribute('aria-pressed',String(item === value));
-    group.append(button);
-  }
-  return group;
-}
-
-function renderActivity() {
-  const sample = sampleFor();
-  const nodes = [
-    paneHeading('活动记录'),
-    filterGroup(activityKinds,activityFilter,'记录类型',value => { activityFilter = value; renderCurrentTab(); }),
-  ];
-  if (sample.run && ['全部','进行中'].includes(activityFilter)) nodes.push(runCard(sample.run));
-  const events = (sample.activity || []).filter(event => activityFilter === '全部' || event.kind === activityFilter);
-  if (events.length) {
-    const days = new Map();
-    for (const entry of events) {
-      if (!days.has(entry.time)) days.set(entry.time,[]);
-      days.get(entry.time).push(entry);
-    }
-    const timeline = make('ol','space-timeline');
-    for (const [date,entries] of days) {
-      const day = make('li','space-day');
-      const posts = make('div','space-posts');
-      day.append(make('time','space-date',date),posts);
-      for (const entry of entries) {
-        const post = record(entry.title,entry.detail,'','h4');
-        post.classList.add('space-post');
-        post.querySelector('h4').before(make('span','space-post-type',entry.kind));
-        const memory = (sample.memories || []).find(entryMemory => entryMemory.id === entry.memory);
-        if (memory) post.append(makeButton('查看来源 ↗',() => showMemorySource(memory)));
-        posts.append(post);
-      }
-      timeline.append(day);
-    }
-    nodes.push(timeline);
-  }
-  if (nodes.length === 2) nodes.push(record('暂无记录','这个伙伴还没有这类记录。'));
-  return nodes;
-}
-
-function showMemorySource(memory) {
-  inspectDialog('记忆来源',[
-    record(memory.title,memoryText(memory)),
-    make('p','inspect-copy','DSH 主会话 · ' + memory.date),
-    make('blockquote','sample-quote','“' + memory.quote + '”'),
-  ]);
-}
-
-function editMemory(memory) {
-  const form = make('form','inline-form');
-  const label = make('label','','记忆内容');
-  label.htmlFor = 'memory-edit-value';
-  const field = make('textarea');
-  field.id = label.htmlFor;
-  field.rows = 3;
-  field.required = true;
-  field.oninput=()=>field.setCustomValidity(field.value.trim() ? '' : '请输入记忆内容。');
-  field.maxLength = 240;
-  field.value = memoryText(memory);
-  const confirm = make('button','primary','保存修正');
-  confirm.type = 'submit';
-  form.append(label,field,confirm);
-  preferenceForm(form,()=>({corrections:{[memory.id]:field.value.trim()}}),()=>{
-    inspector.close();
-    renderCurrentTab();
-    document.getElementById('memory-' + memory.id)?.focus();
-    get('profile-feedback').textContent = '记忆已修正';
-  });
-  inspectDialog('修正记忆',[
-    make('p','inspect-note','修正将用于后续相处，仍可查看原句。'),form,
-  ]);
-  field.focus();
-}
-
-function renderMemory() {
-  const options = currentOptions();
-  const nodes = [
-    paneHeading('共同记忆',makeButton('记忆设置',openConfiguration,'outline')),
-    filterGroup(memoryKinds,memoryFilter,'记忆类型',value => { memoryFilter = value; renderCurrentTab(); }),
-  ];
-  const memories = (sampleFor().memories || []).filter(entry => memoryFilter === '全部' || entry.kind === memoryFilter);
-  const list = make('div','memory-list');
-  for (const entry of memories) {
-    const item = record(entry.title,memoryText(entry),'','h4');
-    item.classList.add('memory-item');
-    item.querySelector('h4').append(make('span','memory-kind',entry.kind));
-    const actions = make('div','memory-actions');
-    const source = makeButton('查看来源 ↗',() => showMemorySource(entry));
-    source.id = 'memory-' + entry.id;
-    actions.append(source,makeButton('修正',() => editMemory(entry)),make('span','memory-source',options.corrections?.[entry.id] ? entry.date + ' · 已修正' : entry.date));
-    item.append(actions);
-    list.append(item);
-  }
-  if (!memories.length) list.append(record('暂无这类记忆','这里可以查看共同经历、偏好和约定。'));
-  nodes.push(list);
-  return nodes;
-}
-
-function renderIdentity() {
-  const partner = profilePartner;
-  const nodes = [
-    paneHeading('身份设定',makeButton('编辑身份',() => openEditor(partner),'outline')),
-    factGrid([
-      ['设定简介',partner.bio || partner.role || '待补充'],
-      ['角色动机',profileSetting('drive') || '待补充'],
-      ['说话方式',profileSetting('voice') || '待补充'],
-      ['相处约定',profileSetting('boundary') || '待补充'],
-    ]),
-  ];
-  return nodes;
-}
-
-function optionList(label, id, options, selected) {
-  const caption = make('label','',label);
-  caption.htmlFor = id;
-  const select = make('select');
-  select.id = id;
-  for (const [value, title] of Object.entries(options)) {
-    const option = make('option','',title);
-    option.value = value;
-    select.append(option);
-  }
-  select.value = selected;
-  return [caption,select];
-}
-
-function channelSettings(type) {
-  const settings = currentOptions();
-  const existing = settings.channels?.[type.id] ?? sampleFor().channels?.[type.id];
-  const form = make('form','inline-form');
-  const [scopeLabel,scope] = optionList('接收范围','channel-scope',{'指定联系人':'指定联系人','指定工作空间':'指定工作空间'},existing?.scope || '指定联系人');
-  const isolation = { '独立会话':'独立会话' };
-  if (type.id !== 'qq') isolation['延续主会话'] = '延续主会话';
-  const [modeLabel,mode] = optionList('会话方式','channel-mode',isolation,existing?.continuity || '独立会话');
-  const button = make('button','primary',existing ? '保存草稿' : '添加配置草稿');
-  button.type = 'submit';
-  form.append(scopeLabel,scope,modeLabel,mode,button);
-  preferenceForm(form,()=>({channels:{[type.id]:{scope:scope.value,continuity:mode.value}}}),()=>{
-    inspector.close();
-    renderCurrentTab();
-    document.getElementById('channel-' + type.id)?.focus();
-    get('profile-feedback').textContent = type.name + '配置草稿已保存';
-  });
-  inspectDialog(type.name + '渠道',[
-    make('p','inspect-note','这里演示绑定范围与会话方式，正式连接会使用 DSH 里已有的账号。'),form,
-  ]);
-}
-
-function renderChannels() {
-  const connected = {...sampleFor().channels,...currentOptions().channels};
-  const list = make('div','channel-list');
-  const kinds = [{id:'dsh',name:'DSH',icon:'DSH'},...channelTypes];
-  for (const type of kinds) {
-    const native = type.id === 'dsh';
-    const attachment = connected[type.id];
-    const cell = make('article','record channel-item');
-    const copy = make('div');
-    const title = make('h4','',type.name);
-    title.append(make('span','channel-state',native ? '主会话' : attachment ? '配置草稿' : '待配置'));
-    const text = native ? '从伙伴主页继续对话' : attachment ? attachment.scope + ' · ' + attachment.continuity : '设置绑定范围与会话方式';
-    copy.append(title,make('p','',text));
-    cell.append(make('span','channel-icon',type.icon),copy);
-    const action = makeButton(native ? '打开' : attachment ? '管理' : '设置',native ? openNativeConversation : () => channelSettings(type),'outline');
-    action.id = 'channel-' + type.id;
-    action.setAttribute('aria-label',type.name + ' ' + action.textContent);
-    cell.append(action);
-    list.append(cell);
-  }
-  return [paneHeading('渠道连接'),list];
-}
-
-function openConfiguration() {
-  const partner = profilePartner;
-  const options = currentOptions();
-  const form = make('form','inline-form');
-  const [themeLabel,theme] = optionList('小屋主题','space-theme',spaceThemes,spaceThemeFor(partner));
-  const [modeLabel,mode] = optionList('记忆收录','memory-mode',memoryModes,options.memoryMode || 'review');
-  const moodLabel = make('label','choice');
-  const mood = make('input');
-  mood.type = 'checkbox';
-  mood.checked = options.mood !== false;
-  moodLabel.append(mood,'在小屋显示伙伴情绪');
-  const submit = make('button','primary','保存配置');
-  submit.type = 'submit';
-  form.append(themeLabel,theme,moodLabel,modeLabel,mode,submit);
-  const initial={mood:mood.checked,memoryMode:mode.value,spaceTheme:theme.value};
-  preferenceForm(form,()=>Object.fromEntries(Object.entries({mood:mood.checked,memoryMode:mode.value,spaceTheme:theme.value})
-    .filter(([key,value])=>initial[key]!==value)),()=>{
-    profile.dataset.spaceTheme = spaceThemeFor(partner);
-    inspector.close();
-    renderCurrentTab();
-    get('profile-feedback').textContent = '配置已保存';
-  });
-  const features = make('details');
-  features.append(make('summary','','扩展能力（预留）'),factGrid([
-    ['工具与权限','为这个伙伴接入工具、Skill 和知识库。'],
-    ['定时与提醒','设置主动联系、提醒和后台活动。'],
-    ['语音与外观','管理立绘、生成服务和语音。'],
-  ]));
-  const removal = make('div','partner-removal');
-  removal.append(makeButton('删除伙伴',() => askToDelete(partner),'delete-link'));
-  inspectDialog('伙伴配置',[form,features,removal]);
-}
-
 function setDeleteStatus(message, busy = false) {
   deleteStatus.textContent = message;
   deleteStatus.hidden = !message;
@@ -795,7 +384,7 @@ function setDeleteStatus(message, busy = false) {
 }
 
 function askToDelete(partner) {
-  get('delete-description').textContent = '将移除「' + partner.name + '」的卡片、身份和配置。已建立的对话可在 DSH 会话列表查看。';
+  get('delete-description').textContent = '将移除「' + partner.name + '」的卡片、身份、渠道连接及凭据、心情与全部相处记忆。已建立的对话可在 DSH 会话列表查看。';
   setDeleteStatus('');
   deleteConfirm.onclick = () => {
     if (pendingDeletion) return;
@@ -837,6 +426,7 @@ function removePartner(partner) {
   cardNodes.delete(partner);
   visibleSlots.delete(card);
   delete preferences[partner.id];
+  recentChats.delete(partner.id);
   delete saved.edits?.[partner.id];
   updateGalleryControls();
 
@@ -854,22 +444,21 @@ function removePartner(partner) {
   get('feedback').textContent = '已删除「' + partner.name + '」';
 }
 
-deleteDialog.addEventListener('cancel',event => {
-  if (pendingDeletion) event.preventDefault();
-});
-
-function openNativeConversation() {
-  if (!profilePartner || pendingChat) return;
-  const partner = profilePartner;
+function openNativeConversation(room) {
+  if ((!profilePartner && !room) || pendingChat) return;
   const request = String(Date.now()) + '-' + Math.random().toString(36).slice(2,9);
   pendingChat = request;
-  get('talk').disabled = true;
-  const status = get('chat-status');
+  const direct=room?.id==='room-public';
+  if(room && !direct) {
+    currentSheet.busy=true;
+    get('inspect-body').inert=true;
+  }
+  get('talk').disabled = get('rooms').disabled = get('home-rooms').disabled = true;
+  const status = direct ? get('profile-feedback') : get(room?'room-status':'chat-status');
+  clearFeedback();
   status.hidden = false;
-  status.textContent = '正在打开 DSH 会话…';
-  const role = partner.role === partner.name || partner.role === '新伙伴' ? '' : partner.role;
-  const identity = { id: partner.id, name: partner.name, role, bio: partner.bio,
-    drive: profileSetting('drive'), voice: profileSetting('voice'), boundary: profileSetting('boundary') };
+  status.textContent = direct?'正在打开群聊…':'正在打开 DSH 会话…';
+  const identity = room ? {id:room.id,version:room.version} : {id:profilePartner.id};
   window.parent.postMessage({type:'dsh-companions:talk',request,identity},'*');
   setTimeout(() => {
     if (pendingChat !== request) return;
@@ -879,9 +468,18 @@ function openNativeConversation() {
 
 function reportChatFailure(message) {
   pendingChat = undefined;
-  get('talk').disabled = false;
-  get('chat-status').hidden = false;
-  get('chat-status').textContent = message;
+  if (currentSheet?.mode==='rooms') {
+    currentSheet.busy=false;
+    get('inspect-body').inert=false;
+  }
+  get('talk').disabled = get('rooms').disabled = get('home-rooms').disabled = false;
+  if (!profileFeedback.hidden) showFeedback(message);
+  else {
+    const status = get('room-status') || get('chat-status');
+    status.hidden = false;
+    status.textContent = message;
+  }
+  void refreshIfReady();
 }
 
 window.addEventListener('message',event => {
@@ -906,28 +504,6 @@ window.addEventListener('message',event => {
   if (typeof event.data.error === 'string') reportChatFailure(event.data.error);
 });
 
-function openEditor(partner) {
-  editTarget = partner;
-  editorPartnerId = partner?.id || 'new-'+portraits.uid();
-  editor.toggleAttribute('data-profile',Boolean(partner));
-  editForm.reset();
-  get('partner-name').setCustomValidity('');
-  get('editor-title').textContent = partner ? '编辑身份' : '创建伙伴';
-  get('partner-name').value = partner?.name || '';
-  get('partner-description').value = partner?.bio || '';
-  get('partner-group').value = partner?.group || 'female';
-  picker.open(partner);
-  get('editor-error').hidden = true;
-  if (partner) {
-    get('partner-drive').value = profileSetting('drive');
-    get('partner-voice').value = profileSetting('voice');
-    get('partner-boundary').value = profileSetting('boundary');
-  }
-  get('role-setting').hidden = !partner;
-  get('save').textContent = partner ? '保存' : '创建伙伴';
-  editor.showModal();
-}
-
 createFirst.querySelector('.card-frame').append(silhouette({group:'male',color:'#d4c7dc'}));
 for (const partner of partners) registerPartner(partner);
 updateGalleryControls();
@@ -942,8 +518,9 @@ window.addEventListener('online',() => {
   }
   if (selected && !galleryView.hidden && !visibleAppearance) showGalleryPortrait(selected);
 });
-get('settings').onclick = openConfiguration;
-get('talk').onclick = openNativeConversation;
+get('settings').onclick = () => openConfiguration();
+get('edit-identity').onclick = () => openEditor(profilePartner);
+get('talk').onclick = () => openNativeConversation();
 get('back').onclick = () => leaveProfile();
 profile.addEventListener('keydown',event => {
   if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
@@ -965,84 +542,6 @@ pin.onclick = async () => {
     get('feedback').textContent='已将'+partner.name+'设为第一张';
   } catch (error) { showSyncError(error.message); }
   finally { pin.disabled=false; void refreshIfReady(); }
-};
-for (const tab of tabs) tab.onclick = () => chooseTab(tab.getAttribute('aria-controls'));
-get('profile-tabs').addEventListener('keydown',event => {
-  const index = tabs.findIndex(tab => tab.getAttribute('aria-controls') === activeTab);
-  let next;
-  if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
-  else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
-  else if (event.key === 'Home') next = 0;
-  else if (event.key === 'End') next = tabs.length - 1;
-  else return;
-  event.preventDefault();
-  chooseTab(tabs[next].getAttribute('aria-controls'),true);
-});
-document.querySelectorAll('[data-close]').forEach(button => {
-  button.onclick = () => button.closest('dialog').close();
-});
-editor.addEventListener('cancel',event => { if (picker.isSaving()) event.preventDefault(); });
-editor.addEventListener('close',() => { picker.reset(); editTarget = null; });
-get('partner-name').oninput = event => event.target.setCustomValidity('');
-editForm.onsubmit = async event => {
-  event.preventDefault();
-  if (get('save').disabled || picker.isSaving()) return;
-  const nameInput = get('partner-name');
-  const name = nameInput.value.trim();
-  if (!name) {
-    nameInput.setCustomValidity('请输入名字。');
-    nameInput.reportValidity();
-    return;
-  }
-  const bio = get('partner-description').value.trim();
-  const group = get('partner-group').value;
-  const chosen = picker.forSave();
-  if (!chosen) return;
-  const partner = {...(editTarget || {id:editorPartnerId,level:1,role:''}),
-    name,bio,...partnerAppearance(group,chosen)};
-  const identity = editTarget ? {
-    drive:get('partner-drive').value.trim(),
-    voice:get('partner-voice').value.trim(),
-    boundary:get('partner-boundary').value.trim(),
-  } : undefined;
-  const errorBox = get('editor-error');
-  errorBox.hidden = true;
-  picker.setSaving(true);
-  editForm.inert = true;
-  try {
-    const result=await portraits.host('save-partner',{entry:serializePartner(partner),creating:!editTarget,
-      version:editTarget?.version,identity,image:chosen.image});
-    partner.version=result.version;
-    localEpoch++;
-  } catch (error) {
-    invalidateRoster();
-    errorBox.textContent = error.message || '卡面未保存，请重试。';
-    errorBox.hidden = false;
-    return;
-  } finally {
-    editForm.inert = false;
-    picker.setSaving(false);
-  }
-  partner.storedPortrait = partner.portrait;
-  if (editTarget) {
-    const oldPortrait = editTarget.portrait;
-    Object.assign(editTarget,partner);
-    currentOptions(editTarget).identity = identity;
-    setCardArt(cardNodes.get(editTarget),editTarget);
-    select(editTarget,false);
-    updateProfile(editTarget);
-    releaseUnusedUpload(oldPortrait);
-    editor.close();
-    renderCurrentTab();
-    get('identity').querySelector('button')?.focus();
-  } else {
-    partners.push(partner);
-    registerPartner(partner);
-    updateGalleryControls();
-    editor.close();
-    select(partner,true);
-    companionMotion.reveal(cardNodes.get(partner));
-  }
 };
 window.addEventListener('keydown',event => {
   if (partners.length < 2 || galleryView.hidden || galleryView.inert || editor.open || drag ||
@@ -1080,6 +579,8 @@ function paintDeck(position) {
   for (const [card,slot] of visibleSlots) {
     const relative = slot + offset;
     const nearStep = Math.max(-1,Math.min(1,relative));
+    // Slide lettering with the artwork instead of jumping at each rounded slot.
+    card.lastElementChild.firstElementChild.style.translate = 'calc(' + nearStep + ' * var(--caption-shift))';
     const farStep = relative - nearStep;
     const nearProgress = Math.abs(nearStep);
     const farProgress = Math.abs(farStep);
@@ -1215,6 +716,18 @@ window.addEventListener('pointermove',event => {
   });
 });
 
+// With instant snapping the compositor can still consume the next tap to
+// stop a native fling. Cancel only horizontal swipes handled by the deck.
+function consumeDeckSwipe(event) {
+  if (drag?.active && event.touches.length===1 && event.cancelable) event.preventDefault();
+}
+function syncDeckTouchMode(){
+  if (reducedMotion.matches) deck.addEventListener('touchmove',consumeDeckSwipe,{passive:false});
+  else deck.removeEventListener('touchmove',consumeDeckSwipe);
+}
+syncDeckTouchMode();
+reducedMotion.addEventListener('change',syncDeckTouchMode);
+
 function endDrag(event) {
   if (drag?.id !== event.pointerId) return;
   const released = drag;
@@ -1303,6 +816,7 @@ function applySnapshot(state) {
   for (const key of Object.keys(preferences)) delete preferences[key];
   Object.assign(preferences,state.preferences);
   nativeLinks.splice(0,nativeLinks.length,...state.links);
+  for (const id of recentChats.keys()) if (!nativeLinks.includes(id)) recentChats.delete(id);
   const ordered=[];
   const oldFirst=partners[0];
   for (const row of state.created) {
@@ -1332,7 +846,9 @@ function applySnapshot(state) {
   else clearGallery();
   if (profilePartner) {
     if (!partners.includes(profilePartner)) leaveProfile(false);
-    else { updateProfile(profilePartner); renderCurrentTab(); }
+    else {
+      updateProfile(profilePartner);
+    }
   }
   saved.revision=state.revision;
 }
@@ -1355,7 +871,8 @@ async function refreshIfReady() {
 }
 function invalidateRoster() { dirty=true; void refreshIfReady(); }
 window.addEventListener('message',event=>{
-  if (event.source===window.parent && event.data?.type==='dsh-companions:invalidate') invalidateRoster();
+  if (event.source!==window.parent) return;
+  if (event.data?.type==='dsh-companions:invalidate') invalidateRoster();
 });
 document.addEventListener('close',()=>queueMicrotask(refreshIfReady),true);
 window.addEventListener('pointerup',()=>queueMicrotask(refreshIfReady));

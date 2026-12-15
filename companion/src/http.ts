@@ -1,10 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
+type Peer = { principal: { kind: string }; signal: AbortSignal }
 export interface WebServer {
   register(route: {
     kind: 'prefix'
     path: string
-    handler(req: IncomingMessage, res: ServerResponse): Promise<void>
+    handler(req: IncomingMessage, res: ServerResponse, peer?: Peer): Promise<void>
   }): () => void
 }
 class RequestError extends Error {
@@ -21,7 +22,7 @@ export function httpError(status: number, message: string): Error {
 export interface Connection {
   admit(
     request: IncomingMessage
-  ): { rejection: number } | { peer: { principal: { kind: string }; signal: AbortSignal } }
+  ): { rejection: number } | { peer: Peer }
 }
 export async function readObject(req: IncomingMessage, limit: number): Promise<Record<string, unknown>> {
   let size = 0

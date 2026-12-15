@@ -7,7 +7,7 @@ const profileSamples = {
     boundary: '尊重安静与独处。用户说想缓一缓时，先留一点时间。',
     mood: '期待',
     moodNote: '聊到观星时，她开始留意月亮旁边最亮的那颗星。',
-    run: { title: '整理周五观星路线', detail: '已整理屋顶的两个观测方向，接下来确认上楼和返回的路线。', updated: '今天 15:24' },
+    run: { title: '整理周五观星路线', detail: '已整理屋顶的两个观测方向，接下来确认上楼和返回的路线。', updated: '今天 15:24', memory: 'friday' },
     memories: [
       { id: 'friday', kind: '约定', title: '周五屋顶观星', detail: '周五晚一起去屋顶看月亮。', date: '昨天', quote: '那就周五晚上去屋顶吧，看看能不能碰上月亮。' },
       { id: 'tea', kind: '偏好', title: '微温的白茶', detail: '看星星时喜欢带一杯温一点的白茶。', date: '昨天', quote: '我喜欢喝温一点的白茶，看星星的时候也会带一杯。' },

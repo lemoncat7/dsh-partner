@@ -1,0 +1,88 @@
+#inspect[data-sheet=channels]{width:min(520px,calc(100vw - 28px))}
+#inspect[data-sheet=channels] #inspect-body{padding-top:6px}
+.channel-panel{line-height:1.6}
+.channel-panel[inert] button{opacity:.55}
+.channel-panel .subtle{margin-top:6px}
+.channel-header,.channel-actions{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.channel-header{margin:0 0 5px}
+.channel-header strong{font-weight:500;color:#e6ded3;font-size:13px}
+.channel-header button{flex:none;margin-left:auto}
+.channel-tabs{display:grid;grid-template-columns:.8fr .8fr 1fr 1.5fr;gap:3px;padding:4px;background:#0a0c105c;border-radius:12px}
+.channel-tabs .choice{padding:0 2px;min-height:38px}
+.channel-tabs+.channel-status{margin-top:12px}
+#inspect .channel-tabs+.subtle{margin:11px 0}
+.channel-status{
+ display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:4px 12px;
+ border:1px solid var(--line);border-radius:13px;padding:11px 13px;
+ background:radial-gradient(ellipse at 10% 0%,#dcba861a,transparent 75%),#ffffff04;font-size:13px
+}
+.channel-status b{font-weight:550}
+.channel-header .channel-status{display:block;flex:none;background:none;border:0;color:var(--muted);font-size:12px;padding:0}
+.channel-status b:before,.channel-tabs [data-status]:before{content:'';display:inline-block;width:7px;height:7px;background:#b9ad9f;border-radius:50%;margin:0 8px 2px 0}
+.channel-tabs [data-status]:before{width:5px;height:5px;margin-right:5px}
+.channel-panel [data-status=running] b:before,.channel-tabs [data-status=running]:before{background:#9de1c5;box-shadow:0 0 9px #72d7bb78}
+.channel-panel [data-status=starting] b:before,.channel-tabs [data-status=starting]:before{background:#ffd8a6}
+.channel-panel [data-status=error] b:before,.channel-tabs [data-status=error]:before{background:#ffaea0}
+.channel-status[data-status=error] p,.channel-warning{color:#ffc8ae}
+.channel-warning{font-size:13px;margin-bottom:9px}
+.channel-status span{color:#e6ded3;user-select:all}
+.channel-status>*:nth-child(n+3){grid-column:1/-1}
+.channel-status .subtle{margin:0}
+.channel-actions{justify-content:end;flex-wrap:wrap;margin-top:12px}
+.channel-actions .primary,.channel-actions .outline{min-width:92px}
+.channel-status .channel-actions{margin-top:6px}
+.channel-status .channel-actions button{min-height:38px}
+.channel-status .remove{margin-right:auto;order:-1}
+.channel-confirm{border-top:1px solid var(--line);padding-top:10px}
+.channel-confirm p{flex-basis:100%;color:#ffc5b9}
+.channel-feedback{font-size:13px;margin-top:10px}
+.channel-feedback:not(.delete-status){color:#aee4cd}
+.channel-feedback:empty{display:none}
+.channel-fields h3{margin:14px 0 0;font-size:14px;font-weight:550;color:var(--gold)}
+.channel-direct-message{margin:6px 0;padding:6px 10px;border-left:2px solid #a5cbe9;background:#172e4463;color:var(--muted);font-size:13px}
+.channel-account{padding:6px 0;border-bottom:1px solid var(--line)}
+.channel-account[open]{padding-bottom:12px}
+.channel-policy-actions{position:sticky;bottom:-20px;margin:12px calc(-1 * var(--pad)) -20px;
+ padding:10px var(--pad) max(10px,env(safe-area-inset-bottom));background:#253d56f7;border-top:1px solid var(--line);flex-wrap:nowrap}
+.channel-policy-actions .channel-feedback{margin:0 auto 0 0;line-height:1.4}
+.channel-policy-actions .primary{flex:none;padding-inline:14px}
+#inspect[data-sheet=channels] #inspect-body:has(.channel-policy-actions){scroll-padding-bottom:85px}
+.channel-fields label.enable-role{padding-bottom:6px;border:none}
+.channel-fields .enable-role:has(:disabled),.channel-fields .enable-role input:disabled{cursor:default}
+.channel-fields .enable-role input:disabled:not(:checked){opacity:.65}
+.channel-native,.channel-continuity{margin-top:14px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+.channel-direct-options label.enable-role{margin:0;padding:0;border:none}
+.channel-native-confirm{margin-top:10px;padding:12px 14px;background:#172e4463;border:1px solid var(--line);border-radius:12px;font-size:13px;overflow-wrap:anywhere}
+.channel-native-confirm strong{font-weight:550;color:var(--gold)}
+.channel-native-confirm p{margin:6px 0 0}
+.channel-native-confirm button{min-height:38px}
+.channel-continuity .text-action{margin-top:6px;font-size:13px;color:var(--gold)}
+#inspect .channel-fields textarea{resize:vertical;max-height:8em;min-height:66px}
+.channel-relay{margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
+.channel-relay strong{font-weight:500;color:var(--gold)}
+.channel-group-row{display:grid;grid-template-columns:minmax(0,1fr) clamp(118px,33vw,175px) clamp(48px,14vw,76px);align-items:center;justify-items:center;gap:6px;color:#f1edf4;font-size:13px}
+.channel-group-row>:first-child{justify-self:start;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.channel-group-options{max-height:228px;overflow:auto;scrollbar-width:thin}
+.channel-group-options .channel-group-row{border-bottom:1px solid var(--line)}
+.channel-group-row label{display:grid;place-items:center;margin:0;width:100%;min-height:41px;cursor:pointer}
+#inspect .channel-group-mode{min-height:38px;padding:5px 8px;font-size:13px;margin-block:5px;cursor:pointer}
+#inspect .channel-group-mode:disabled{opacity:1;color:var(--muted);cursor:default}
+#inspect .channel-group-mode:has([value=community]:checked){color:var(--gold);border-color:#e9c58666}
+#inspect .channel-group-mode optgroup{background:#304860;color:var(--ink)}
+.channel-group-row input{accent-color:#f5d49a;width:17px;height:17px;margin:0;cursor:inherit}
+.channel-group-row label:has(:disabled){cursor:default}
+.wechat-setup{margin-top:16px}
+.wechat-setup .primary{margin-top:12px}
+.wechat-setup .channel-actions{justify-content:center}
+.wechat-setup .channel-actions .primary{margin-top:0}
+.channel-candidate{margin-top:12px;color:var(--gold);user-select:all}
+#channel-qr{display:block;margin:14px auto 0;width:min(220px,95%,54dvh);aspect-ratio:1;object-fit:contain;background:white;border:8px solid white;border-radius:10px}
+@media(max-width:600px){
+ #inspect[data-sheet=channels]{width:100%}
+}
+@media(max-width:435px){
+ .channel-group-row{font-size:12px}
+ .channel-tabs .choice{font-size:12px;min-height:40px}
+ .channel-status{padding:10px}
+ .channel-status .channel-actions button{min-height:41px}
+}

@@ -1,7 +1,7 @@
 {
   "name": "@lemoncat7/dsh-companions",
-  "version": "0.1.0-alpha.34",
-  "displayName": "相伴",
+  "version": "0.1.0-alpha.64",
+  "displayName": "同伴",
   "description": "Companion cards and profiles for DeepSeek Harness",
   "license": "MIT",
   "type": "module",
@@ -14,6 +14,9 @@
   },
   "files": [
     "dist",
+    "anima/worker.py",
+    "anima/update.py",
+    "THIRD_PARTY_NOTICES.md",
     "cordis.patch.yml"
   ],
   "dsh": {
@@ -23,19 +26,21 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-api-session-controller",
-        "@deepseek-ai/dsh-api-workspace-controller",
-        "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-slots"
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-input-trigger"
       ]
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "optionalDependencies": {
+    "@lemoncat7/dsh-companions-runtime-linux-x64-gnu": "0.6.0-1"
   }
 }

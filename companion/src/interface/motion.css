@@ -1,0 +1,25 @@
+body{background-color:#243951}
+#gallery-view .card{
+ -webkit-appearance:none;appearance:none;background:transparent;isolation:isolate;
+}
+#gallery-view:is(.gallery-leaving,.gallery-returning) .card{transition:none}
+/* Temporary overlays never own focus or a pointer. */
+#gallery-view.gallery-leaving{position:fixed;background:none}
+#gallery-view.gallery-leaving .deck .card-portrait{animation-play-state:paused}
+.portrait-flight{position:fixed;inset:0;z-index:11;overflow:clip;pointer-events:none;contain:strict}
+.portrait-flight .strike,.portrait-flight .brass{position:absolute;display:block;pointer-events:none}
+.strike{aspect-ratio:480/416;translate:calc((var(--side) - 1) * 50%) -50%;transform-origin:calc(50% - var(--side) * 50%) 50%}
+.strike:before{content:"";position:absolute;inset:0;scale:calc(-1 * var(--side)) 1;background:url("media/strike.svg") center/contain no-repeat}
+.brass{width:8px;height:20px;translate:-50% -50%;clip-path:polygon(0 0,100% 57%,17% 100%);background:linear-gradient(74deg,#a54d11,#ffbc35 48%,#fff8be 50%)}
+/* Let the advancing portrait pass behind the homepage controls. */
+#profile.arriving{isolation:auto;background:transparent}
+#profile.arriving .profile-background{z-index:0}
+#profile.arriving #portrait-art{z-index:12}
+#profile.arriving .bank{z-index:13}
+#profile.arriving .shore{z-index:14}
+#profile.returning[hidden]{
+ display:block!important;position:fixed;inset:var(--leave-top) 0 auto 0;
+ pointer-events:none;z-index:12;background:transparent;
+}
+
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

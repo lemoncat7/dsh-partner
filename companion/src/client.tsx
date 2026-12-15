@@ -6,6 +6,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { registerMainPanel } from '../../src/main-panel-compat.js'
 import { activatePluginWorkspace, observePluginWorkspace } from '../../src/workspace-ownership.js'
 import { nativeChat, type ChatIdentity } from './native-chat.js'
+import { readableQQNotices } from './qq-notice.js'
+import { registerMentions } from './mentions.js'
 
 declare const PLUGIN_ID: string
 declare const DISPLAY_NAME: string
@@ -48,9 +50,12 @@ function Panel(props: PanelProps): JSX.Element {
   return <p role="status" style={{ padding: 20 }}>正在加载{DISPLAY_NAME}…</p>
 }
 
-export const inject = ['slots', 'layout', 'sessions', 'workspaces', 'uiWorkspace', 'conversation']
+export const inject = ['slots', 'layout', 'uiWorkspace']
 
 export function apply(ctx: Context): void {
+  ctx.inject?.(['inputTriggers'], scoped => {
+    scoped.effect(() => registerMentions(scoped))
+  })
   let dispose: (() => void) | undefined
   const legacyLayout = typeof (ctx.layout as { selectPanel?: unknown }).selectPanel !== 'function'
 
@@ -67,8 +72,9 @@ export function apply(ctx: Context): void {
   }
 
   ctx.effect(() => {
+    const releaseNotices = readableQQNotices()
     const stop = observePluginWorkspace(PLUGIN_ID, close)
-    return () => { stop(); close() }
+    return () => { releaseNotices?.(); stop(); close() }
   })
   ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
     name: 'sidebar.footer.action', id: 'companions', order: -119,

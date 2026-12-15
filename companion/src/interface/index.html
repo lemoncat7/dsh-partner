@@ -3,23 +3,29 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="theme-color" content="#f5f1ed">
+<meta name="theme-color" content="#243951">
 <title>伙伴</title>
 <link rel="stylesheet" href="design.css">
-<script src="profile-samples.js" defer></script>
 <script src="card-ranks.js" defer></script>
 <script src="motion.js" defer></script>
 <script src="portraits.js" defer></script>
 <script src="demo.js" defer></script>
+<script src="home.js" defer></script>
+<script src="identity.js" defer></script>
+<script src="mind.js" defer></script>
 </head>
 <body>
 <main>
   <div id="sync-error" class="sync-error" role="alert" hidden><span id="sync-message"></span> <button type="button" class="outline" id="sync-retry">重新同步</button></div>
   <div id="gallery-view">
+    <div class="cove" aria-hidden="true"><div class="beam"></div></div>
     <header class="bar">
       <div class="bar-inner">
         <h1><span class="brand-mark" aria-hidden="true"></span>伙伴</h1>
-        <button id="create" class="create-partner" type="button" hidden><span aria-hidden="true">＋</span>创建伙伴</button>
+        <div class="gallery-actions">
+          <button id="rooms" class="create-partner" type="button" title="打开公共群聊，输入 @ 选择伙伴">群聊</button>
+          <button id="create" class="create-partner" type="button" hidden><span aria-hidden="true">＋</span>创建伙伴</button>
+        </div>
       </div>
     </header>
     <section id="gallery" class="gallery" aria-label="选择伙伴">
@@ -50,87 +56,209 @@
       </div>
     </section>
   </div>
-  <section id="profile" class="profile" aria-labelledby="profile-name" hidden>
-    <header class="profile-bar" id="profile-bar">
-      <div class="profile-shell">
-        <button class="back" id="back" type="button"><i aria-hidden="true"></i> 返回伙伴</button>
-        <button class="outline settings" id="settings" type="button">配置</button>
-      </div>
-    </header>
-    <div class="portrait-scene">
-      <div class="profile-background" aria-hidden="true"><div id="portrait-art" class="portrait-art"></div></div>
-      <div class="profile-shell">
-        <div class="portrait-info">
-          <div class="relationship">
-            <span class="affinity" id="affinity"></span>
-            <button id="profile-mood" class="mood-action" type="button" hidden></button>
-            <span class="sample-label" id="profile-sample" hidden>示例资料</span>
-          </div>
-          <h2 id="profile-name" tabindex="-1"></h2>
-          <p class="profile-bio" id="profile-bio"></p>
-          <button id="talk" class="primary" type="button">开始对话<span aria-hidden="true">↗</span></button>
-          <p class="chat-status" id="chat-status" role="status" hidden></p>
-        </div>
-      </div>
-    </div>
-    <div class="profile-copy" id="profile-content">
-      <div class="profile-navigation">
-        <div class="profile-shell">
-          <nav class="tabs" id="profile-tabs" role="tablist" aria-label="伙伴资料">
-            <button id="overview-tab" role="tab" aria-selected="true" aria-controls="overview">小屋</button>
-            <button id="activity-tab" role="tab" aria-selected="false" aria-controls="activity" tabindex="-1">记录</button>
-            <button id="memory-tab" role="tab" aria-selected="false" aria-controls="memory" tabindex="-1">记忆</button>
-            <button id="identity-tab" role="tab" aria-selected="false" aria-controls="identity" tabindex="-1">身份</button>
-            <button id="channels-tab" role="tab" aria-selected="false" aria-controls="channels" tabindex="-1">渠道</button>
-          </nav>
-        </div>
-      </div>
-      <div class="profile-shell profile-panels">
-        <div class="profile-pane" id="overview" role="tabpanel" aria-labelledby="overview-tab" tabindex="0"></div>
-        <div class="profile-pane" id="activity" role="tabpanel" aria-labelledby="activity-tab" tabindex="0" hidden></div>
-        <div class="profile-pane" id="identity" role="tabpanel" aria-labelledby="identity-tab" tabindex="0" hidden></div>
-        <div class="profile-pane" id="memory" role="tabpanel" aria-labelledby="memory-tab" tabindex="0" hidden></div>
-        <div class="profile-pane" id="channels" role="tabpanel" aria-labelledby="channels-tab" tabindex="0" hidden></div>
-      </div>
-    </div>
-  </section>
+<section id="profile" class="profile" aria-labelledby="profile-name" hidden>
+ <div class="profile-background" aria-hidden="true">
+   <div class="vista"></div>
+ </div>
+ <div id="portrait-art" class="portrait-art" aria-hidden="true"></div>
+ <div class="bank" aria-hidden="true"></div>
+ <div class="shore">
+   <header class="shore-nav">
+     <button id="back" type="button" class="back" aria-label="返回名册"><i aria-hidden="true"></i>名册</button>
+     <button id="edit-identity" type="button" aria-haspopup="dialog"><i data-mark="edit"></i>编辑资料</button>
+     <button id="settings" type="button" class="settings" aria-haspopup="dialog">伙伴设置</button>
+   </header>
+   <section class="portrait-scene">
+     <div class="portrait-info">
+       <div class="headline">
+         <h2 id="profile-name" tabindex="-1"></h2>
+         <button type="button" id="condition" aria-haspopup="dialog"></button>
+       </div>
+       <p id="profile-bio" class="profile-bio"></p>
+       <div class="hero-controls">
+         <button id="talk" type="button">打开会话 <i data-mark="out"></i></button>
+         <button type="button" class="vital" id="affection" aria-haspopup="dialog"><i data-mark="heart"></i>亲密度 <strong></strong></button>
+       </div>
+       <p class="chat-status" id="chat-status" role="status" hidden></p>
+     </div>
+   </section>
+   <div class="profile-panels">
+     <div id="feed" aria-busy="true">
+       <div class="profile-day">
+         <button id="latest-activity" type="button" class="latest" aria-haspopup="dialog">
+           <span class="section-intro"><i class="signal"></i><span id="moment">角色设定</span><i class="dash"></i></span>
+           <span class="activity-line"><strong id="action-title"></strong><i data-mark="out"></i></span>
+         </button>
+         <button id="home-life" type="button" aria-haspopup="dialog">
+           <i data-mark="moon"></i><span id="action-caption"></span><i class="key-arrow" aria-hidden="true"></i>
+         </button>
+       </div>
+       <button type="button" aria-haspopup="dialog" id="home-timeline">
+         <i class="spark" aria-hidden="true"><i></i></i>
+         <span class="section-intro">每日摘要</span>
+         <strong id="timeline-text"></strong>
+         <i class="key-arrow" aria-hidden="true"></i>
+       </button>
+     </div>
+     <div id="highlights" role="group" aria-label="心情、表达与记忆">
+       <button type="button" class="home-line" id="home-mood" aria-haspopup="dialog">
+         <span class="home-icon" aria-hidden="true"><i data-art="hourglass"></i></span>
+         <span class="home-key">此刻心情</span><span class="summary"></span><i class="key-arrow" aria-hidden="true"></i>
+       </button>
+       <button type="button" class="home-line" id="home-voice" aria-haspopup="dialog">
+         <span class="home-icon" aria-hidden="true"><i data-art="compass"></i></span>
+         <span class="home-key">表达方式</span><span class="summary"></span><i class="key-arrow" aria-hidden="true"></i>
+       </button>
+       <button type="button" class="home-line" id="home-memory" aria-haspopup="dialog">
+         <span class="home-icon" aria-hidden="true"><i data-art="journal"></i></span>
+         <span class="home-key">共同记忆</span><span class="summary"></span><i class="key-arrow" aria-hidden="true"></i>
+       </button>
+     </div>
+     <div id="shortcuts" role="group" aria-label="常用设置">
+       <button type="button" class="home-line" id="home-persona" aria-haspopup="dialog">
+         <span class="home-icon" aria-hidden="true"><i data-mark="persona"></i></span>
+         <span class="home-key">人物设定</span><span class="summary"></span><i class="key-arrow" aria-hidden="true"></i>
+       </button>
+       <button type="button" class="home-line" id="home-address" aria-haspopup="dialog">
+         <span class="home-icon" aria-hidden="true"><i data-mark="heart"></i></span>
+         <span class="home-key">专属关系</span><span class="summary"></span><i class="key-arrow" aria-hidden="true"></i>
+       </button>
+       <button type="button" class="home-line" id="home-rooms" title="打开公共群聊">
+         <span class="home-icon" aria-hidden="true"><i data-mark="channels"></i></span>
+         <span class="home-key">群聊</span><span class="summary">打开群会话</span><i class="key-arrow" aria-hidden="true"></i>
+       </button>
+       <button type="button" class="home-line" id="home-recent" aria-haspopup="dialog">
+         <span class="home-icon" aria-hidden="true"><i data-mark="memory"></i></span>
+         <span class="home-key">近期会话</span><span class="summary"></span><i class="key-arrow" aria-hidden="true"></i>
+       </button>
+     </div>
+   </div>
+ </div>
+</section>
 </main>
-<output id="profile-feedback" class="sr" aria-live="polite"></output>
+<output id="profile-feedback" aria-live="polite" hidden></output>
 <dialog id="editor" aria-labelledby="editor-title">
-  <form id="edit-form">
-    <div class="dialog-top"><h2 id="editor-title"></h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
-    <label for="partner-name">名字</label>
-    <input required maxlength="20" id="partner-name" name="name" autocomplete="off" autofocus>
-    <div class="appearance-fields">
-      <div>
-        <label for="partner-group">人物类型</label>
-        <select id="partner-group" name="group"><option value="female">女性</option><option value="male">男性</option><option value="child">儿童</option></select>
-      </div>
-      <div>
-        <label for="partner-appearance">卡面</label>
-        <select id="partner-appearance" name="appearance"><option value="random">随机</option><option value="upload">上传</option></select>
-      </div>
+  <form id="edit-form" novalidate>
+    <div class="dialog-top">
+      <button type="button" class="inner-back" id="editor-back" aria-label="返回伙伴设置" hidden><i class="key-arrow"></i></button>
+      <h2 id="editor-title"></h2>
+      <button id="try-role" type="button" class="text-action" aria-haspopup="dialog">试聊</button>
+      <button class="close" type="button" data-close aria-label="关闭">×</button>
     </div>
-    <div id="portrait-picker" class="portrait-picker" hidden>
-      <div class="portrait-swatch"><img id="card-preview" alt="卡面预览" hidden></div>
-      <div class="portrait-tools">
-        <p id="card-status" role="status"></p>
-        <input id="card-upload" aria-label="上传卡面" type="file" accept="image/png,image/webp,image/jpeg">
-        <button id="card-retry" class="outline" type="button" hidden>重新载入</button>
+    <div class="edit-content">
+    <section id="section-basic">
+      <div class="appearance-fields">
+        <div>
+          <label for="partner-name">名字</label>
+          <input required maxlength="20" id="partner-name" name="name" autocomplete="off" placeholder="伙伴名字">
+        </div>
+        <div>
+          <label for="partner-group">类型</label>
+          <select id="partner-group" name="group"><option value="female">女性</option><option value="male">男性</option><option value="child">儿童</option></select>
+        </div>
+        <div>
+          <label for="partner-appearance">卡面</label>
+          <select id="partner-appearance" name="appearance"><option value="random">随机</option><option value="upload">上传</option></select>
+        </div>
       </div>
+      <div id="portrait-picker" class="portrait-picker" hidden>
+        <div class="portrait-swatch"><img id="card-preview" alt="卡面预览" hidden></div>
+        <div class="portrait-tools">
+          <p id="card-status" role="status"></p>
+          <input id="card-upload" aria-label="上传卡面" type="file" accept="image/png,image/webp,image/jpeg">
+          <button id="card-retry" class="outline" type="button" hidden>重新载入</button>
+        </div>
+      </div>
+      <div id="role-fields">
+        <label for="partner-roleText">他是怎样的人</label>
+        <textarea id="partner-roleText" maxlength="48000" rows="4" placeholder="比如，嘴硬又黏人的弟弟。平时爱拌嘴，我难过时会收起玩笑。"></textarea>
+        <p class="subtle">性格、经历和说话风格都可以写在这里。</p>
+        <div id="legacy-role" hidden>
+          <label for="partner-role">原有身份 <span class="optional">上方人物设定为空时使用</span></label>
+          <input id="partner-role" maxlength="32" autocomplete="off">
+        </div>
+        <div id="legacy-drive" hidden>
+          <label for="partner-drive">角色动机</label>
+          <textarea id="partner-drive" maxlength="3000" rows="2"></textarea>
+        </div>
+      </div>
+    </section>
+    <section id="section-address" data-title="专属关系" hidden>
+      <label for="partner-address">怎么称呼你</label>
+      <input id="partner-address" maxlength="40" placeholder="你的昵称" autocomplete="off">
+      <label for="partner-initialRelation">你们的关系 <span class="optional">选填</span></label>
+      <textarea id="partner-initialRelation" maxlength="12000" rows="4" placeholder="比如，我们从小一起长大，一直是彼此最好的朋友。"></textarea>
+    </section>
+    <section id="section-groupPersona" data-title="群聊人设" hidden>
+      <label for="partner-groupPersona">在群里，这位伙伴会怎么说话？</label>
+      <textarea id="partner-groupPersona" maxlength="400" rows="4" placeholder="比如，爱抛冷笑话，听到旅行话题，会请熟悉当地的伙伴接话。"></textarea>
+      <p class="subtle">在群聊输入 @ 选择伙伴，@全体 每批最多 8 位，每位调用一次模型。这里只写适合公开的性格和语气，私聊人设和专属称呼不会自动带入。</p>
+    </section>
+    <section id="section-persona" hidden>
+      <label class="enable-role">
+        <span>启用角色设定<small>暂停后，DSH 主会话不再使用这份设定，已接入的渠道也会暂停回复。资料和记忆仍会保留。</small></span>
+        <input type="checkbox" id="partner-enabled" role="switch" checked>
+      </label>
+      <label for="partner-boundary">已有的相处边界</label>
+      <textarea id="partner-boundary" maxlength="1000" rows="3" placeholder="比如，拿不准我的意思时，先问一句。"></textarea>
+      <label for="partner-instructions">希望伙伴怎么做，有哪些事需要避免？</label>
+      <textarea id="partner-instructions" maxlength="12000" rows="4" placeholder="比如，我说想安静一会儿，就别接着追问。"></textarea>
+      <div id="world-list">
+        <p class="subtle" tabindex="-1" id="lore-hint">只有提到关键词时，才带入对应背景。已添加 <span id="lore-count"></span> 条。</p>
+        <div id="lore-items"></div>
+        <button type="button" id="add-lore" class="outline">＋ 添加背景</button>
+      </div>
+      <div id="profile-extras">
+        <label for="partner-description">显示在名字下方的介绍</label>
+        <textarea maxlength="180" rows="2" id="partner-description" name="bio" placeholder="写一句让人记住他的话"></textarea>
+      </div>
+      <div id="expression">
+        <label for="partner-length">回复篇幅</label>
+        <select id="partner-length"><option value="adaptive">随对话调整</option><option value="short">简短</option><option value="balanced">自然</option><option value="rich">展开细节</option></select>
+        <div id="legacy-style" hidden>
+          <label for="partner-voice">说话方式</label>
+          <textarea id="partner-voice" maxlength="1500" rows="2"></textarea>
+          <label for="partner-chatStyle">聊天偏好</label>
+          <textarea id="partner-chatStyle" maxlength="2000" rows="2"></textarea>
+        </div>
+        <label class="enable-role"><span>允许动作旁白</span><input type="checkbox" id="partner-narration" role="switch"></label>
+        <label class="enable-role"><span>分段回复<small id="segmented-hint">渠道按语意分条发送，DSH 保留一轮完整问答。</small></span><input type="checkbox" id="partner-segmentedReplies" role="switch" aria-label="分段回复" aria-describedby="segmented-hint"></label>
+      </div>
+    </section>
     </div>
-    <label for="partner-description">设定简介</label><textarea maxlength="180" rows="2" id="partner-description" name="bio"></textarea>
-    <div id="role-setting" hidden>
-      <label for="partner-drive">角色动机</label><input maxlength="100" id="partner-drive">
-      <label for="partner-voice">说话方式</label><input maxlength="100" id="partner-voice">
-      <label for="partner-boundary">相处约定</label><input maxlength="100" id="partner-boundary">
+    <div class="dialog-actions">
+      <p id="editor-error" class="delete-status" role="alert" hidden></p>
+      <button type="button" id="legacy-import" class="text-action" hidden>导入旧配置</button>
+      <button type="button" class="outline" data-close>取消</button><button type="submit" class="primary" id="save"></button>
     </div>
-    <p id="editor-error" class="delete-status" role="alert" hidden></p>
-    <div class="dialog-actions"><button type="button" class="outline" data-close>取消</button><button type="submit" class="primary" id="save"></button></div>
   </form>
 </dialog>
+<dialog id="trial" aria-labelledby="trial-title">
+  <div class="dialog-top">
+    <h2 id="trial-title">角色试聊</h2>
+    <button class="close" type="button" data-close aria-label="返回编辑">×</button>
+  </div>
+  <div class="trial-body">
+    <p class="subtle" id="trial-help"></p>
+    <div id="trial-examples" role="group" aria-label="试聊示例"></div>
+    <label for="trial-input">你想对伙伴说</label>
+    <textarea id="trial-input" rows="3" maxlength="600" autocomplete="off" placeholder="试试平时会说的话"></textarea>
+    <section id="trial-result" role="status" hidden></section>
+  </div>
+  <div class="dialog-actions">
+    <button type="button" data-close class="outline">返回编辑</button>
+    <button id="trial-submit" type="button" class="primary">试一句</button>
+  </div>
+</dialog>
 <dialog id="inspect" aria-labelledby="inspect-title">
-  <div class="dialog-top"><h2 id="inspect-title"></h2><button class="close" type="button" data-close aria-label="关闭">×</button></div>
+  <div class="dialog-top">
+    <button type="button" class="inner-back" id="inspect-back" aria-label="返回伙伴设置" hidden><i class="key-arrow"></i></button>
+    <h2 id="inspect-title"></h2>
+    <div class="finder" hidden>
+      <input type="search" id="settings-query" autocomplete="off" aria-label="搜索设置" placeholder="搜索设置" enterkeyhint="search">
+    </div>
+    <button class="close" type="button" data-close aria-label="关闭">×</button>
+  </div>
   <div id="inspect-body"></div>
 </dialog>
 <dialog id="delete-partner" aria-labelledby="delete-title" aria-describedby="delete-description">
@@ -138,8 +266,16 @@
   <p class="inspect-copy" id="delete-description"></p>
   <p class="delete-status" id="delete-status" role="status" hidden></p>
   <div class="dialog-actions">
-    <button type="button" class="outline" id="delete-cancel" data-close autofocus>取消</button>
+    <button type="button" class="outline" id="delete-cancel" data-close>取消</button>
     <button type="button" class="danger-button" id="delete-confirm">确认删除</button>
+  </div>
+</dialog>
+<dialog id="discard-changes" aria-labelledby="discard-title" aria-describedby="discard-description">
+  <div class="dialog-top"><h2 id="discard-title">放弃未保存的修改？</h2></div>
+  <p id="discard-description">离开后，这次修改将丢失。</p>
+  <div class="dialog-actions">
+    <button type="button" class="outline" id="discard-cancel" data-close>继续编辑</button>
+    <button type="button" class="danger-button" id="discard-confirm">放弃修改</button>
   </div>
 </dialog>
 </body>

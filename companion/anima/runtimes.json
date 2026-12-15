@@ -1,0 +1,7 @@
+{
+  "linux-x64-gnu": {
+    "version": "0.6.0-1",
+    "commit": "54b915b58624151495ed2be2043df6dbe1dafdaa",
+    "sha256": "23bfdcc5146a8735190a1ce37195e47452e08a0ba55de796927e0c8d19663c0d"
+  }
+}

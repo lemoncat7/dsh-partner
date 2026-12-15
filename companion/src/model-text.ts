@@ -1,0 +1,62 @@
+import type { Context } from '@deepseek-ai/cordis'
+
+// Only expose a bounded delay, never a provider message, prompt or URL.
+export class TemporaryModelFailure extends Error {
+  constructor(readonly delayMs=750) {super('渠道文字回复未完成。')}
+}
+export function temporaryFailure(error:unknown) {
+  if (error instanceof TemporaryModelFailure) return error
+  if (!error || typeof error!=='object') return
+  const {code,status,message,providerRetryAfterMs:wait}=error as Record<string,unknown>
+  if (typeof code==='string' && /QUOTA|BILLING|CREDIT|PERMISSION|AUTH/.test(code)) return
+  if (typeof status==='number' && status>=400 && status<500 && status!==408 && status!==429) return
+  // Some Responses-compatible proxies begin an HTTP 200 stream before
+  // emitting a terminal overload event. Never pass their prose to the UI.
+  const overloaded=code==='PI_AI_ERROR' && typeof message==='string' &&
+    /\b(?:overloaded|server_overloaded|upstream_sse_stream_failed)\b/i.test(message)
+  if (overloaded || (typeof code==='string' && ['SERVER','TIMEOUT','TRANSPORT','EMPTY_RESPONSE','RATE_LIMIT',
+      'ECONNRESET','ETIMEDOUT','EAI_AGAIN'].includes(code)) ||
+      (typeof status==='number' && [408,429,500,502,503,504].includes(status))) {
+    if (typeof wait==='number' && (!Number.isFinite(wait) || wait>10000)) return
+    return new TemporaryModelFailure(Math.max(750,typeof wait==='number'?wait:0))
+  }
+}
+
+// Only a complete text answer can leave the model adapter. A provider may
+// replace provisional deltas with a different final block. Treat it as
+// authoritative, even when the provisional text looked safe to share.
+export async function modelText(llm:Context['llm'],request:Parameters<Context['llm']['stream']>[0],
+    signal:AbortSignal,limit:number) {
+  signal.throwIfAborted()
+  async function read() {
+    const blocks=new Map<number,string>()
+    let done=false
+    for await (const part of llm.stream({...request,signal})) {
+      signal.throwIfAborted()
+      if(done || part.type==='tool-call-delta' || (part.type==='block-start' && part.blockType==='tool-call') ||
+        (part.type==='block-end' && part.block.type==='tool-call')) throw Error()
+      if(part.type==='finish') {
+        if(part.reason.kind==='error') throw temporaryFailure(part.reason.failure)??Error()
+        if(part.reason.kind!=='stop') throw Error()
+        done=true
+      } else if(part.type==='text-delta') {
+        const previous=blocks.get(part.index)??''
+        blocks.set(part.index,previous+part.text.slice(0,limit+1-previous.length))
+      } else if(part.type==='block-end' && part.block.type==='text') {
+        blocks.set(part.index,part.block.text.slice(0,limit+1))
+      }
+      if(blocks.size>16) throw Error()
+    }
+    const text=[...blocks.values()].join('').trim()
+    if(!done || !text) throw new TemporaryModelFailure()
+    return text
+  }
+  // An adapter which ignores cancellation must not stall the next request.
+  let cancel:()=>void
+  const aborted=new Promise<never>((_,reject)=>{
+    cancel=()=>reject(signal.reason)
+    signal.addEventListener('abort',cancel,{once:true})
+  })
+  try { return await Promise.race([read(),aborted]) }
+  finally { signal.removeEventListener('abort',cancel!) }
+}

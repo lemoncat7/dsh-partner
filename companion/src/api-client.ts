@@ -1,4 +1,4 @@
-import { apiPath, type Snapshot } from './shared-state.js'
+import { apiPath, type RecentTurn, type Snapshot } from './shared-state.js'
 
 export const clientId = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) =>
   b.toString(16).padStart(2, '0')
@@ -17,12 +17,22 @@ async function request(path: string, init: RequestInit): Promise<Response> {
   const response = await fetch(apiPath + '/' + path, { credentials: 'same-origin', cache: 'no-store', ...init })
   if (!response.ok || response.redirected) {
     const data = await response.json().catch(() => undefined)
-    throw new ApiError(response.status, data?.error ?? '无法访问服务器上的相伴名册，请检查 DSH 连接后重试。')
+    throw new ApiError(response.status, data?.error ?? '无法访问服务器上的同伴名册，请检查 DSH 连接后重试。')
   }
   return response
 }
 export async function readState(signal: AbortSignal): Promise<Snapshot> {
   return (await request('state', { signal })).json()
+}
+export async function readMind(id: string, signal: AbortSignal, brief=false): Promise<Record<string, unknown>> {
+  return (await request('mind/' + encodeURIComponent(id) + (brief?'?brief=1':''), { signal })).json()
+}
+export async function readRecent(id: string, signal: AbortSignal): Promise<{ turns: RecentTurn[] }> {
+  return (await request('recent/' + encodeURIComponent(id), { signal })).json()
+}
+export async function readHistory(id: string, before: number | undefined, signal: AbortSignal): Promise<{ turns: RecentTurn[]; before?: number }> {
+  const cursor = before === undefined ? '' : '?before=' + encodeURIComponent(String(before))
+  return (await request('history/' + encodeURIComponent(id) + cursor, { signal })).json()
 }
 export async function writeState(
   action: string,

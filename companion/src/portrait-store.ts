@@ -1,4 +1,4 @@
-import { isUpload, maxImageBytes } from './shared-state.js'
+import { apiPath, isUpload, maxImageBytes } from './shared-state.js'
 import { uploadedPortrait } from './api-client.js'
 
 declare const PORTRAIT_LIBRARY: { revision: string; groups: Record<string,number> }
@@ -47,7 +47,7 @@ function cataloguePath(id: string): string {
   return 'companion/portraits/' + group + '/' + match![2] + '.webp'
 }
 
-export async function readPortrait(id: string, signal: AbortSignal): Promise<Blob> {
+export async function readPortrait(id: string, signal: AbortSignal, localRevision?: string): Promise<Blob> {
   if (isUpload(id)) return uploadedPortrait(id,signal)
   const path = cataloguePath(id)
   const key = PORTRAIT_LIBRARY.revision + '/' + id
@@ -55,6 +55,7 @@ export async function readPortrait(id: string, signal: AbortSignal): Promise<Blo
   if (cached instanceof Blob) return cached
   const revision = PORTRAIT_LIBRARY.revision
   const sources = [
+    ...(localRevision === revision ? [apiPath + '/portraits/' + revision + '/' + id] : []),
     'https://cdn.jsdelivr.net/gh/lemoncat7/dsh-partner@' + revision + '/' + path,
     'https://raw.githubusercontent.com/lemoncat7/dsh-partner/' + revision + '/' + path,
   ]
@@ -62,7 +63,7 @@ export async function readPortrait(id: string, signal: AbortSignal): Promise<Blo
     signal.throwIfAborted()
     try {
       const response = await fetch(url,{signal:AbortSignal.any([signal,AbortSignal.timeout(8000)]),
-        credentials:'omit',referrerPolicy:'no-referrer'})
+        credentials:'same-origin',referrerPolicy:'no-referrer'})
       if (!response.ok) continue
       const file = await response.blob()
       if (!file.size || file.size > maxImageBytes) continue

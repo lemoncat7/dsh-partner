@@ -122,7 +122,7 @@ export async function loadRoster(
   }
   if (rows.length) state = await readState(signal)
   if (rows.some((r) => r?.portrait && state.missingUploads.includes(r.portrait)))
-    problems.add('部分旧卡面缺少原图。请在曾经上传的浏览器打开相伴，或在伙伴身份中重新上传。')
+    problems.add('部分旧卡面缺少原图。请在曾经上传的浏览器打开同伴，或在伙伴身份中重新上传。')
   if (!problems.size) {
     // Keep originals and image Blobs available for interrupted upgrades and rollback.
     try {

@@ -1,0 +1,684 @@
+'use strict';
+
+// The gallery only sees a summary. Text, supporting excerpts and history are
+// fetched on demand and dropped when the sheet is closed.
+const memoryLabels={fact:'事实',preference:'偏好',relationship:'关系',event:'共同经历',boundary:'边界',style:'相处习惯'};
+const noteKind=n=>n.style?'style':n.kind;
+const mindTitles={journal:'共同记忆',memory:'记忆条目',timeline:'记忆时间线',habits:'相处习惯',life:'作息与惦记',mood:'心情与亲密度'};
+const visibleNotes=(mode,notes)=>mode==='habits'?notes.filter(n=>n.style):notes;
+const mindTime=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+const mindButton=(label,action,callback,style='text-action')=>{
+  const button=command(label,callback,style);
+  button.dataset.op=action;
+  return button;
+};
+function stack(className,...nodes) {
+  const container=make('div',className);
+  container.append(...nodes);
+  return container;
+}
+let currentSheet;
+function clearSheet() {
+  currentSheet?.cancel?.();
+  currentSheet=undefined;
+  get('inspect-body').replaceChildren();
+  drafts.delete(inspector);
+}
+inspector.addEventListener('close',()=>{
+  if (!inspector.open) clearSheet();
+});
+async function openMind(mode,initialTab) {
+  const partner=profilePartner;
+  currentSheet?.cancel?.();
+  const view={partner,mode,tab:'active',search:'',busy:false};
+  currentSheet=view;
+  const title=mindTitles[mode];
+  inspectDialog(mode,title,[make('p','subtle','正在读取…')]);
+  try {
+    const model=await portraits.host('mind',{id:partner.id,brief:mode!=='journal'});
+    if (!inSheet(view)) return;
+    if (initialTab) view.tab=initialTab;
+    else if (visibleNotes(mode,model.notes).some(n=>n.status==='pending')) view.tab='pending';
+    fillSheet(view,model);
+    if(view.letterDirty) refreshLetters(view);
+  } catch(error) {
+    if(inSheet(view)) inspectDialog(mode,title,[make('p','delete-status',error.message),
+      command('重新读取',()=>openMind(mode,initialTab),'primary')]);
+  }
+}
+function inSheet(view) {
+  return view===currentSheet && inspector.open && profilePartner===view.partner && inspector.dataset.sheet===view.mode;
+}
+function settingSwitch(id,label,checked,save) {
+  const input=make('input');
+  input.type='checkbox';
+  input.id=id;
+  input.setAttribute('role','switch');
+  input.setAttribute('aria-label',label);
+  input.checked=checked;
+  input.onchange=()=>{
+    const enabled=input.checked;
+    input.checked=checked;
+    void save(enabled);
+  };
+  return input;
+}
+function mindSwitch(key,placement,mind,save) {
+  const memory=key==='memory';
+  return settingSwitch(placement+'-'+key,memory?'自动记录记忆':'情感模拟',
+    memory?mind?.policy==='automatic':mind?.enabled!==false,
+    enabled=>save(memory?{op:'policy',policy:enabled?'automatic':'paused'}:{op:'emotion',enabled}));
+}
+function mindError(error) {
+  const body=get('inspect-body');
+  body.querySelector('.mind-error')?.remove();
+  const warning=make('p','mind-error delete-status',error.message || '保存失败，请重试。');
+  warning.setAttribute('role','alert');
+  body.prepend(warning);
+  body.scrollTop=0;
+}
+function updateMind(p,model) {
+  p.mind=model.summary;
+  if (!isReviewPartner(p.id) && p.level!==p.mind.level) {
+    p.level=p.mind.level;
+    setCardArt(cardNodes.get(p),p);
+    setCardLabel(cardNodes.get(p),p,true);
+  }
+  updateProfile(p);
+}
+function fillSheet(view,model,op) {
+  updateMind(view.partner,model);
+  view.model=model;
+  if(view.mode==='memory'||view.mode==='habits') {
+    if(op && view.tab==='pending'&&!visibleNotes(view.mode,model.notes).some(n=>n.status==='pending')) view.tab='active';
+    renderMemories(view);
+  }
+  else if(view.mode==='journal') renderJournal(view);
+  else if(view.mode==='timeline') renderTimeline(view);
+  else if(view.mode==='life') renderLife(view,op);
+  else renderMood(view);
+}
+async function writeMind(view,change,action='change-mind') {
+  if (!inSheet(view)||view.busy) return;
+  view.busy=true;
+  const body=get('inspect-body');
+  const top=body.scrollTop;
+  body.inert=true;
+  try {
+    const data=await portraits.host(action,{id:view.partner.id,version:view.model.summary.version,brief:view.mode!=='journal',...change});
+    localEpoch++;
+    if(!inSheet(view)) {invalidateRoster();return}
+    if (change.op==='add') { view.search=''; view.tab='active'; }
+    if(action==='journal' && change.op==='retry')view.pollRound=0;
+    const restore=view.editJournal?.top??top;
+    fillSheet(view,data,change.op);
+    if(action==='journal'||['pin','group','remove','confirm','policy','mood','emotion','care'].includes(change.op))
+      body.scrollTop=restore;
+  } catch(error) {
+    invalidateRoster();
+    if (!inSheet(view)) return;
+    mindError(error);
+  } finally {
+    view.busy=false;
+    body.inert=false;
+    if(view.letterDirty) refreshLetters(view);
+  }
+}
+function renderMood(view) {
+  const {summary:m,emotion:e,moods,history}=view.model;
+  const on=m.enabled && identityFor(view.partner).enabled!==false;
+  const toggle=mindButton(m.enabled?'暂停变化':'恢复变化','emotion',()=>writeMind(view,{op:'emotion',enabled:!m.enabled}));
+  const header=stack('feeling-header',stack('feeling-name',make('small','',view.partner.name+' · 此刻'),make('strong','',on?e.label:'已暂停')),toggle);
+  const reason=make('p','feeling-note',on?e.reason:'已保存的心情与好感度会保留。角色和心情都启用时，才会继续变化。');
+  const head=stack('feeling',header,reason);
+  head.dataset.mood=e.mood;
+  const picker=make('details','extra-style');
+  picker.append(make('summary','','调整此刻的心情'));
+  const grid=make('div','mood-grid');
+  for(const [mood,label] of Object.entries(moods)) {
+    const button=mindButton(label,mood,()=>writeMind(view,{op:'mood',mood}),'choice');
+    button.setAttribute('aria-pressed',String(mood===e.mood));
+    grid.append(button);
+  }
+  picker.append(grid,make('p','subtle','手动调整只影响语气，心情会随时间平复。'));
+  picker.hidden=!on;
+  const level=stack('bond-progress',make('strong','','亲密度  Lv. '+view.partner.level),make('span','','好感度 '+e.score));
+  const bars=make('div','axis-group');
+  for(const [key,title] of Object.entries({trust:'信任',warmth:'亲近',familiarity:'熟悉',tension:'紧张'})){
+    const progress=make('progress');
+    progress.max=100;progress.value=e[key];progress.setAttribute('aria-label',title);
+    bars.append(stack('axis',make('span','',title),progress,make('small','',String(e[key]))));
+  }
+  const help=make('p','subtle',(e.engineAxes?'四项相处状态来自 Anima Brain。':'')+'明确的互动才会改变好感度，聊天次数、离线时长都不计分。');
+  const timeline=make('div','mind-timeline');
+  for(const item of history.slice(0,8)){
+    const change=item.delta?'  ·  好感 '+(item.delta>0?'+':'')+item.delta:'';
+    timeline.append(stack('mood-change',make('time','',turnTime(item.at)),make('b','',item.label+change),make('p','',item.reason)));
+  }
+  inspectDialog('mood','心情与亲密度',[head,picker,level,bars,help,timeline]);
+}
+function renderMemories(view) {
+  const {summary:m}=view.model;
+  const habits=view.mode==='habits';
+  const notes=visibleNotes(view.mode,view.model.notes);
+  const pending=notes.filter(n=>n.status==='pending').length;
+  const active=notes.length-pending;
+  const contents=[];
+  if(!habits) {
+    const nav=mindButton('时间线与总结','timeline',()=>switchMemoryView(view,'timeline'),'journal-link');
+    nav.prepend(mark('memory'));
+    nav.append(make('i','key-arrow'));
+    contents.push(nav);
+  }
+  const enabled=identityFor(view.partner).enabled!==false;
+  const subtitle=make('p','subtle',!enabled?'角色已暂停。已有记录保留。':m.policy==='paused'?'记忆已关闭。已有记录保留。':'已记住的条目会在合适的时候用于对话。');
+  if(habits&&enabled&&m.policy!=='paused') subtitle.textContent='明确说「以后」，或 30 天内 3 次提出同类要求时，伙伴会尝试整理成习惯，等你确认。最多启用 8 条。';
+  const tabs=make('div','memory-tabs');
+  for(const [key,label] of [['active','已记住 '+active],['pending','待确认 '+pending]]) {
+    const button=mindButton(label,key,()=>{view.tab=key;view.search='';view.focusId=undefined;renderMemories(view)});
+    button.setAttribute('aria-pressed',String(view.tab===key));
+    tabs.append(button);
+  }
+  tabs.append(mindButton(habits?'＋ 添加习惯':'＋ 记一件事','new',()=>editMemory(view)));
+  const search=make('input');
+  search.type='search';search.placeholder=habits?'搜索习惯':'搜索记忆';search.value=view.search;
+  search.setAttribute('aria-label',search.placeholder);
+  const list=make('div','note-list');
+  let limit=12;
+  function paint(){
+    const items=notes.filter(n=>n.status===view.tab &&
+      (!view.search || (n.text+memoryLabels[noteKind(n)]).toLowerCase().includes(view.search.toLowerCase())));
+    list.replaceChildren();
+    const example=habits?'比如，心情不好时，先听我说完再提建议。':'可以先记一件小事，或在会话中说「请记住……」。';
+    if (!items.length) list.append(make('p','empty-note',view.search?'没有找到匹配的内容。':view.tab==='pending'?'没有需要确认的内容。':example));
+    const focused=items.findIndex(n=>n.id===view.focusId);
+    if(focused>0)items.unshift(...items.splice(focused,1));
+    for(const n of items.slice(0,limit)) {
+      const card=noteCard(view,n);
+      if(n.id===view.focusId)card.dataset.focused='';
+      list.append(card);
+    }
+    if (limit<items.length) list.append(command('再看 12 条',()=>{limit+=12;paint()}));
+  }
+  search.oninput=()=>{view.search=search.value.trim();limit=12;paint()};
+  paint();
+  contents.push(subtitle,tabs);
+  if ((view.tab==='pending'?pending:active)>3 || view.search) contents.push(search);
+  contents.push(list);
+  inspectDialog(view.mode,mindTitles[view.mode],contents);
+}
+function noteCard(view,n) {
+  const card=make('article','memory-item');
+  card.dataset.kind=noteKind(n);
+  const source=({direct:'专属账号私聊',group:'专属账号群聊',import:'原伙伴',conversation:'会话',manual:'手动'})[n.source];
+  const meta=stack('note-meta',make('b','',(n.pinned?'已固定 · ':'')+memoryLabels[noteKind(n)]),make('time','',source+' · '+turnTime(n.revised || n.at)));
+  card.append(meta);
+  card.append(make('p','note-text',n.text));
+  const prior=n.replaces && view.model.notes.find(other=>other.id===n.replaces);
+  if(prior) card.append(make('p','subtle','确认后将替换「'+prior.text+'」'));
+  if(n.style && n.repetitions>1) card.append(make('small','subtle','在对话中提到过 '+n.repetitions+' 次'));
+  if(n.quote){
+    const basis=make('details','note-source');
+    basis.append(make('summary','','查看依据'),make('blockquote','',n.quote),make('small','subtle',mindTime.format(n.at)));
+    card.append(basis);
+  }
+  if(n.expiresAt) card.append(make('small','subtle','有效至 '+mindTime.format(n.expiresAt)));
+  const actions=make('div','note-actions');
+  const apply=(op,params={})=>writeMind(view,{op,noteId:n.id,...params});
+  if(n.status==='pending') actions.append(mindButton(prior?'确认替换':'确认记住','confirm',()=>apply('confirm',{replace:Boolean(prior)})));
+  else {
+    const scope=make('details','note-scope');
+    const restricted=n.groupEligible===false;
+    const shared=!restricted && n.groupAllowed;
+    const label=make('summary','',shared?'群聊可用':restricted&&n.groupAllowed?'仅私下使用 · 有旧授权':'仅私下使用');
+    scope.append(label,make('p','subtle',restricted?'这条记忆涉及个人关系或私密内容，只能私下使用。':
+      '仅在获准的群里核实是本人发言时参考，不带入私聊原话。修改内容或期限会撤销授权。'));
+    if(!restricted || n.groupAllowed) scope.append(mindButton(restricted?'撤销旧授权':shared?'改为仅私下使用':'允许在群聊使用',
+      'group',()=>apply('group',{enabled:!n.groupAllowed})));
+    if(shared)scope.dataset.shared='';
+    card.append(scope);
+    actions.append(mindButton(n.pinned?'取消固定':'固定','pin',()=>apply('pin')));
+    if(view.model.life && !n.style) {
+      const care=view.model.life.items.find(item=>item.id===n.id);
+      if(care) card.append(make('small','care-when',careWhen(care)));
+      actions.append(mindButton(care?'调整惦记':'记在心上','care',()=>pickCare(view,n,card,actions,care)));
+    }
+  }
+  actions.append(mindButton('编辑','edit',()=>editMemory(view,n)),
+    mindButton(n.status==='pending'?'忽略':'忘记','remove',()=>{
+      const cancel=command('取消',()=>card.replaceWith(noteCard(view,n)),'text-action');
+      const okay=mindButton('确认移除','delete',()=>apply('remove'),'text-action remove');
+      actions.replaceChildren(make('small','subtle','会话原文会保留'),cancel,okay);
+      cancel.focus();
+    },'text-action remove'));
+  card.append(actions);
+  return card;
+}
+function editMemory(view,n) {
+  const habits=view.mode==='habits';
+  const kind=make('select');
+  kind.setAttribute('aria-label','记忆类型');
+  for(const [key,name] of Object.entries(memoryLabels)) kind.add(new Option(name,key));
+  kind.value=habits?'style':n?noteKind(n):'preference';
+  kind.hidden=habits;
+  const text=make('textarea');
+  text.setAttribute('aria-label','记忆内容');
+  text.value=n?.text || '';text.rows=5;
+  const counter=make('small','subtle habit-limit');
+  function checkLength() {
+    const style=kind.value==='style';
+    text.maxLength=style?120:400;
+    text.placeholder=style?'比如，聊到烦心事时，先听我说完再提建议。':'写下想让伙伴记住的事';
+    counter.hidden=!style;
+    counter.textContent=text.value.length+' / '+text.maxLength+' 字';
+    // Switching an existing long note to a habit must never truncate it.
+    text.setCustomValidity(text.value.length>text.maxLength?'请把相处习惯精简到 120 字以内。':'');
+  }
+  text.oninput=kind.onchange=checkLength;
+  checkLength();
+  const lifetime=make('select');
+  lifetime.setAttribute('aria-label','记忆期限');
+  if (n?.expiresAt) lifetime.add(new Option('保留原期限 · '+mindTime.format(n.expiresAt),''));
+  for(const [key,title] of [['forever','长期记住'],['day','保留 24 小时'],['week','保留 7 天']])
+    lifetime.add(new Option(title,key));
+  const save=mindButton('保存','save',()=>text.reportValidity()&&writeMind(view,{op:n?'edit':'add',noteId:n?.id,
+    kind:kind.value,text:text.value,lifetime:lifetime.value||undefined}),'primary');
+  const cancel=mindButton('返回','cancel',()=>requestDismiss(inspector,()=>renderMemories(view)),'outline');
+  const tracked=n && view.model.life?.items.some(item=>item.id===n.id);
+  const hint=n?.status==='pending'?'修改后仍需确认才会用于对话。':tracked?'更改内容、类型或期限后，需要重新选择惦记时间。':'不要记录密码、验证码和私钥。';
+  const title=habits?(n?'编辑习惯':'添加习惯'):(n?'编辑记忆':'记一件事');
+  inspectDialog(view.mode,title,[stack('memory-form',kind,text,counter,lifetime,make('p','subtle',hint),stack('note-actions',cancel,save))]);
+  rememberDraft(inspector,inspector.querySelector('.memory-form'));
+  text.focus();
+}
+get('home-memory').onclick=()=>openMind('journal');
+get('home-life').onclick=()=>openMind('life');
+get('home-mood').onclick=get('affection').onclick=()=>openMind('mood');
+
+function careWhen(item) {
+  const state=item.letter?.state;
+  if(state==='queued')return item.due?'等待留言 · 休息时顺延':'将在 '+turnTime(item.at)+' 留言';
+  if(state==='writing')return '正在写给你…';
+  if(state==='failed')return '这次没能留下话';
+  if(state==='later')return turnTime(item.at)+' 再提醒';
+  if(state)return (state==='read'?'已读':'新留言')+' · '+turnTime(item.letter.sent);
+  return item.due?'下次聊天时可以提起':'从 '+turnTime(item.at)+' 起惦记';
+}
+function careChoice(days,fn) {
+  const label=days===-1?'放下':days===0?'下次聊天':days+' 天后';
+  const button=command(label,fn,days===-1?'text-action remove':'outline');
+  button.dataset.days=days;
+  return button;
+}
+async function saveCare(view,n,days,letter) {
+  await writeMind(view,{op:'care',noteId:n.id,days,letter});
+  if(view.mode!=='life'||!inSheet(view)||inspector.querySelector('.mind-error'))return;
+  const button=inspector.querySelector('[data-note-id="'+CSS.escape(n.id)+'"] [data-op=adjust-care]')||inspector.querySelector('[data-op=choose-memory]');
+  button?.focus({preventScroll:true});
+  button?.scrollIntoView({block:'nearest'});
+}
+function careSchedule(view,n,care,cancel) {
+  const options=stack('care-options');
+  const hint=make('p','subtle',care?.letter?'重新选时间会替换这次留言。':'不勾选时，只在聊天里自然提起。');
+  const allowed=identityFor(view.partner).enabled!==false && view.model.summary.policy!=='paused';
+  const notify=directorySwitch('到时给我留言',allowed?
+    '用默认模型和这条记忆生成一次，可能计费。仅在同伴显示，休息时顺延。':'请先恢复角色和记忆。',false);
+  notify.input.disabled=!allowed;
+  notify.input.onchange=()=>{options.firstElementChild.textContent=notify.input.checked?'现在':'下次聊天'};
+  const expired=days=>n.expiresAt!==undefined && Date.now()+days*86400000>=n.expiresAt;
+  if(n.expiresAt) hint.append(' 有效至 '+mindTime.format(n.expiresAt)+'，超出期限的选项不可用。');
+  for(const days of [0,1,3,7]) {
+    const button=careChoice(days,()=>{
+      if(!expired(days))return saveCare(view,n,days,notify.input.checked?'send':undefined);
+      button.disabled=true;
+      hint.textContent=expired(0)?'这条记忆已过期，请重新选择。':'超过了记忆的有效期限，请选择更早的时间。';
+    });
+    button.disabled=expired(days);
+    options.append(button);
+  }
+  if(expired(0))hint.textContent='这条记忆已过期，请重新选择。';
+  const footer=stack('note-actions',command('取消',cancel,'text-action'));
+  if(care && !expired(0)) footer.prepend(careChoice(-1,()=>saveCare(view,n,-1)));
+  return stack('care-schedule',notify.label,hint,options,footer);
+}
+function pickCare(view,n,card,actions,care) {
+  const schedule=careSchedule(view,n,care,()=>{
+    schedule.replaceWith(actions);
+    card.querySelector('[data-op=care],[data-op=adjust-care]').focus();
+    if(view.letterDirty) refreshLetters(view);
+  });
+  actions.replaceWith(schedule);
+  schedule.querySelector('button:not(:disabled)').focus();
+}
+
+// The routine form stays mounted, including the original draft snapshot.
+// Selecting, searching and cancelling are local to this one life sheet.
+function chooseCareMemory(view,care,add) {
+  const used=new Set(view.model.life.items.map(item=>item.id));
+  const candidates=view.model.notes.filter(n=>n.status==='active'&&!n.style&&!used.has(n.id));
+  const close=mindButton('收起','close-picker',()=>{
+    picker.replaceWith(care);
+    add.focus();
+    if(view.letterDirty) refreshLetters(view);
+  });
+  const search=make('input');
+  search.type='search';
+  search.placeholder='搜索已确认的记忆';
+  search.setAttribute('aria-label',search.placeholder);
+  const results=stack('care-results');
+  const picker=stack('care-picker',stack('life-heading',make('h3','','选择记忆'),close),search,results);
+  let limit=8;
+  function choose(n,trigger) {
+    const schedule=careSchedule(view,n,false,()=>{
+      selected.replaceWith(picker);
+      trigger.focus();
+    });
+    const selected=stack('care-picker',make('p','note-text',n.text),schedule);
+    picker.replaceWith(selected);
+    schedule.querySelector('button:not(:disabled)').focus();
+  }
+  function paint() {
+    const query=search.value.trim().toLowerCase();
+    const now=Date.now();
+    const matches=candidates.filter(n=>(n.expiresAt===undefined||n.expiresAt>now) &&
+      (!query||(n.text+memoryLabels[n.kind]).toLowerCase().includes(query)));
+    results.replaceChildren();
+    search.hidden=!query&&!matches.length;
+    if(!matches.length)results.append(make('p','empty-note',query?'没有匹配的记忆，换个词试试。':
+      '暂无可选记忆。可先在「共同记忆」里记一件事。已惦记的事可直接调整时间。'));
+    for(const n of matches.slice(0,limit)){
+      const row=mindButton('','pick-care',()=>choose(n,row),'care-candidate');
+      row.append(make('small','',memoryLabels[n.kind]),make('span','',n.text),make('i','key-arrow'));
+      results.append(row);
+    }
+    if(matches.length>limit)results.append(mindButton('再看 8 条','more-care',()=>{limit+=8;paint()}));
+  }
+  search.oninput=()=>{limit=8;paint()};
+  paint();
+  care.replaceWith(picker);
+  close.focus({preventScroll:true});
+  picker.scrollIntoView({block:'start'});
+}
+
+// The server emits invalidations when a letter completes. Never poll the
+// model, interrupt a picker, or replace the user's unfinished routine form.
+function refreshLetters(view) {
+  view.letterDirty=false;
+  if(!inSheet(view)||view.mode!=='life')return;
+  // An immediate letter may finish before the HTTP reply that first adds
+  // its queued entry. Defer the invalidation even if the old list is empty.
+  if(!view.model||view.busy||view.letterReading){view.letterDirty=true;return}
+  if(!view.model.life.items.some(item=>['queued','writing','later'].includes(item.letter?.state)))return;
+  const idle=()=>inSheet(view)&&!view.busy&&!inspector.querySelector('.care-picker,.care-schedule,.mind-error');
+  if(!idle()){view.letterDirty=true;return}
+  const before=view.model;
+  view.letterReading=true;
+  portraits.host('mind',{id:view.partner.id,brief:true}).then(data=>{
+    if(before!==view.model||data.summary.version<=before.summary.version)return;
+    if(!idle()){view.letterDirty=true;return}
+    const body=get('inspect-body'),top=body.scrollTop;
+    fillSheet(view,data,'care');
+    body.scrollTop=top;
+  }).catch(()=>{}).finally(()=>{
+    view.letterReading=false;
+    if(view.letterDirty) refreshLetters(view);
+  });
+}
+window.addEventListener('message',event=>{
+  if(event.source===window.parent && event.data?.type==='dsh-companions:invalidate' && currentSheet?.mode==='life')
+    refreshLetters(currentSheet);
+});
+function letterCard(view,item,active) {
+  const {state,text}=item.letter;
+  const actions=stack('note-actions');
+  const card=stack('care-letter',make('small','',careWhen(item)));
+  card.dataset.letter=state;
+  const action=(title,op)=>mindButton(title,'letter-'+op,()=>saveCare(view,item,undefined,op));
+  if(state==='unread'||state==='read') {
+    card.append(make('p','',text));
+    if(state==='unread') actions.append(action('标为已读','read'),action('一小时后','later'));
+    if(active) actions.append(mindButton('打开会话','letter-talk',()=>requestDismiss(inspector,()=>{
+      inspector.close();openNativeConversation();
+    })));
+  } else {
+    if(state==='failed') {
+      card.append(make('p','subtle','请核对默认模型与记忆内容。不会自动再试，手动重试可能计费。'));
+      if(active)actions.append(action('重试','retry'));
+    }
+    actions.append(action('取消留言','cancel'));
+  }
+  card.append(actions);
+  return card;
+}
+function routineForm(view) {
+  const {life}=view.model;
+  const form=stack('routine-form');
+  const toggle=make('label','enable-role','按作息休息');
+  const enabled=make('input');
+  enabled.type='checkbox';
+  enabled.setAttribute('role','switch');
+  enabled.id='routine-enabled';
+  enabled.checked=life.enabled;
+  toggle.append(enabled);
+  const times=stack('routine-times');
+  function timeField(key,title) {
+    const label=make('label','',title);
+    const input=make('input');
+    input.id='routine-'+key;
+    input.type='time';
+    input.required=true;
+    input.value=life[key];
+    label.append(input);
+    times.append(label);
+    return input;
+  }
+  const sleep=timeField('sleep','休息时间');
+  const wake=timeField('wake','起床时间');
+  const device=Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const zone=make('select');
+  zone.id='routine-zone';
+  zone.setAttribute('aria-label','作息时区');
+  const zones=new Set([life.zone,device,'Asia/Shanghai','UTC',...(Intl.supportedValuesOf?.('timeZone')||[])]);
+  for(const value of zones) if(value) zone.add(new Option(value+(value===device?' · 本机':''),value));
+  const save=mindButton('保存作息','routine',()=>{
+    if(!sleep.reportValidity() || !wake.reportValidity()) return;
+    writeMind(view,{op:'routine',enabled:enabled.checked,sleep:sleep.value,wake:wake.value,zone:zone.value});
+  },'primary');
+  form.append(toggle,times,stack('routine-actions',zone,save));
+  return form;
+}
+function renderLife(view,op) {
+  const {life,summary}=view.model;
+  const {enabled,resting,awakeUntil,items,interests}=life;
+  const state=!enabled?'作息未开启':resting?'休息中':awakeUntil?'已叫醒':'清醒中';
+  const heading=stack('life-heading',mark('moon'),make('strong','',state));
+  if(enabled) heading.append(make('span','',awakeUntil?'本次休息已结束':resting?life.wake+' 起床':life.sleep+' 休息'));
+  if(resting) heading.append(mindButton('叫醒','wake',()=>writeMind(view,{op:'wake'})));
+  const status=make('p','subtle',!enabled?'设置休息时间，保存后按所选时区生效。':'休息时仍会回应你。叫醒只对本次休息生效。');
+  const top=stack('life-status',heading,status);
+  top.toggleAttribute('data-resting',resting);
+  if(op==='routine') {
+    status.setAttribute('role','status');
+    status.prepend('作息已保存。');
+  }
+  // Waking up or putting a concern aside must preserve any unfinished schedule.
+  const draft=op==='care'||op==='wake'?drafts.get(inspector):undefined;
+  const form=draft?.root || routineForm(view);
+  const add=mindButton('从记忆中选择','choose-memory',()=>chooseCareMemory(view,care,add));
+  add.disabled=items.length>=6;
+  const care=stack('care-list',stack('life-heading',make('h3','','放在心上'),add));
+  const active=identityFor(view.partner).enabled!==false && summary.policy!=='paused';
+  const hint=active?'默认在聊天时提起，也可以单独选「到时给我留言」。':'角色或记忆已暂停。恢复后再处理等待中的留言。';
+  care.append(make('p','subtle',(add.disabled?'已惦记 6 件事，先放下一件再添加。':items.length?'':'从已确认的记忆里选择，最多 6 件。')+hint));
+  const priority=item=>['unread','failed'].includes(item.letter?.state);
+  for(const item of [...items].sort((a,b)=>Number(priority(b))-Number(priority(a)))) {
+    const note=view.model.notes.find(n=>n.id===item.id);
+    const adjust=mindButton('调整时间','adjust-care',()=>pickCare(view,note,card,actions,item));
+    const release=careChoice(-1,()=>saveCare(view,note,-1));
+    const actions=stack('life-heading',make('small','care-when',item.letter?turnTime(item.at):careWhen(item)),adjust,release);
+    const card=stack('care-item',make('p','note-text',item.text),actions);
+    card.dataset.noteId=item.id;
+    if(item.letter) card.prepend(letterCard(view,item,active));
+    card.toggleAttribute('data-due',item.due);
+    care.append(card);
+  }
+  if(items.some(priority))view.tab='letters';
+  const contents=view.tab==='letters'?[care,top,form]:[top,form,care];
+  if(interests.length) {
+    const list=make('ul','life-interests');
+    for(const text of interests) list.append(make('li','',text));
+    contents.push(stack('interest-list',make('h3','','近 30 天记下的偏好'),list));
+  }
+  inspectDialog('life',mindTitles.life,contents);
+  if(draft) drafts.set(inspector,draft);
+  else rememberDraft(inspector,form);
+}
+
+// A confirmed installation can outlive this sheet. On reopening, wait for it
+// to settle before reading the active version. Discard unfinished reads.
+let engineInstall;
+function requestEngine(view,op,commit) {
+  const {port1,port2}=new MessageChannel();
+  let timer;
+  return new Promise((resolve,reject)=>{
+    const cancel=()=>{
+      port1.postMessage('abort');
+      reject(Error('引擎请求中断，请重新读取状态。'));
+    };
+    timer=setTimeout(cancel,op==='install'?330000:45000);
+    if(op!=='install') view.cancel=cancel;
+    port1.onmessage=event=>resolve(event.data);
+    window.parent.postMessage({type:'dsh-companions:engine',op,commit},'*',[port2]);
+  }).finally(()=>{
+    clearTimeout(timer);
+    port1.close();
+    view.cancel=undefined;
+  });
+}
+function engineSource(comparison='') {
+  const address=make('span','engine-address','https://github.com/spearsheep/anima-brain'+comparison);
+  const copy=mindButton('复制地址','copy',()=>{
+    // The opaque sandbox cannot assume Clipboard API access. Keep a manual
+    // selection when the browser refuses a copy, even on an insecure origin.
+    const selection=window.getSelection();
+    selection.selectAllChildren(address);
+    try {
+      if(document.execCommand('copy')) {
+        selection.removeAllRanges();
+        copy.textContent='已复制';
+        return;
+      }
+    } catch {}
+    copy.textContent='已选中，请手动复制';
+  });
+  return stack('engine-source',stack('engine-row',make('b','',comparison?'对比两版全部变更':'官方仓库 · main'),copy),address);
+}
+function openEngine() {
+  const view={partner:profilePartner,mode:'engine',busy:false};
+  currentSheet=view;
+  const status=stack('engine-status');
+  const about=make('p','engine-about');
+  const policies=stack('engine-policies',
+    make('b','','开启'),make('span','','在本机记录主会话和专属账号交流，并生成每日摘要。'),
+    make('b','','关闭'),make('span','','停止记录和回忆，保留已有内容。'));
+  policies.hidden=true;
+  const message=make('p','subtle');
+  message.setAttribute('role','status');
+  const check=mindButton('检查更新','check',()=>run('check'),'outline');
+  const retry=mindButton('重新检测','status',()=>run('status'),'outline');
+  const update=stack('engine-update');
+  const actions=stack('engine-row engine-actions',message,check,retry);
+  inspectDialog('engine','Anima Brain',[status,about,policies,engineSource(),actions,update]);
+  void run('status');
+
+  function showBasic(environment,error) {
+    status.dataset.available='false';
+    status.replaceChildren(make('strong','','基础模式'));
+    if (environment?.platform) status.append(make('span','engine-environment',environment.platform));
+    status.append(make('p','',error || '本机暂时无法使用 Anima Brain。'));
+    about.textContent='DSH 继续使用当前模型回复。同伴按原有设置提供基础记忆和心情功能，Anima Brain 暂不处理新对话。';
+    policies.hidden=check.hidden=true;
+    update.replaceChildren();
+    message.textContent='插件自动检测环境，无需手动配置。';
+    retry.hidden=false;
+  }
+  function showStatus(active,environment) {
+    status.dataset.available='true';
+    const version=make('span','engine-version',active.version+' · '+active.commit.slice(0,7));
+    version.title=active.commit;
+    status.replaceChildren(make('strong','','本机可用'),version,make('p','',active.summary));
+    if (environment?.source==='bundled' || environment?.source==='existing') {
+      const origin=make('span','engine-environment',environment.source==='bundled'?'随插件安装':'已有本地环境');
+      origin.title=[environment.platform,environment.version].filter(Boolean).join(' · ');
+      status.append(origin);
+    }
+    about.textContent='DSH 使用当前模型回复。Anima Brain 在服务器本地管理记忆和情绪。可以在「共同记忆」中开启或关闭自动记录。';
+    policies.hidden=false;
+  }
+  function offer(active,latest) {
+    const title=make('b','','发现更新 · '+latest.commit.slice(0,7));
+    title.title=latest.commit;
+    const install=mindButton('安装更新','install',()=>run('install',latest.commit),'primary');
+    update.replaceChildren(title,make('p','',latest.summary),
+      engineSource('/compare/'+active.commit+'...'+latest.commit),
+      make('p','subtle','更新影响所有伙伴。确认后从官方仓库下载并运行 Python 源码。通过自检后备份本地引擎数据，再切换版本。'),install);
+  }
+  async function run(op,commit) {
+    if (view.busy || !inSheet(view)) return;
+    view.busy=true;
+    const installing=op==='install';
+    if (!installing) update.replaceChildren();
+    check.disabled=retry.disabled=update.inert=true;
+    check.hidden=op==='status';
+    retry.hidden=true;
+    message.className='subtle';
+    message.textContent=installing || engineInstall?'正在安装更新…':op==='check'?'正在检查 main…':'正在读取本机状态…';
+    try {
+      if (engineInstall) await engineInstall.catch(()=>{});
+      if (!inSheet(view)) return;
+      const request=requestEngine(view,op,commit);
+      if (installing) engineInstall=request;
+      const data=await request;
+      if (!inSheet(view)) return;
+      if (data.cancelled) {
+        message.textContent='已取消安装';
+        return;
+      }
+      const {active,available,latest,error,environment}=data;
+      if (available===false || environment?.source==='missing') return showBasic(environment,error);
+      if (!available || !active) throw Error(error || '无法读取当前版本。');
+      showStatus(active,environment);
+      // An available runtime can also report a warning from its last turn.
+      if (error) status.append(make('p','delete-status',error));
+      check.hidden=false;
+      if (op==='check') {
+        if (!/^[0-9a-f]{40}$/.test(latest?.commit)) throw Error('未能取得有效的 main 提交。');
+        if (latest.commit===active.commit) message.textContent='已是最新版本';
+        else {
+          message.textContent='main 有新提交';
+          offer(active,latest);
+          update.scrollIntoView({block:'nearest'});
+        }
+      } else if (installing) {
+        update.replaceChildren();
+        message.textContent='已更新至 '+active.version;
+        get('inspect-body').scrollTop=0;
+      } else message.textContent='仅手动检查更新';
+    } catch (error) {
+      if (!inSheet(view)) return;
+      update.replaceChildren();
+      message.className='delete-status';
+      message.textContent=error.message;
+      retry.hidden=op==='check' && status.dataset.available==='true';
+      check.hidden=!retry.hidden;
+      if (installing) {
+        delete status.dataset.available;
+        status.replaceChildren(make('strong','','请重新读取本机版本'));
+      }
+      actions.scrollIntoView({block:'nearest'});
+    } finally {
+      if (installing) engineInstall=undefined;
+      view.busy=check.disabled=retry.disabled=update.inert=false;
+    }
+  }
+}

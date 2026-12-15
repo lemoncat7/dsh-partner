@@ -13,8 +13,8 @@ const portraits = (() => {
     return new Promise((resolve,reject) => {
       const timer = setTimeout(() => {
         pending.delete(request);
-        reject(Error('卡面请求超时，请重试。'));
-      },30000);
+        reject(Error(action === 'recent' ? '读取最近对话超时。' : '服务器响应超时，请重试。'));
+      },action==='trial'?65000:30000);
       pending.set(request,message => {
         clearTimeout(timer);
         if (message.error) reject(Error(message.error));
@@ -242,5 +242,6 @@ function makePortraitPicker() {
       }
     }
   };
-  return {open,reset,forSave,setSaving(value) {saving=value;updateSave();},isSaving:()=>saving};
+  return {open,reset,forSave,setSaving(value) {saving=value;updateSave();},isSaving:()=>saving,
+    hasUpload:()=>mode.value==='upload' && (processing || Boolean(localUrl))};
 }

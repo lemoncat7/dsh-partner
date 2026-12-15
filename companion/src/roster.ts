@@ -1,8 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { httpError } from './http.js'
-import { isUpload, maxImageBytes, type Entry, type Preferences, type Snapshot } from './shared-state.js'
+import { Minds, type BrainResult, type Reflection } from './mind.js'
+import type { ObservedTurn } from './turn-observer.js'
+import { identityFields, roleDescription, type Lore } from './identity.js'
+import { ChannelStore, type Connection } from './channel-store.js'
+import { PrivateContinuity } from './private-continuity.js'
+import { Rooms } from './rooms.js'
+import type { CareLetter } from './life.js'
+import { groupCheck } from './memory.js'
+import { ownerAudience, type OwnerBinding, type ChannelDelivery } from './account-memory.js'
+import { isPartnerId, isUpload, maxImageBytes, type Entry, type Preferences, type Snapshot } from './shared-state.js'
 
+type Binding = { id: string; name:string; text: string; lore: Lore[] }
 type Fields = Record<string, unknown>
 interface Row {
   entry: string
@@ -18,7 +28,7 @@ function record(value: unknown): Fields {
   return value as Fields
 }
 export function partnerId(value: unknown): string {
-  if (typeof value !== 'string' || !/^new-[a-z0-9-]{5,65}$/.test(value)) throw httpError(400, '伙伴编号无效。')
+  if (!isPartnerId(value)) throw httpError(400, '伙伴编号无效。')
   return value
 }
 
@@ -66,20 +76,23 @@ function entryFor(input: unknown): Entry {
   return entry
 }
 
+// Older files may still contain two drafts and a precedence flag. Project
+// those to the active profile without writing on startup or on a GET.
+function readPreferences(raw: string): Preferences {
+  const prefs = JSON.parse(raw)
+  if (prefs.identity && ('corePersona' in prefs.identity || 'documentFirst' in prefs.identity))
+    prefs.identity = identityFields(prefs.identity)
+  return prefs
+}
+const storedIdentity = (raw:string) => readPreferences(raw).identity as ReturnType<typeof identityFields> | undefined
+
 function settings(value: unknown): Preferences {
   const raw = record(value),
     result: Preferences = {}
   if (typeof raw.mood === 'boolean') result.mood = raw.mood
   if (['review', 'automatic', 'paused'].includes(String(raw.memoryMode))) result.memoryMode = raw.memoryMode
   if (['violet', 'blue', 'olive'].includes(String(raw.spaceTheme))) result.spaceTheme = raw.spaceTheme
-  if (raw.identity) {
-    const identity = record(raw.identity)
-    result.identity = Object.fromEntries(
-      ['drive', 'voice', 'boundary']
-        .filter((k) => typeof identity[k] === 'string')
-        .map((k) => [k, (identity[k] as string).slice(0, 100)])
-    )
-  }
+  if (raw.identity !== undefined) result.identity = identityFields(record(raw.identity))
   if (raw.corrections)
     result.corrections = Object.fromEntries(
       Object.entries(record(raw.corrections))
@@ -125,6 +138,14 @@ function imageBytes(value: unknown): { bytes: Buffer; mime: string } {
 
 export class Roster {
   private readonly db: DatabaseSync
+  private identities: Map<string, Binding | null>
+  private readonly minds: Minds
+  private readonly channelProfiles = new Map<string,{ entry:Entry; identity:ReturnType<typeof identityFields>; version:number }>()
+  private readonly publish: Array<() => void> = []
+  private readonly continuity: PrivateContinuity
+  private readonly windows=new WeakMap<()=>boolean,Connection>()
+  readonly channels: ChannelStore
+  readonly rooms: Rooms
   readonly database: string
   readonly listeners = new Set<(revision: number, source: string) => void>()
 
@@ -143,10 +164,175 @@ export class Roster {
       this.db.prepare('INSERT OR IGNORE INTO meta VALUES(1,?,0)').run(randomUUID())
       meta = this.db.prepare('SELECT id FROM meta WHERE singleton=1').get()
     }
+    this.minds = new Minds(this.db)
+    this.channels = new ChannelStore(this.db,(id,channel,c)=>{
+      this.continuity.connection(id,channel,c)
+      this.rooms.groups.connection(id,channel,c)
+    })
+    const connections=this.channels.list()
+    this.continuity = new PrivateContinuity(this.db,connections)
     this.database = String(meta!.id)
+    this.identities = this.loadIdentities()
+    const shared = new WeakMap<object,ReturnType<Minds['roomNotes']> & { mind:number; persona:string }>()
+    this.rooms = new Rooms(this.db, member => {
+      const profile=this.profileFor(member.id)
+      if(!profile)return
+      const {identity,version}=profile
+      if (identity.enabled===false) return
+      const now=Date.now(), mind=this.mindVersion(member.id)
+      let safe=shared.get(identity)
+      if (!safe || safe.mind!==mind || now>=safe.until) {
+        const persona=identity.groupPersona && groupCheck(identity)(identity.groupPersona,'fact') ? identity.groupPersona : ''
+        safe={mind,persona,...this.minds.roomNotes(member.id,now,identity)}
+        shared.set(identity,safe)
+      }
+      return {...member,version:version+':'+mind+':'+safe.notes.length,persona:safe.persona,
+        ...(identity.segmentedReplies && {segmentedReplies:true}),
+        memory:this.minds.capabilities(member.id).memory,notes:safe.notes}
+    },connections)
   }
   close(): void {
+    this.identities.clear()
+    this.channelProfiles.clear()
+    this.continuity.close()
+    this.minds.clear()
     this.db.close()
+  }
+  // Rebuild only on committed roster edits. A model request never reads SQLite.
+  private loadIdentities(): Map<string, Binding | null> {
+    const result = new Map<string, Binding | null>()
+    const rows = this.db.prepare('SELECT session,entry,prefs FROM partners WHERE ready=1 AND session IS NOT NULL')
+    for (const row of rows.iterate()) {
+      const session = String(row.session)
+      // Historical browser imports may have linked two cards to one session.
+      // An ambiguous link cannot be used for either profile.
+      const entry: Entry = JSON.parse(String(row.entry))
+      const profile = storedIdentity(String(row.prefs))
+      result.set(session, result.has(session) ? null :
+        { id: entry.id, name: entry.name, text: roleDescription(entry, profile), lore: profile?.lore ?? [] })
+    }
+    return result
+  }
+  binding(session: string) {
+    const value = this.identities.get(session)
+    return value?.text ? value : undefined
+  }
+  context(id: string, input: string) { return this.minds.context(id, input, Date.now()) }
+  brainProfile(id: string) { return this.minds.brainProfile(id) }
+  mindVersion(id: string) { return this.minds.version(id) }
+  automaticMemory(id:string) {
+    const profile=this.minds.automatic(id) && this.profileFor(id)
+    return !!profile && profile.identity.enabled!==false
+  }
+  journalIds() {
+    return this.db.prepare('SELECT id FROM partners').all().map(row=>String(row.id)).filter(id=>this.automaticMemory(id))
+  }
+  journalChanged(id:string,source:string) {
+    this.require(id)
+    this.transaction(source,()=>{
+      this.continuity.clear(id)
+      this.publish.push(this.minds.persist(id,this.minds.touch(id)))
+    })
+  }
+  // Only for a server-side transport after its normal contact/group checks.
+  // The HTTP endpoints and assistant tools cannot choose an account or group.
+  accountNotes(id:string, binding:OwnerBinding | undefined, delivery:ChannelDelivery) {
+    return this.accountContext(id,binding,delivery,'').notes
+  }
+  accountContext(id:string, binding:OwnerBinding | undefined, delivery:ChannelDelivery, prompt:string) {
+    const audience = ownerAudience(this.database,id,binding,delivery)
+    if (!audience || (!this.channelProfiles.has(id) && !this.row(id))) return {notes:[]}
+    const {identity}=this.channelProfile(id)
+    if (identity.enabled===false) return {notes:[]}
+    const now=Date.now()
+    return {notes:this.minds.accountNotes(id,audience,now,identity),
+      ...(audience==='direct' && prompt && {tone:this.minds.directTone(id,prompt,now)})}
+  }
+  private profileFor(id:string) {
+    let profile=this.channelProfiles.get(id)
+    if (!profile) {
+      const row=this.row(id)
+      if (!row) return
+      const identity=identityFields((readPreferences(row.prefs).identity ?? {}) as Fields)
+      profile={entry:JSON.parse(row.entry),identity,version:row.version}
+      this.channelProfiles.set(id,profile)
+    }
+    return profile
+  }
+  publicMood(id:string) { return this.minds.publicMood(id) }
+  channelProfile(id:string) {
+    const profile=this.profileFor(id)
+    if (!profile) throw httpError(409,'这位伙伴已被删除，请关闭弹窗查看最新名册。')
+    return {...profile,mind:this.minds.version(id),memory:this.minds.capabilities(id).memory,automatic:this.minds.automatic(id)}
+  }
+  privateHistory(c:Connection,binding:OwnerBinding,delivery:ChannelDelivery) {
+    if (ownerAudience(this.database,c.partner,binding,delivery)!=='direct' ||
+        c.channel!==delivery.channel || c.accountId!==delivery.connectionId || c.senderId!==delivery.senderId) return
+    const profile=this.channelProfile(c.partner)
+    if (!profile.memory || profile.identity.enabled===false) return
+    const window=this.continuity.direct(c)
+    if (window) this.windows.set(window.valid,c)
+    return window
+  }
+  nativeWindow(session:string) {
+    const id=this.binding(session)?.id
+    if (id && this.capabilities(id).memory) return this.continuity.native(id)
+  }
+  privateWindows(body:Fields) {
+    const id=partnerId(body.id)
+    this.require(id)
+    return this.continuity.manage(id,body)
+  }
+  rememberDelivery(id:string, binding:OwnerBinding, delivery:ChannelDelivery, prompt:string,
+    receipt?:{reply:string;valid:()=>boolean}) {
+    const audience=ownerAudience(this.database,id,binding,delivery)
+    if (!audience || this.channelProfile(id).identity.enabled===false) return
+    if (receipt && audience==='direct' && this.capabilities(id).memory) {
+      const c=this.windows.get(receipt.valid)
+      this.windows.delete(receipt.valid)
+      if (c && c.partner===id && c.channel===delivery.channel && c.accountId===delivery.connectionId &&
+          c.senderId===delivery.senderId) this.continuity.delivered(id,c.channel,prompt,receipt)
+    }
+    const next=this.minds.channelTurn(id,audience,prompt)
+    if (next) this.transaction('',()=>{this.publish.push(this.minds.persist(id,next))})
+  }
+  capabilities(id: string) { return this.minds.capabilities(id) }
+  complete(t: ObservedTurn, hint?: Reflection, brain?: BrainResult) {
+    const profile = this.binding(t.sessionId)
+    if (!profile) return
+    const next = this.minds.turn(profile.id, t, hint, brain)
+    if (!next) return
+    this.transaction('', () => { this.publish.push(this.minds.persist(profile.id, next)) })
+  }
+  nextLetter(now=Date.now()) {
+    let first
+    for (const job of this.minds.letters(now)) {
+      const profile=this.profileFor(job.id)
+      if (profile && profile.identity.enabled!==false && (!first || job.at<first.at)) first={...job,...profile}
+    }
+    return first
+  }
+  letterActive(id:string,letter:CareLetter,version:number) {
+    const profile=this.profileFor(id)
+    return profile?.version===version && profile.identity.enabled!==false && this.minds.letterActive(id,letter,Date.now())
+  }
+  replaceLetter(id:string,from:CareLetter,to:CareLetter) {
+    const next=this.minds.replaceLetter(id,from,to)
+    if (!next) return false
+    return this.transaction('letter',()=>{
+      // The claim must be durable before a billable request can be sent.
+      const row=this.db.prepare('SELECT state FROM companion_state WHERE partner=?').get(id)
+      if (!row || JSON.parse(String(row.state)).version!==next.version) return false
+      this.publish.push(this.minds.persist(id,next))
+      return true
+    })
+  }
+  mind(id: string) {
+    const row = this.require(id)
+    return this.minds.details(id,Date.now(),row.ready && row.session || undefined,storedIdentity(row.prefs))
+  }
+  private checkLink(session: string): void {
+    if (this.identities.get(session) === null) throw httpError(409, '这段会话关联了多个伙伴，暂时无法使用。')
   }
   get revision(): number {
     return Number(this.db.prepare('SELECT revision FROM meta').get()!.revision)
@@ -178,8 +364,8 @@ export class Roster {
       .all()
     for (const row of rows) {
       const id = String(row.id)
-      state.created.push({ ...JSON.parse(String(row.entry)), version: Number(row.version) })
-      state.preferences[id] = JSON.parse(String(row.prefs))
+      state.created.push({ ...JSON.parse(String(row.entry)), version: Number(row.version), mind: this.minds.summary(id) })
+      state.preferences[id] = readPreferences(String(row.prefs))
       if (row.ready) state.links.push(id)
       if (isUpload(row.portrait) && !row.hasImage) state.missingUploads.push(row.portrait)
     }
@@ -189,10 +375,11 @@ export class Roster {
   image(id: string) {
     if (!isUpload(id)) throw httpError(400, '卡面编号无效。')
     const row = this.db.prepare('SELECT bytes,mime FROM images WHERE id=?').get(id)
-    if (!row) throw httpError(404, '服务器还没有收到这张卡面，请在原浏览器打开相伴或重新上传。')
+    if (!row) throw httpError(404, '服务器还没有收到这张卡面，请在原浏览器打开同伴或重新上传。')
     return { bytes: row.bytes as Uint8Array, mime: String(row.mime) }
   }
-  private transaction<T>(source: string, work: () => T): T {
+  private transaction<T>(source: string, work: () => T, refreshIdentities = false): T {
+    this.publish.length = 0
     this.db.exec('BEGIN IMMEDIATE')
     let value: T, revision: number | undefined
     try {
@@ -203,13 +390,25 @@ export class Roster {
         this.db.exec('UPDATE meta SET revision=revision+1')
         revision = this.revision
       }
+      const updated = refreshIdentities && revision !== undefined ? this.loadIdentities() : undefined
       this.db.exec('COMMIT')
+      this.publishMind()
+      if (updated) {
+        this.identities = updated
+        this.channelProfiles.clear()
+        this.rooms.groups.invalidate()
+      }
     } catch (error) {
+      this.publish.length = 0
       this.db.exec('ROLLBACK')
       throw error
     }
     if (revision !== undefined) for (const listener of this.listeners) listener(revision, source)
     return value
+  }
+  private publishMind(): void {
+    for (const apply of this.publish) apply()
+    this.publish.length = 0
   }
   private prune(previous: unknown): void {
     if (isUpload(previous))
@@ -227,10 +426,10 @@ export class Roster {
     }
     const row = this.row(id)
     const prev: Entry | undefined = row && JSON.parse(row.entry)
-    const prefs: Preferences = row ? JSON.parse(row.prefs) : {}
+    const prefs: Preferences = row ? readPreferences(row.prefs) : {}
     const nextPrefs = importing
       ? mergePrefs(settings(body.preferences ?? {}), prefs)
-      : body.identity
+      : body.identity !== undefined
         ? mergePrefs(prefs, settings({ identity: body.identity }))
         : prefs
     const data = JSON.stringify(entry),
@@ -240,6 +439,10 @@ export class Roster {
       // A lost HTTP response can be retried with the same partner and portrait.
       const conflict = body.creating ? row && !identical : !row || (row.version !== body.version && !identical)
       if (conflict) throw httpError(409, '伙伴资料已在另一处更改。请关闭编辑框，再打开查看最新资料。')
+      const identity = nextPrefs.identity as ReturnType<typeof identityFields> | undefined
+      if (identity?.groupPersona && identity.groupPersona !== (prefs.identity as typeof identity)?.groupPersona &&
+          !groupCheck(identity)(identity.groupPersona, 'fact'))
+        throw httpError(400, '群聊人设可能含有专属称呼、私人关系或敏感内容，请只写适合公开的性格和语气。')
     }
     // An imported browser only fills a missing portrait for its own matching card.
     const portrait = importing && prev ? prev.portrait : entry.portrait
@@ -259,33 +462,63 @@ export class Roster {
           'INSERT INTO partners(id,position,entry,prefs,portrait) VALUES(?,(SELECT COALESCE(MAX(position),0)+1 FROM partners),?,?,?)'
         )
         .run(id, data, opts, portrait ?? null)
+      if (!importing && body.seed !== undefined)
+        this.publish.push(this.minds.persist(id, this.minds.seed(record(body.seed))))
+      else if (!importing && body.memoryMode==='paused')
+        this.publish.push(this.minds.persist(id,this.minds.configure(id,{memoryMode:'paused'})))
     } else if (!importing && (row.entry !== data || row.prefs !== opts)) {
       this.db
         .prepare('UPDATE partners SET entry=?,prefs=?,portrait=?,version=version+1 WHERE id=?')
         .run(data, opts, portrait ?? null, id)
       if (prev?.portrait !== portrait) this.prune(prev?.portrait)
     } else if (importing && opts !== row.prefs)
-      this.db.prepare('UPDATE partners SET prefs=? WHERE id=?').run(opts, id)
+      this.db.prepare('UPDATE partners SET prefs=?,version=version+1 WHERE id=?').run(opts, id)
+    if (importing && (nextPrefs.mood !== undefined || nextPrefs.memoryMode !== undefined)) {
+      const next = this.minds.configure(id, nextPrefs, true)
+      if (next) this.publish.push(this.minds.persist(id, next))
+    }
     if (
       importing &&
       !row?.session &&
       typeof body.session === 'string' &&
-      /^[a-zA-Z0-9_-]{1,160}$/.test(body.session)
+      /^[a-zA-Z0-9_-]{1,160}$/.test(body.session) &&
+      !this.rooms.reserved(body.session) &&
+      !this.db.prepare('SELECT 1 FROM partners WHERE session=?').get(body.session)
     )
       this.db.prepare('UPDATE partners SET session=?,ready=1 WHERE id=?').run(body.session, id)
+    if (storedIdentity(opts)?.enabled===false || (importing && nextPrefs.memoryMode==='paused'))
+      this.continuity.clear(id)
     return { version: this.require(id).version, ...(missing ? { missing: true } : {}) }
   }
   change(action: string, body: Fields, source: string): object {
-    if (action === 'save') return this.transaction(source, () => this.saveEntry(body, false))
+    if (action === 'save') return this.transaction(source, () => this.saveEntry(body, false), true)
     if (action === 'import') {
       const rows = Array.isArray(body.rows) ? body.rows : [body]
       if (rows.length > 128) throw httpError(400, '一次最多可导入 128 位伙伴。')
       return this.transaction(source, () => {
         for (const item of rows) this.saveEntry(record(item), true)
         return {}
-      })
+      }, true)
     }
     const id = partnerId(body.id)
+    if (action === 'mind') {
+      const row = this.require(id)
+      const identity=storedIdentity(row.prefs)
+      if ((body.letter==='send' || body.letter==='retry') && identity?.enabled===false)
+        throw httpError(409,'请先启用角色再安排留言。')
+      const next = this.minds.edit(id, body, Date.now(), identity)
+      if (next) this.transaction(source, () => {
+        this.publish.push(this.minds.persist(id, next))
+        if (body.op==='policy' || body.op==='edit' || body.op==='remove') this.continuity.clear(id)
+        if (body.op !== 'policy' && body.op !== 'emotion') return
+        const prefs = JSON.parse(row.prefs)
+        if (prefs.memoryMode === undefined && prefs.mood === undefined) return
+        if (prefs.memoryMode !== undefined) prefs.memoryMode = next.policy
+        if (prefs.mood !== undefined) prefs.mood = next.enabled
+        this.db.prepare('UPDATE partners SET prefs=? WHERE id=?').run(JSON.stringify(prefs), id)
+      })
+      return this.minds.details(id,Date.now(),row.ready && row.session || undefined,identity)
+    }
     return this.transaction(source, () => {
       if (action === 'remove') {
         const row = this.row(id)
@@ -293,10 +526,17 @@ export class Roster {
           this.db.prepare('DELETE FROM partners WHERE id=?').run(id)
           this.db.prepare('INSERT OR IGNORE INTO retired VALUES(?)').run(id)
           this.prune(JSON.parse(row.entry).portrait)
+          this.continuity.clear(id,true)
+          this.publish.push(this.minds.persist(id, undefined))
         }
       } else if (action === 'preferences') {
         const row = this.require(id)
-        const prefs = JSON.stringify(mergePrefs(JSON.parse(row.prefs), settings(body.changes)))
+        if (record(body.changes).identity !== undefined) throw httpError(400, '请通过伙伴资料保存角色设定。')
+        const changes = settings(body.changes)
+        const next = this.minds.configure(id, changes)
+        if (next?.policy==='paused') this.continuity.clear(id)
+        if (next) this.publish.push(this.minds.persist(id, next))
+        const prefs = JSON.stringify(mergePrefs(JSON.parse(row.prefs), changes))
         if (prefs !== row.prefs) this.db.prepare('UPDATE partners SET prefs=? WHERE id=?').run(prefs, id)
       } else if (action === 'pin') {
         this.require(id)
@@ -305,22 +545,45 @@ export class Roster {
             'UPDATE partners SET position=(SELECT MIN(position)-1 FROM partners) WHERE id=? AND position>(SELECT MIN(position) FROM partners)'
           )
           .run(id)
-      } else throw httpError(404, '未知的相伴操作。')
+      } else throw httpError(404, '未知的同伴操作。')
       return {}
-    })
+    }, action === 'remove' || action === 'pin')
   }
-  reserveChat(id: string, source: string) {
+  linkedSession(id: string): string | undefined {
+    const row = this.require(id)
+    if (row.session) this.checkLink(row.session)
+    return row.ready && row.session ? row.session : undefined
+  }
+  reserveChat(id: string, source: string, archived: readonly string[] = []) {
+    const row = this.require(id)
+    const name = (JSON.parse(row.entry) as Entry).name
+    if (row.session) {
+      this.checkLink(row.session)
+      if (!archived.includes(row.session)) return { session: row.session, ready: Boolean(row.ready), name }
+    }
     return this.transaction(source, () => {
-      const row = this.require(id)
-      const session = row.session ?? randomUUID()
-      if (!row.session) this.db.prepare('UPDATE partners SET session=? WHERE id=?').run(session, id)
-      return { session, ready: Boolean(row.ready), name: (JSON.parse(row.entry) as Entry).name }
-    })
+      const session = randomUUID()
+      // Reserve before calling DSH. A retry can finish this same blank
+      // session after an interrupted create/rename or a plugin reload.
+      const saved = this.db.prepare('UPDATE partners SET session=?,ready=0 WHERE id=? AND session IS ?')
+        .run(session, id, row.session)
+      if (!saved.changes) throw httpError(409, '会话关联已更改，请重新打开。')
+      if (row.session) {
+        this.continuity.clear(id)
+        // Event numbers restart at zero. Long-term memory belongs to the
+        // partner, while turn evidence and high-water marks are session-local.
+        const mind = this.minds.touch(id)
+        if (mind.lastSeq >= 0) this.publish.push(this.minds.persist(id,{...mind,lastSeq:-1}))
+      }
+      return { session, ready:false, name }
+    }, Boolean(row.session))
   }
   finishChat(id: string, session: string, source: string): void {
     this.transaction(source, () => {
-      this.require(id)
+      const row = this.require(id)
+      if (row.session && row.session !== session) throw httpError(409, '会话关联已更改，请重新打开。')
+      if (row.ready) return
       this.db.prepare('UPDATE partners SET session=?,ready=1 WHERE id=?').run(session, id)
-    })
+    }, true)
   }
 }
