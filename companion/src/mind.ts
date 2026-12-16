@@ -1,15 +1,15 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { immediateTone, initialEmotion, moodLabels, respond, setMood, summarizeEmotion, withEngineAxes, type EmotionState, type Mood } from './emotion.js'
+import { immediateTone, initialEmotion, moodLabels, projectedMood, respond, setMood, summarizeEmotion, withEngineAxes, type EmotionState, type Mood } from './emotion.js'
 import { canFinish, editLife, lifeContext, lifeSummary, lifeView, nextLetter, pruneCare, type CareLetter, type Life } from './life.js'
 import { trackHabit, type Signals } from './habits.js'
-import type { BrainContext } from './anima-runtime.js'
+import type { Assessment, BrainContext } from './anima-runtime.js'
 import { channelMemories, type Audience } from './account-memory.js'
 import { byPriority, changeNote, current, importedNotes, projectFacts, type BrainFact, type GroupIdentity, learn, presentNotes, recall, safeInput, suggest, type Note, type Policy } from './memory.js'
 import type { ObservedTurn } from './turn-observer.js'
 import { canReflectMood, currentCue } from './attunement.js'
 import { httpError } from './http.js'
 
-export type BrainResult = { facts:BrainFact[]; mood?: Mood; axes?: unknown; feedback?: BrainContext['reaction_feedback'] }
+export type BrainResult = { facts:BrainFact[]; assessment:Assessment; mood?: Mood; axes?: unknown; feedback?: BrainContext['reaction_feedback'] }
 export type Reflection = { quote: string; mood?: Mood; kind?: Note['kind'] }
 type History = Pick<ReturnType<typeof summarizeEmotion>, 'at' | 'label' | 'score' | 'reason'> & { delta: number }
 interface Mind {
@@ -50,6 +50,10 @@ function parsePolicy(value: unknown): Policy {
 // are needed while assembling a prompt. Changed notes are stored individually.
 export class Minds {
   private readonly profiles = new Map<string, Mind>()
+  // A private reflection can change the mood but must not break a public
+  // conversation. A change of memory consent invalidates even a fast off/on.
+  private readonly policyEpochs=new Map<string,number>()
+  policyEpoch(id:string) {return this.policyEpochs.get(id)??0}
   constructor(private readonly db: DatabaseSync) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS companion_state (partner TEXT PRIMARY KEY, state TEXT NOT NULL);
@@ -69,7 +73,7 @@ export class Minds {
     for (const row of db.prepare('SELECT partner,note FROM companion_notes').iterate())
       this.profiles.get(String(row.partner))?.notes.push(JSON.parse(String(row.note)))
   }
-  clear() { this.profiles.clear() }
+  clear() { this.profiles.clear(); this.policyEpochs.clear() }
   *letters(now:number) {
     for (const [id,m] of this.profiles) {
       if (!m.life || m.policy==='paused') continue
@@ -93,7 +97,7 @@ export class Minds {
     if (!next) {
       this.db.prepare('DELETE FROM companion_notes WHERE partner=?').run(id)
       this.db.prepare('DELETE FROM companion_state WHERE partner=?').run(id)
-      return () => { this.profiles.delete(id) }
+      return () => { this.profiles.delete(id); this.policyEpochs.delete(id) }
     }
     const old = this.profiles.get(id)
     const prior = old?.notes ?? []
@@ -111,7 +115,10 @@ export class Minds {
       const add = this.db.prepare('INSERT OR REPLACE INTO companion_notes VALUES(?,?,?)')
       for (const n of notes) if (!unchanged.has(n)) add.run(id, n.id, JSON.stringify(n))
     }
-    return () => { this.profiles.set(id, state) }
+    return () => {
+      if((old?.policy??'review')!==state.policy)this.policyEpochs.set(id,this.policyEpoch(id)+1)
+      this.profiles.set(id,state)
+    }
   }
 
   seed(data: Record<string, unknown>, at = Date.now()): Mind {
@@ -120,6 +127,8 @@ export class Minds {
     return { ...initial(data.score), notes: importedNotes(data.notes, at), policy: parsePolicy(data.policy) }
   }
   private read(id: string) { return this.profiles.get(id) ?? initial() }
+  zone(id:string) { return this.profiles.get(id)?.life?.zone ?? 'Asia/Shanghai' }
+  routine(id:string) { return this.profiles.get(id)?.life }
   version(id:string) { return this.profiles.get(id)?.version ?? 0 }
   automatic(id:string) { return this.profiles.get(id)?.policy==='automatic' }
   touch(id:string) { return {...this.read(id)} }
@@ -135,12 +144,14 @@ export class Minds {
     }
     return {notes,until}
   }
-  // A discrete, fading mood is the only part of the Anima state used for
-  // spontaneous public replies. Never expose its cause or private axes.
-  publicMood(id:string) {
+  // Keep the local expression separate from its cause and relationship axes.
+  groupExpression(id:string) {
     const m=this.read(id)
-    return m.enabled && m.policy!=='paused' ? summarizeEmotion(m.emotion,Date.now()).mood : undefined
+    if(!m.enabled || m.policy==='paused')return
+    const {mood,settled}=projectedMood(m.emotion,Date.now())
+    return {mood,manual:!settled && m.emotion.source==='manual'}
   }
+  publicMood(id:string) { return this.groupExpression(id)?.mood }
   directTone(id:string, prompt:string, now=Date.now()) {
     const m = this.read(id)
     return m.policy==='paused' ? '' : toneFor(m,prompt,now)
@@ -198,9 +209,10 @@ export class Minds {
     if (m.policy === 'paused') return
     const visible = m.notes.filter(n => current(n,now))
     const active = visible.filter(n => n.status === 'active').sort(byPriority)
-    const mood = m.enabled && m.emotion.source === 'manual' ? summarizeEmotion(m.emotion,now).prompt : ''
+    const projected = m.emotion.source === 'manual' || (m.emotion.engineAxes && m.emotion.source === 'reflection')
+    const mood = m.enabled && projected ? summarizeEmotion(m.emotion,now).prompt : ''
     return {
-      version:m.version, policy:m.policy, emotion:m.enabled, count:visible.length, mood,
+      zone:this.zone(id), version:m.version, policy:m.policy, emotion:m.enabled, count:visible.length, mood,
       life:lifeContext(m.life,active,now),
       notes:active.map(({id,kind,text,style})=>({id,kind,text,...(style && {style})})),
       fixed:active.filter(n=>!n.style && (n.pinned || n.kind==='boundary'))
@@ -241,24 +253,34 @@ export class Minds {
   turn(id: string, t: ObservedTurn, hint?: Reflection, brain?: BrainResult) {
     const m = this.read(id)
     const seq = Number(t.key.slice(t.key.lastIndexOf(':')+1))
-    if (!Number.isSafeInteger(seq) || seq <= m.lastSeq || !Number.isFinite(t.at) || t.at <= 0) return
+    if (!Number.isSafeInteger(seq) || seq <= m.lastSeq || !Number.isFinite(t.at) || t.at <= 0 ||
+        brain?.assessment.replayed) return
     const evidence = hint?.quote && safeInput(t.prompt) && t.prompt.includes(hint.quote) ? hint : undefined
     const cue = currentCue(t.prompt)
-    let emotion = m.enabled ? respond(m.emotion, t.prompt, t.at) : m.emotion
-    if (m.enabled && t.at >= m.emotion.at && evidence?.mood && canReflectMood(cue, evidence.mood) &&
-        (cue.comfort || emotion === m.emotion)) {
-      if (summarizeEmotion(m.emotion, t.at).mood === evidence.mood) emotion = m.emotion
-      else emotion = { ...setMood(emotion, evidence.mood, t.at), source: 'reflection' }
-    }
-    if (brain?.mood && m.enabled && t.at >= m.emotion.at && Object.hasOwn(moodLabels,brain.mood)) {
-      if (brain.mood !== emotion.mood) emotion = { ...setMood(emotion, brain.mood, t.at), source:'reflection' }
-      emotion = withEngineAxes(emotion,brain.axes,t.at)
+    let emotion = m.emotion
+    if (m.enabled && t.at >= emotion.at) {
+      // A missing or neutral assessment is not permission to guess a mood,
+      // apply a staged proposal, or award a second set of relationship points.
+      if (brain?.assessment.appraisal === 'applied') {
+        if (brain.mood && Object.hasOwn(moodLabels,brain.mood) &&
+            (emotion.source !== 'reflection' || summarizeEmotion(emotion,t.at).mood !== brain.mood))
+          emotion = { ...setMood(emotion,brain.mood,t.at), source:'reflection' }
+        emotion = withEngineAxes(emotion,brain.axes,t.at)
+      } else if (!brain) {
+        emotion = respond(emotion, t.prompt, t.at)
+        if (evidence?.mood && canReflectMood(cue, evidence.mood) && (cue.comfort || emotion === m.emotion)) {
+          if (summarizeEmotion(m.emotion, t.at).mood === evidence.mood) emotion = m.emotion
+          else emotion = { ...setMood(emotion, evidence.mood, t.at), source: 'reflection' }
+        }
+      }
     }
     const received = brain?.facts.length && m.policy === 'automatic'
     const habit = !received && m.policy !== 'paused' ?
       trackHabit(m.signals,m.notes,t.prompt,t.key,t.at,brain?.feedback) : undefined
+    // A reviewable suggestion may still be queued. Only the SDK's accepted
+    // facts can become active automatically while Brain owns this turn.
     let notes = received ? projectFacts(m.notes,brain.facts,t.key,t.at) :
-      habit?.notes ?? learn(m.notes, m.policy, t.prompt, t.key, t.at)
+      habit?.notes ?? (brain ? m.notes : learn(m.notes, m.policy, t.prompt, t.key, t.at))
     if (!received && !habit && m.policy !== 'paused' && !cue.temporary && notes === m.notes && evidence?.kind)
       notes = suggest(notes, evidence.kind, evidence.quote, t.key, t.at)
     const next = updated(m, emotion, notes, t.at)

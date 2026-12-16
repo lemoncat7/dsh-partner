@@ -1,4 +1,6 @@
 import type { ChannelConfig, FollowContext, Incoming } from './channel-types.js'
+import { tinyScore } from '../attention/features.mjs'
+import { addressWeights } from './address-weights.js'
 import { canStoreExchange } from './memory.js'
 import { validMentionName } from './room-mention.js'
 
@@ -6,12 +8,39 @@ export type QQListener = (group:string,text:string)=>'self'|'other'|undefined
 export function tracksGroup(c:ChannelConfig,group:string) {
   return c.followGroups?.includes(group) || c.respondGroups?.includes(group)
 }
-// A direct vocative, not an arbitrary name somewhere in a group message.
-export function callsByName(text:string, name:string) {
-  if (!validMentionName(name) || !text.toLowerCase().startsWith(name.toLowerCase())) return false
-  const rest=text.slice(name.length)
-  if (/^[\s，,：:！!？?]/u.test(rest)) return true
-  return name.length>=2 && (!rest || /^(?:你|请|帮我|来聊|在吗|在不在|早安|晚安|怎么看|觉得呢)/u.test(rest))
+type PublicNames={name:string;wakeAliases?:readonly string[]}
+export type CallEvidence={text:string;score:number}
+// Only find the literal recipient here. Longest match wins, then a primary
+// name over a nickname, never arbitrary roster order. No phrase list.
+export function leadingCall<T>(text:string,members:Iterable<T>,profile:(m:T)=>PublicNames|undefined,exact=false) {
+  const prefix=text.slice(0,32).toLowerCase()
+  let best=0,chosen:T|null|undefined
+  for (const member of members) {
+    const candidate=profile(member)
+    if (!candidate) continue
+    const check=(name:string,primary:boolean)=>{
+      if (!prefix.startsWith(name.toLowerCase()) || !validMentionName(name) || (exact && name.length!==text.length)) return
+      if (/[a-zA-Z0-9_-]$/.test(name) && /^[a-zA-Z0-9_-]/.test(text.slice(name.length))) return
+      const rank=name.length*2+Number(primary)
+      if (rank>best) {best=rank;chosen=member}
+      else if (rank===best && chosen!==member) chosen=null
+    }
+    check(candidate.name,true)
+    candidate.wakeAliases?.forEach(name=>check(name,false))
+  }
+  if (chosen===undefined) return undefined
+  if (chosen===null) return null
+  const tail=text.slice(Math.floor(best/2)).replace(/^[\s，,：:！!？?。~～…]+/u,'')
+  const evidence=tail ? {text:tail,score:tinyScore(addressWeights,tail.slice(0,360))} : undefined
+  return {member:chosen,evidence}
+}
+
+// Rooms, previews and legacy name-only groups don't need to start an ONNX
+// process. Reuse the same character model when only a local answer is needed.
+export function resolveCall<T>(text:string,members:Iterable<T>,profile:(m:T)=>PublicNames|undefined,exact=false) {
+  const hit=leadingCall(text,members,profile,exact)
+  if (!hit) return hit
+  if (!hit.evidence || hit.evidence.score>=.8) return hit.member
 }
 function continuation(text:string) {
   return text.length<=120 && /^(?:你刚(?:才|刚)(?:说|讲|提到)|你接着(?:说|讲)|你继续(?:说|讲)|我还想听你|接着刚才|照你刚才说的)/u.test(text)

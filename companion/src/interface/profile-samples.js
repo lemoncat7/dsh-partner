@@ -53,6 +53,4 @@ const profileSamples = {
 const channelTypes = [
   { id: 'qq', name: 'QQ', icon: 'QQ' },
   { id: 'wechat', name: '微信', icon: '微' },
-  { id: 'matrix', name: 'Matrix', icon: 'Mx' },
-  { id: 'mattermost', name: 'Mattermost', icon: 'Mm' },
 ];

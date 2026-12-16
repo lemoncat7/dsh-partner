@@ -13,7 +13,7 @@ const portraits = (() => {
     return new Promise((resolve,reject) => {
       const timer = setTimeout(() => {
         pending.delete(request);
-        reject(Error(action === 'recent' ? '读取最近对话超时。' : '服务器响应超时，请重试。'));
+        reject(Error(action==='recent'||action==='history'?'读取记忆摘录超时，请重试。':'服务器响应超时，请重试。'));
       },action==='trial'?65000:30000);
       pending.set(request,message => {
         clearTimeout(timer);
@@ -147,11 +147,103 @@ async function preparePortraitUpload(file) {
   } finally { URL.revokeObjectURL(source); }
 }
 
+// A private photo never enters the gallery, IndexedDB or the portrait cache.
+// Reuse the upload conversion so metadata is stripped before it leaves the editor.
+function makeOwnerPhotoPicker(updateSave) {
+  const fold=get('owner-reference'), preview=get('owner-preview'), status=get('owner-status');
+  const upload=get('owner-upload'), choose=get('owner-select'), remove=get('owner-remove');
+  let id,stored=false,revision=0,url,loading=false,processing=false,change;
+  function clearPreview() {
+    if (url) URL.revokeObjectURL(url);
+    url=undefined;
+    preview.hidden=true;
+    preview.removeAttribute('src');
+  }
+  function display(photo) {
+    clearPreview();
+    preview.src=url=URL.createObjectURL(photo);
+    preview.hidden=false;
+  }
+  function paint() {
+    const present=change===undefined?stored:!!change;
+    get('owner-state').textContent=change===null?'待移除':change?'待保存':stored?'已设置':'选填';
+    choose.textContent=present?'替换照片':'选择照片';
+    choose.disabled=remove.disabled=processing;
+    remove.hidden=!present && change!==null;
+    remove.textContent=change===null?'撤销移除':'移除';
+    updateSave();
+  }
+  function reset(partner) {
+    ++revision;
+    clearPreview();
+    id=partner?.id;
+    stored=!!id && preferences[id]?.hasOwnerPhoto===true;
+    loading=processing=false;
+    change=undefined;
+    status.textContent=upload.value='';
+    fold.open=false;
+    paint();
+  }
+  async function load() {
+    if (!fold.open || !stored || !id || change!==undefined || url || loading || processing) return;
+    const current=++revision;
+    loading=true;
+    status.textContent='正在读取…';
+    try {
+      const {image}=await portraits.host('owner-photo',{id});
+      if (current!==revision) return;
+      display(image);
+      status.textContent='';
+    } catch {
+      if (current===revision) status.textContent='读取失败，重新展开即可重试。';
+    } finally {
+      if (current===revision) loading=false;
+    }
+  }
+  fold.ontoggle=load;
+  choose.onclick=()=>upload.click();
+  remove.onclick=()=>{
+    ++revision;
+    loading=false;
+    clearPreview();
+    change=stored && change!==null?null:undefined;
+    status.textContent='';
+    paint();
+    void load();
+  };
+  upload.onchange=async()=>{
+    const file=upload.files?.[0];
+    if (!file) return;
+    upload.value='';
+    const current=++revision;
+    loading=false;
+    processing=true;
+    status.textContent='正在处理图片…';
+    paint();
+    try {
+      const {image}=await preparePortraitUpload(file);
+      if (current!==revision) return;
+      change=image;
+      display(image);
+      status.textContent='';
+    } catch(error) {
+      if (current===revision) status.textContent=error.message;
+    } finally {
+      if (current===revision) {
+        processing=false;
+        paint();
+      }
+    }
+  };
+  return {reset,pending:()=>processing,value:()=>change};
+}
+
 function makePortraitPicker() {
   const group = get('partner-group'), mode = get('partner-appearance');
   const preview = get('card-preview'), status = get('card-status'), file = get('card-upload');
   const uploadPanel = get('portrait-picker'), retry = get('card-retry');
   let random, upload, localUrl, rev=0, fileRev=0, original, ready=false, processing=false, saving=false;
+  const owner=makeOwnerPhotoPicker(updateSave);
 
   function forSave() {
     if (mode.value === 'upload') return upload;
@@ -166,7 +258,7 @@ function makePortraitPicker() {
 
   function updateSave() {
     const existing = upload && upload.portrait === original?.portrait;
-    get('save').disabled = saving || (mode.value === 'upload' && (processing || (!ready && !existing)));
+    get('save').disabled = saving || owner.pending() || (mode.value === 'upload' && (processing || (!ready && !existing)));
   }
 
   async function paint() {
@@ -200,16 +292,17 @@ function makePortraitPicker() {
     updateSave();
   }
 
-  function reset() {
+  function reset(partner) {
     ++rev; ++fileRev;
     if (localUrl) URL.revokeObjectURL(localUrl);
     localUrl=undefined; random=undefined; upload=undefined; original=undefined;
     preview.removeAttribute('src');
     file.value='';
     ready=false; processing=false; saving=false;
+    owner.reset(partner);
   }
   function open(partner) {
-    reset();
+    reset(partner);
     original=partner;
     mode.value=partner?.appearance==='upload' ? 'upload' : 'random';
     if (mode.value === 'upload') upload=partner;
@@ -243,5 +336,6 @@ function makePortraitPicker() {
     }
   };
   return {open,reset,forSave,setSaving(value) {saving=value;updateSave();},isSaving:()=>saving,
-    hasUpload:()=>mode.value==='upload' && (processing || Boolean(localUrl))};
+    ownerPhoto:owner.value,
+    hasUpload:()=>owner.pending() || owner.value()!==undefined || (mode.value==='upload' && (processing || Boolean(localUrl)))};
 }

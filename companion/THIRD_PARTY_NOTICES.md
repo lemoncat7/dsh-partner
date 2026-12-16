@@ -86,3 +86,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Optional local QQ group inference
+
+The separately distributed `@lemoncat7/dsh-companions-bge-small-zh@1.0.0` contains the quantized ONNX model and tokenizer from [Xenova/bge-small-zh-v1.5](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781), based on [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5). Its package includes the MIT license and an Apache-2.0 notice and license for the Chinese BERT vocabulary. The optional inference runtime uses `onnxruntime-node@1.31.1` and `@huggingface/tokenizers@0.2.0`. Each npm dependency retains its own notices and license.

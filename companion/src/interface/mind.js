@@ -4,7 +4,7 @@
 // fetched on demand and dropped when the sheet is closed.
 const memoryLabels={fact:'事实',preference:'偏好',relationship:'关系',event:'共同经历',boundary:'边界',style:'相处习惯'};
 const noteKind=n=>n.style?'style':n.kind;
-const mindTitles={journal:'共同记忆',memory:'记忆条目',timeline:'记忆时间线',habits:'相处习惯',life:'作息与惦记',mood:'心情与亲密度'};
+const mindTitles={journal:'共同记忆',memory:'记忆条目',timeline:'记忆时间线',habits:'相处习惯',life:'作息与惦记',activity:'动态与关注',mood:'心情与亲密度'};
 const visibleNotes=(mode,notes)=>mode==='habits'?notes.filter(n=>n.style):notes;
 const mindTime=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
 const mindButton=(label,action,callback,style='text-action')=>{
@@ -40,7 +40,7 @@ async function openMind(mode,initialTab) {
     if (initialTab) view.tab=initialTab;
     else if (visibleNotes(mode,model.notes).some(n=>n.status==='pending')) view.tab='pending';
     fillSheet(view,model);
-    if(view.letterDirty) refreshLetters(view);
+    if(view.updateDirty) refreshUpdates(view);
   } catch(error) {
     if(inSheet(view)) inspectDialog(mode,title,[make('p','delete-status',error.message),
       command('重新读取',()=>openMind(mode,initialTab),'primary')]);
@@ -96,6 +96,7 @@ function fillSheet(view,model,op) {
   else if(view.mode==='journal') renderJournal(view);
   else if(view.mode==='timeline') renderTimeline(view);
   else if(view.mode==='life') renderLife(view,op);
+  else if(view.mode==='activity') renderActivity(view,op);
   else renderMood(view);
 }
 async function writeMind(view,change,action='change-mind') {
@@ -110,9 +111,14 @@ async function writeMind(view,change,action='change-mind') {
     if(!inSheet(view)) {invalidateRoster();return}
     if (change.op==='add') { view.search=''; view.tab='active'; }
     if(action==='journal' && change.op==='retry')view.pollRound=0;
-    const restore=view.editJournal?.top??top;
+    // A correction can hide the whole source exchange. Keep the way back
+    // but discard old pages, search terms and in-flight results.
+    if(view.journal && ['edit','remove','confirm'].includes(change.op))
+      view.journal=timelineState(view.journal.resume);
+    const restore=view.editJournal?.top??view.watchForm?.top??top;
+    if(change.activityAction==='add'||change.activityAction==='edit') view.watchForm?.finish();
     fillSheet(view,data,change.op);
-    if(action==='journal'||['pin','group','remove','confirm','policy','mood','emotion','care'].includes(change.op))
+    if(action==='journal'||['pin','group','remove','confirm','policy','mood','emotion','care','activity'].includes(change.op))
       body.scrollTop=restore;
   } catch(error) {
     invalidateRoster();
@@ -121,7 +127,7 @@ async function writeMind(view,change,action='change-mind') {
   } finally {
     view.busy=false;
     body.inert=false;
-    if(view.letterDirty) refreshLetters(view);
+    if(view.updateDirty) refreshUpdates(view);
   }
 }
 function renderMood(view) {
@@ -164,12 +170,7 @@ function renderMemories(view) {
   const pending=notes.filter(n=>n.status==='pending').length;
   const active=notes.length-pending;
   const contents=[];
-  if(!habits) {
-    const nav=mindButton('时间线与总结','timeline',()=>switchMemoryView(view,'timeline'),'journal-link');
-    nav.prepend(mark('memory'));
-    nav.append(make('i','key-arrow'));
-    contents.push(nav);
-  }
+  if(!habits)contents.push(timelineLink(()=>switchMemoryView(view,'timeline'),'时间线与总结'));
   const enabled=identityFor(view.partner).enabled!==false;
   const subtitle=make('p','subtle',!enabled?'角色已暂停。已有记录保留。':m.policy==='paused'?'记忆已关闭。已有记录保留。':'已记住的条目会在合适的时候用于对话。');
   if(habits&&enabled&&m.policy!=='paused') subtitle.textContent='明确说「以后」，或 30 天内 3 次提出同类要求时，伙伴会尝试整理成习惯，等你确认。最多启用 8 条。';
@@ -293,6 +294,7 @@ function editMemory(view,n) {
 }
 get('home-memory').onclick=()=>openMind('journal');
 get('home-life').onclick=()=>openMind('life');
+get('home-activity').onclick=()=>openMind('activity');
 get('home-mood').onclick=get('affection').onclick=()=>openMind('mood');
 
 function careWhen(item) {
@@ -345,7 +347,7 @@ function pickCare(view,n,card,actions,care) {
   const schedule=careSchedule(view,n,care,()=>{
     schedule.replaceWith(actions);
     card.querySelector('[data-op=care],[data-op=adjust-care]').focus();
-    if(view.letterDirty) refreshLetters(view);
+    if(view.updateDirty) refreshUpdates(view);
   });
   actions.replaceWith(schedule);
   schedule.querySelector('button:not(:disabled)').focus();
@@ -359,7 +361,7 @@ function chooseCareMemory(view,care,add) {
   const close=mindButton('收起','close-picker',()=>{
     picker.replaceWith(care);
     add.focus();
-    if(view.letterDirty) refreshLetters(view);
+    if(view.updateDirty) refreshUpdates(view);
   });
   const search=make('input');
   search.type='search';
@@ -400,33 +402,48 @@ function chooseCareMemory(view,care,add) {
   picker.scrollIntoView({block:'start'});
 }
 
-// The server emits invalidations when a letter completes. Never poll the
-// model, interrupt a picker, or replace the user's unfinished routine form.
-function refreshLetters(view) {
-  view.letterDirty=false;
-  if(!inSheet(view)||view.mode!=='life')return;
+// Follow server invalidations, including activity changes with their own
+// revision. Keep the form intact while the user is choosing a topic.
+function refreshUpdates(view) {
+  view.updateDirty=false;
+  const activity=view.mode==='activity';
+  if(!inSheet(view)||(!activity && view.mode!=='life'))return;
   // An immediate letter may finish before the HTTP reply that first adds
   // its queued entry. Defer the invalidation even if the old list is empty.
-  if(!view.model||view.busy||view.letterReading){view.letterDirty=true;return}
-  if(!view.model.life.items.some(item=>['queued','writing','later'].includes(item.letter?.state)))return;
-  const idle=()=>inSheet(view)&&!view.busy&&!inspector.querySelector('.care-picker,.care-schedule,.mind-error');
-  if(!idle()){view.letterDirty=true;return}
+  if(!view.model||view.busy||view.updateReading){view.updateDirty=true;return}
+  if(!activity && !view.model.life.items.some(item=>['queued','writing','later'].includes(item.letter?.state)))return;
+  const idle=()=>inSheet(view)&&!view.busy&&(activity||!inspector.querySelector('.care-picker,.care-schedule,.mind-error'));
+  if(!idle()){view.updateDirty=true;return}
   const before=view.model;
-  view.letterReading=true;
+  view.updateReading=true;
   portraits.host('mind',{id:view.partner.id,brief:true}).then(data=>{
-    if(before!==view.model||data.summary.version<=before.summary.version)return;
-    if(!idle()){view.letterDirty=true;return}
+    if(before!==view.model)return;
+    if(data.summary.version<=before.summary.version && (!activity ||
+       (data.activity?.version===before.activity?.version && data.activity?.paused===before.activity?.paused &&
+         data.activity?.rolePaused===before.activity?.rolePaused && data.activity?.linked===before.activity?.linked &&
+         data.activity?.blocked===before.activity?.blocked && JSON.stringify(data.activity?.qq)===JSON.stringify(before.activity?.qq))))return;
+    if(!idle()){view.updateDirty=true;return}
     const body=get('inspect-body'),top=body.scrollTop;
-    fillSheet(view,data,'care');
+    fillSheet(view,data,activity?'activity':'care');
     body.scrollTop=top;
   }).catch(()=>{}).finally(()=>{
-    view.letterReading=false;
-    if(view.letterDirty) refreshLetters(view);
+    view.updateReading=false;
+    if(view.updateDirty) refreshUpdates(view);
   });
 }
 window.addEventListener('message',event=>{
-  if(event.source===window.parent && event.data?.type==='dsh-companions:invalidate' && currentSheet?.mode==='life')
-    refreshLetters(currentSheet);
+  const view=currentSheet;
+  if(event.source!==window.parent || event.data?.type!=='dsh-companions:invalidate')return;
+  if(view?.mode==='life') refreshUpdates(view);
+  if(view?.mode==='activity') {
+    // One claim and its result can arrive almost together.
+    if(view.invalidateTimer)return;
+    view.invalidateTimer=setTimeout(()=>{
+      view.invalidateTimer=undefined;
+      refreshUpdates(view);
+    },180);
+    view.cancel=()=>clearTimeout(view.invalidateTimer);
+  }
 });
 function letterCard(view,item,active) {
   const {state,text}=item.letter;
@@ -522,7 +539,7 @@ function renderLife(view,op) {
     card.toggleAttribute('data-due',item.due);
     care.append(card);
   }
-  if(items.some(priority))view.tab='letters';
+  if(view.tab!=='routine' && items.some(priority))view.tab='letters';
   const contents=view.tab==='letters'?[care,top,form]:[top,form,care];
   if(interests.length) {
     const list=make('ul','life-interests');
@@ -681,4 +698,447 @@ function openEngine() {
       view.busy=check.disabled=retry.disabled=update.inert=false;
     }
   }
+}
+
+// The bridge owns "action". Forward the activity operation separately so
+// a watch can never be mistaken for a gallery, channel or memory action.
+function writeActivity(view,activityAction,fields={}) {
+  return writeMind(view,{op:'activity',activityAction,activityVersion:view.model.activity.version,...fields});
+}
+const watchKinds={topic:'聊天关键词',github:'GitHub 正式版',file:'本地文件',qzone:'QQ 空间',notice:'群公告'};
+const activityModes={letter:'给我留言',creation:'自由创作',qzone:'浏览动态',post:'发表说说',like:'点赞',comment:'评论'};
+const spaceWrites=['post','like','comment'];
+const qqVisibilityTitles={1:'所有人可见',4:'好友可见',64:'仅自己可见'};
+const activityTabs={settings:['主动活动','activity-settings-tab'],watches:['持续关注','activity-watches'],history:['活动记录','activity-history']};
+const watchChanges={add:'开始关注',edit:'更新设置',pause:'暂停',resume:'继续关注',pin:'置顶',unpin:'取消置顶',resolve:'结案',restore:'重新关注'};
+
+// A nested sheet borrows the inspector's back button, including the route
+// and scroll position it inherited from settings or the profile.
+function activityBack(label,leave) {
+  const button=get('inspect-back'),back=button.backAction,previous=button.getAttribute('aria-label');
+  const restore=()=>setSettingsBack(inspector,back,previous);
+  setSettingsBack(inspector,()=>{restore();leave()},label);
+  return restore;
+}
+function activityGrant(view,kind,label='去授权') {
+  return mindButton(label,'activity-grant',()=>{
+    const form=view.watchForm;
+    const top=get('inspect-body').scrollTop;
+    const resume=async()=>{
+      currentSheet=view;
+      inspectDialog('activity',mindTitles.activity,[make('p','subtle','正在核对授权…')]);
+      try {
+        const data=await portraits.host('mind',{id:view.partner.id,brief:true});
+        if(!inSheet(view))return;
+        fillSheet(view,data);
+      } catch(error) {
+        if(!inSheet(view))return;
+        renderActivity(view);
+        mindError(error);
+      }
+      get('inspect-body').scrollTop=top;
+    };
+    // Keep a watch editor in memory while the user grants only the read
+    // operation they need. Returning never submits the editor.
+    view.cancel?.();
+    view.invalidateTimer=undefined;
+    const restore=activityBack(form?'返回关注设置':'返回动态与关注',resume);
+    openChannels('qq',kind==='notice'?'群公告':'QQ 空间');
+    if(form)currentSheet.returnToDraft=()=>{restore();resume()};
+  });
+}
+function watchForm(view,watch) {
+  const body=get('inspect-body'),top=body.scrollTop;
+  const input=directoryField('关注内容',watch?.subject||'',60);
+  input.id='watch-subject';
+  input.required=true;
+  const group=make('select');
+  group.id='watch-group';
+  group.setAttribute('aria-label','已授权的 QQ 群');
+  const hint=make('p','subtle');
+  hint.id='watch-hint';
+  input.setAttribute('aria-describedby',hint.id);
+  const choices=stack('watch-kinds');
+  const access=stack('activity-paused');
+  const interval=make('select');
+  interval.id='watch-interval';
+  interval.setAttribute('aria-label','检查间隔');
+  for(const value of [6,12,24,48])interval.add(new Option('每 '+value+' 小时检查一次',String(value)));
+  interval.value=String(watch?.interval||6);
+  const pinned=directorySwitch('置顶','优先显示在关注列表里。',!!watch?.pinned);
+  pinned.input.id='watch-pinned';
+  const notify=directorySwitch('同步变化到主会话','',!!watch?.notify);
+  notify.input.id='watch-notify';
+  const changes=make('p','channel-warning');
+  const submit=mindButton(watch?'保存关注':'开始关注','watch-save',save,'primary');
+  const title=watch?'编辑关注':'添加关注';
+  let kind=watch?.kind||(view.model.activity.paused?'github':'topic');
+  const values={[kind]:input.value};
+  // Invalidation may advance the activity revision while typing. Only
+  // unrelated history and check results are safe to merge into an edit.
+  const stale=()=>{
+    if(!watch)return false;
+    const current=view.model.activity.watches.find(w=>w.id===watch.id);
+    return !current || ['kind','subject','interval','notify','pinned','resolved','paused'].some(key=>current[key]!==watch[key]) ||
+      JSON.stringify(current.history)!==JSON.stringify(watch.history);
+  };
+  const subject=()=>kind==='qzone'?'QQ 空间':kind==='notice'?group.value:input.value.trim();
+  function save() {
+    if(stale() || (!input.hidden && !input.reportValidity()))return;
+    const fields={watchId:watch?.id,kind,subject:subject(),pinned:pinned.input.checked};
+    if(kind!=='topic')Object.assign(fields,{interval:Number(interval.value),notify:notify.input.checked});
+    void writeActivity(view,watch?'edit':'add',fields);
+  }
+  function warn() {
+    if(stale()) {
+      changes.hidden=false;
+      changes.textContent='这项关注已在别处修改或移除。草稿仍在这里，请核对后返回并重新编辑。';
+      return;
+    }
+    const reset=watch && (watch.subject!==subject() || (watch.blocked && (kind==='qzone'||kind==='notice')));
+    changes.hidden=!reset;
+    changes.textContent=reset?'更换关注对象或 QQ 账号后会重新检查，原有进展会清除。':'';
+  }
+  function update() {
+    const a=view.model.activity;
+    const groups=a.qq.groups;
+    if(kind==='notice' && group.dataset.groups!==groups.join(',')) {
+      const selected=group.value||watch?.subject;
+      group.dataset.groups=groups.join(',');
+      group.replaceChildren(...groups.map(id=>new Option('群 '+id,id)));
+      if(groups.includes(selected))group.value=selected;
+      else group.prepend(new Option('请选择群号','',false,true));
+    }
+    group.hidden=kind!=='notice'||!groups.length;
+    const topic=kind==='topic';
+    const missing=(kind==='notice'&&!groups.length)||(kind==='qzone'&&!a.qq.space);
+    const paused=a.rolePaused||(topic&&a.paused);
+    for(const item of choices.children)item.setAttribute('aria-pressed',String(item.dataset.op===kind));
+    input.hidden=kind==='qzone'||kind==='notice';
+    input.placeholder=topic?'例如 我的毕业设计':kind==='file'?'例如 资料/计划.md':'例如 spearsheep/anima-brain';
+    input.maxLength=topic?60:kind==='file'?180:140;
+    hint.textContent={
+      topic:'输入 2 至 60 字。本人在主会话或专属账号私聊里提到时，保留相关短句。',
+      github:'填写公开仓库 owner/repo。首次记下最新正式版，此后记录版本变化。',
+      file:'填写同伴专属目录下的相对路径。只检查文件大小和修改时间，不读取文件内容。',
+      qzone:'只读已授权的好友动态或机器人自己的说说，首次检查后记录变化。',
+      notice:'只读选中群的公告，首次检查后记录变化。',
+    }[kind];
+    interval.hidden=notify.label.hidden=topic;
+    notify.input.disabled=!a.linked&&!notify.input.checked;
+    notify.label.querySelector('small').textContent=a.linked?'有变化才在 DSH 主会话通知，不向 QQ 发送。':'先打开一次 DSH 主会话，建立关联。';
+    access.hidden=!paused&&!missing;
+    if(paused)access.replaceChildren(make('p','',a.rolePaused?'请先启用角色。':'聊天关键词需要开启自动记忆。'));
+    else if(missing)access.replaceChildren(make('p','',kind==='notice'?'请先开启 QQ 群聊，选群并授权读取群公告。':'请启用 QQ 连接并授权读取空间。'),activityGrant(view,kind));
+    submit.disabled=stale()||paused||missing||(kind==='notice'&&!group.value);
+    warn();
+  }
+  if(!watch)for(const [value,name] of Object.entries(watchKinds))choices.append(mindButton(name,value,()=>{
+    if(kind===value)return;
+    values[kind]=input.value;
+    kind=value;
+    input.value=values[kind]||'';
+    update();
+  },'choice'));
+  input.oninput=warn;
+  group.onchange=update;
+  input.onkeydown=event=>{
+    if(event.key==='Enter' && !event.isComposing){event.preventDefault();submit.click()}
+  };
+  const form=stack('memory-form watch-form',watch?make('strong','',watchKinds[kind]):choices,input,group,hint,access,
+    interval,notify.label,pinned.label,changes,submit);
+  const restore=activityBack(watch?'返回关注详情':'返回持续关注',()=>{
+    view.watchForm=undefined;
+    renderActivity(view);
+    body.scrollTop=top;
+    body.querySelector(watch?'[data-op=watch-edit]':'[data-op=watch-add]')?.focus({preventScroll:true});
+  });
+  const read=()=>JSON.stringify([kind,subject(),interval.value,notify.input.checked,pinned.input.checked,
+    Object.entries(values).filter(([key,value])=>key!==kind&&value)]);
+  update();
+  const draft={root:form,read,initial:read()};
+  function refresh() {
+    if(!form.isConnected) {
+      inspectDialog('activity',title,[form]);
+      drafts.set(inspector,draft);
+    }
+    update();
+  }
+  view.watchForm={top,refresh,finish(){view.watchForm=undefined;restore()}};
+  refresh();
+  if(!input.hidden&&matchMedia('(pointer:fine)').matches)input.focus();
+}
+function activityConfirm(label,op,hint,save) {
+  const start=mindButton(label,op,()=>{
+    const cancel=command('取消',()=>{row.replaceWith(start);start.focus()},'text-action');
+    const row=stack('activity-confirm',make('small','subtle',hint),cancel,mindButton('确认'+label,op+'-confirm',save,'text-action remove'));
+    start.replaceWith(row);
+    cancel.focus();
+  },'text-action remove');
+  return start;
+}
+function activitySchedule(view,a) {
+  const working=a.status==='queued'||a.status==='running';
+  const qq=a.qq;
+  // Use the server's current grant, never the old selection alone. Changing
+  // a timer must not grant a replacement account permission to post.
+  const modern=Array.isArray(a.activeModes);
+  const modes=modern?a.activeModes:a.modes.filter(mode=>!spaceWrites.includes(mode)&&(mode!=='qzone'||!a.blocked));
+  const writes=modes.filter(mode=>spaceWrites.includes(mode));
+  const visibility=qqVisibilityTitles[qq.visibility];
+  const change=(action,fields={})=>{
+    if(!inSheet(view)||view.model.activity!==a)return;
+    void writeActivity(view,action,{...fields,qqGrant:qq.grant});
+  };
+  const save=fields=>change('set',{enabled:a.enabled,minutes:a.minutes,modes,toSession:a.toSession,...fields});
+  const options=directorySwitch('闲时自主活动','聊天后重新计时，休息时顺延。伙伴也可以保持安静，调用模型可能计费。',a.enabled);
+  options.input.id='activity-enabled';
+  options.input.disabled=!a.enabled && (a.paused||!modes.length);
+  options.input.onchange=()=>{
+    options.input.checked=a.enabled;
+    const enable=()=>save({enabled:!a.enabled});
+    if(!a.enabled&&writes.length)requestSpaceApproval('enabled',writes,options.input,enable);
+    else enable();
+  };
+  const schedule=stack('activity-schedule',options.label);
+  if(!modes.length)schedule.append(make('p','channel-warning','请先选择一项允许的活动。'));
+  if(a.enabled&&!a.paused) {
+    const interval=make('select');
+    interval.id='activity-minutes';
+    interval.setAttribute('aria-label','闲置时长');
+    for(const value of [60,120,240,480,1440])interval.add(new Option('闲置 '+value/60+' 小时后',String(value)));
+    interval.value=String(a.minutes);
+    interval.disabled=working||!modes.length;
+    interval.onchange=()=>{
+      const minutes=Number(interval.value);
+      interval.value=String(a.minutes);
+      void save({minutes});
+    };
+    const run=mindButton(working?'进行中':'试一次','activity-run',()=>{
+      if(writes.length)requestSpaceApproval('run',writes,run,()=>change('run'));
+      else change('run');
+    },'outline');
+    run.disabled=working||!modes.length;
+    const status={queued:'已排队',running:'正在进行',deferred:'已顺延到下次闲时',quiet:'这次选择了安静',done:'已留下动态',failed:'未能完成，请检查来源或默认模型',
+      unknown:'QQ 未确认结果，不会自动重发。请先核对空间。'}[a.status];
+    const lines=[!working && a.lastAt && turnTime(a.lastAt),status,a.nextAt && a.status!=='running' && '下次最早 '+turnTime(a.nextAt)];
+    const info=make('p',a.status==='unknown'?'channel-warning':'subtle',lines.filter(Boolean).join(' · '));
+    info.setAttribute('role','status');
+    schedule.append(stack('routine-actions',interval,run),info);
+  }
+  function toggle(kind,hint='',allowed=true) {
+    const selected=modes.includes(kind);
+    const write=spaceWrites.includes(kind);
+    const field=directorySwitch(activityModes[kind],allowed?hint:'待授权',selected);
+    field.input.id='activity-'+kind;
+    field.input.disabled=!allowed||working||a.paused||(selected&&!write&&modes.length===1);
+    field.input.onchange=()=>{
+      field.input.checked=selected;
+      const next=selected?modes.filter(mode=>mode!==kind):[...modes,kind];
+      const apply=()=>save({modes:next,enabled:a.enabled&&next.length>0});
+      if(write&&!selected)requestSpaceApproval(kind,[kind],field.input,apply);
+      else apply();
+    };
+    return field.label;
+  }
+  const choices=stack('activity-modes',stack('life-heading',make('h3','','同伴内')),
+    stack('activity-mode-grid',toggle('letter'),toggle('creation')));
+  if(modes.includes('letter')) {
+    const delivery=directorySwitch('留言同步到主会话',a.linked?'':'先打开一次 DSH 主会话，建立关联。',a.toSession);
+    delivery.input.id='activity-to-session';
+    delivery.input.disabled=working||a.paused||(!a.linked&&!a.toSession);
+    delivery.input.onchange=()=>{
+      delivery.input.checked=a.toSession;
+      void save({toSession:!a.toSession});
+    };
+    choices.append(delivery.label);
+  }
+  const canWrite=kind=>modern&&!!qq.grant&&qq[kind]===true&&(kind!=='post'||!!visibility);
+  const space=stack('activity-space',stack('life-heading',make('h3','','QQ 空间'),activityGrant(view,'qzone','授权与范围')),
+    stack('activity-mode-grid',toggle('qzone','只读',qq.space),toggle('post',visibility,canWrite('post')),
+      toggle('like','好友动态',canWrite('like')),toggle('comment','好友动态',canWrite('comment'))));
+  if(a.blocked)space.append(make('p','channel-warning','QQ 账号或权限已变更，受影响的操作已暂停。请核对授权后重新开启。'));
+  if(writes.length) {
+    const selected=writes.map(kind=>activityModes[kind]).join('、');
+    space.append(make('p','channel-warning',a.enabled?'已允许自动'+selected+'。「试一次」也会使用真实账号。':'已预选'+selected+'，开启闲时活动后会使用真实账号。'));
+  }
+  if(!modern)space.append(make('p','subtle','当前服务仅支持浏览，升级同伴后可设置空间互动。'));
+  else if(!qq.space||!spaceWrites.every(canWrite))space.append(make('p','subtle','在「授权与范围」开启 QQ 能力并勾选所需操作。点赞和评论还需授权读取好友空间动态。'));
+  const config=stack('activity-config',schedule,choices,space);
+  function requestSpaceApproval(command,kinds,source,apply) {
+    const trial=command==='run';
+    const tasks={post:'发表文字说说（'+visibility+'）',like:'给好友动态点赞',comment:'在好友动态下发表评论'};
+    const title=trial?'这次可能在 QQ 空间发言或互动':'允许同伴自动'+(command==='enabled'?'操作 QQ 空间':activityModes[command])+'？';
+    const purpose=trial?'继续后，':a.enabled||command==='enabled'?'以后闲时，':'开启闲时活动后，';
+    const actions=new Intl.ListFormat('zh-CN',{type:'disjunction'}).format(kinds.map(kind=>tasks[kind]));
+    const detail=purpose+'同伴可用已连接的 QQ 账号'+actions+'。';
+    const warning=kinds.some(kind=>kind!=='post')?'好友和能看到原动态的人可能会看到这次互动。':'';
+    const cancel=mindButton('取消','activity-cancel',()=>{close();source.focus()},'outline');
+    const accept=mindButton(trial?'确认执行':'确认开启','activity-'+command+'-confirm',()=>{close();apply()},'primary');
+    const box=stack('activity-consent',make('strong','',title),make('p','',detail+warning),stack('note-actions',cancel,accept));
+    box.setAttribute('role','group');
+    box.setAttribute('aria-label',title);
+    const host=command==='enabled'||trial?schedule:space;
+    function close(){
+      box.remove();
+      for(const section of [schedule,choices,space])section.inert=false;
+    }
+    for(const section of [schedule,choices,space])section.inert=true;
+    host.after(box);
+    cancel.focus({preventScroll:true});
+    box.scrollIntoView({block:'nearest'});
+  }
+  return config;
+}
+function watchLabel(watch) {
+  return watch.kind==='qzone'?'只读浏览':watchKinds[watch.kind];
+}
+function watchState(watch) {
+  return watch.resolved?'已结案':watch.paused||watch.blocked?'已暂停':watch.running?'检查中':watch.failed?'上次检查失败':
+    watch.kind==='topic'?watch.checkedAt?'最近一次提到':'等待提及':watch.checkedAt?'每 '+watch.interval+' 小时':'等待首次检查';
+}
+function watchList(view,a) {
+  const active=a.watches.filter(w=>!w.resolved),closed=a.watches.filter(w=>w.resolved);
+  const list=stack('watch-list');
+  const heading=stack('life-heading');
+  for(const [label,items,resolved] of [['关注中',active,false],['已结案',closed,true]]) {
+    const tab=mindButton(label+' '+items.length,'watch-'+(resolved?'closed':'active'),()=>{
+      view.resolved=resolved;
+      renderActivity(view);
+    },'choice');
+    tab.setAttribute('aria-pressed',String(!!view.resolved===resolved));
+    heading.append(tab);
+  }
+  if(!view.resolved&&!a.rolePaused&&active.length<8)heading.append(mindButton('＋ 添加','watch-add',()=>watchForm(view)));
+  list.append(heading);
+  const items=view.resolved?closed:active;
+  if(!items.length)list.append(make('p','empty-note',view.resolved?'已结案的关注会留在这里，可重新关注。':
+    '留意聊天关键词、公开仓库版本、本地文件、QQ 空间或群公告。关注独立运行，无需开启闲时活动。'));
+  else if(items.length>=8)list.append(make('p','subtle',view.resolved?'已保留 8 项，移除一项后可继续结案。':'已关注 8 项，结案或移除一项后可继续添加。'));
+  for(const watch of items) {
+    const button=mindButton('','watch-detail',()=>{
+      const body=get('inspect-body'),top=body.scrollTop;
+      view.watchId=watch.id;
+      view.restore=activityBack('返回持续关注',()=>{
+        view.watchId=undefined;
+        renderActivity(view);
+        body.scrollTop=top;
+        body.querySelector('[data-watch-id="'+CSS.escape(watch.id)+'"] button')?.focus({preventScroll:true});
+      });
+      renderActivity(view);
+    },'watch-link');
+    const status=stack('note-meta',make('b','',(watch.pinned?'置顶 · ':'')+watchLabel(watch)),make('small','',watchState(watch)));
+    const text=stack('watch-caption',status,make('strong','',watch.subject));
+    if(watch.blocked||watch.result)text.append(make('p',watch.blocked?'channel-warning':'',watch.blocked||watch.result));
+    if(watch.nextAt)text.append(make('small','subtle','下次检查 · '+turnTime(watch.nextAt)));
+    button.append(text,make('i','key-arrow'));
+    const row=stack('watch-row',button);
+    row.dataset.watchId=watch.id;
+    list.append(row);
+  }
+  return list;
+}
+function watchDetail(view,a,w) {
+  const save=(action,extra={})=>writeActivity(view,action,{watchId:w.id,...extra});
+  const title=stack('note-meta',make('b','',watchLabel(w)),make('span','',watchState(w)));
+  const summary=stack('watch-summary',title,make('strong','',w.subject));
+  if(w.result)summary.append(make('p','note-text',w.result));
+  const times=[w.checkedAt && '上次 '+turnTime(w.checkedAt),w.nextAt && '下次 '+turnTime(w.nextAt)];
+  if(w.notify)times.push(a.linked?'有变化同步到主会话':'主会话未关联');
+  if(times.some(Boolean))summary.append(make('small','subtle',times.filter(Boolean).join(' · ')));
+  if(w.blocked) {
+    const info=stack('activity-paused',make('p','',w.blocked));
+    if(!a.rolePaused&&((w.kind==='notice'&&!a.qq.groups.includes(w.subject))||(w.kind==='qzone'&&!a.qq.space)))
+      info.append(activityGrant(view,w.kind));
+    summary.append(info);
+  }
+  const actions=stack('watch-actions');
+  if(!w.resolved&&w.kind!=='topic'&&!w.paused&&!w.blocked&&!w.running)
+    actions.append(mindButton('现在检查','watch-check',()=>save('check'),'outline'));
+  actions.append(mindButton('编辑','watch-edit',()=>watchForm(view,w),'outline'));
+  if(!w.resolved) {
+    actions.append(mindButton(w.pinned?'取消置顶':'置顶','watch-pin',()=>save('pin',{pinned:!w.pinned}),'outline'));
+    if(!w.paused||!w.blocked)actions.append(w.paused?
+      mindButton('继续关注','watch-resume',()=>save('resume'),'outline'):mindButton('暂停','watch-pause',()=>save('pause'),'outline'));
+    actions.append(mindButton('结案','watch-resolve',()=>save('resolve'),'outline'));
+  } else if(!w.blocked)actions.append(mindButton('重新关注','watch-restore',()=>save('restore'),'outline'));
+  actions.append(activityConfirm('移除','watch-remove','同时删除这项关注的动态。',()=>save('remove')));
+  summary.append(actions);
+  const history=stack('watch-history',stack('life-heading',make('h3','','关注历史')));
+  const events=[...a.items.filter(e=>e.watchId===w.id),...w.history].sort((a,b)=>b.at-a.at);
+  for(const item of events)history.append(item.action?
+    stack('watch-change',make('span','',watchChanges[item.action]||'更新设置'),make('time','',turnTime(item.at))):
+    activityNote(item,false));
+  if(!events.length)history.append(make('p','subtle','暂时没有变化。'));
+  inspectDialog('activity','关注详情',[summary,history]);
+}
+function activityNote(item,withSubject=true) {
+  const name={letter:'留言',creation:'创作',update:'关注进展',qzone:'浏览空间',post:'已发表说说',like:'已点赞',comment:'已评论'}[item.kind];
+  const meta=stack('note-meta',make('b','',name),make('time','',turnTime(item.at)));
+  if(item.unread)meta.prepend(make('small','','未读'));
+  if(withSubject && item.subject)meta.append(make('strong','',item.subject));
+  const row=stack('activity-note',meta,make('p','note-text',item.text));
+  if(item.delivery)row.append(make('small','subtle',item.delivery==='sent'?'已同步到主会话':'未送达主会话'));
+  return row;
+}
+function activityFeed(view,items) {
+  if(!items.length)return make('p','empty-note','留言、创作、空间活动与关注变化会按时间保存在这里。');
+  const heading=stack('life-heading',make('h3','','最近动态'));
+  if(items.some(item=>item.unread))heading.append(mindButton('全部已读','activity-read',()=>writeActivity(view,'read')));
+  const feed=stack('activity-feed',heading);
+  function paint() {
+    const limit=view.activityLimit||6;
+    const cards=items.slice(0,limit).map(item=>activityNote(item));
+    const footer=stack('note-actions');
+    if(limit<items.length)footer.append(mindButton('查看更多','activity-more',()=>{view.activityLimit=limit+6;paint()}));
+    footer.append(activityConfirm('清空','activity-clear','仅删除同伴里的记录，不会撤回 QQ 互动。',()=>writeActivity(view,'clear')));
+    feed.replaceChildren(heading,...cards,footer);
+  }
+  paint();
+  return feed;
+}
+function renderActivity(view) {
+  // Keep the editor mounted across invalidations. New activity revisions
+  // update access without overwriting any unsaved fields.
+  if(view.watchForm)return view.watchForm.refresh();
+  const {activity:a}=view.model;
+  if(!a)return inspectDialog('activity',mindTitles.activity,[make('p','subtle','当前服务暂未提供动态与关注。')]);
+  if(view.watchId) {
+    const watch=a.watches.find(w=>w.id===view.watchId);
+    if(watch) {
+      view.resolved=watch.resolved;
+      return watchDetail(view,a,watch);
+    }
+    view.restore();
+    view.watchId=undefined;
+  }
+  if(!Object.hasOwn(activityTabs,view.tab))view.tab=a.items.some(item=>item.unread)?'history':'settings';
+  const tabs=stack('activity-tabs');
+  for(const [key,[label,op]] of Object.entries(activityTabs)) {
+    const tab=mindButton(label,op,()=>{
+      view.tab=key;
+      renderActivity(view);
+      get('inspect-body').querySelector('[data-op="'+op+'"]').focus({preventScroll:true});
+    },'choice');
+    tab.setAttribute('aria-pressed',String(key===view.tab));
+    tab.toggleAttribute('data-unread',key==='history'&&a.items.some(item=>item.unread));
+    tabs.append(tab);
+  }
+  const contents=[tabs];
+  if(a.paused && view.tab!=='history') {
+    const go=mindButton('去设置','activity-settings',()=>{
+      const button=get('inspect-back'),previous=button.backAction,label=button.getAttribute('aria-label');
+      openConfiguration({key:a.rolePaused?'persona':'memory',query:a.rolePaused?'角色开关':'自动记忆',returnToActivity(){
+        setSettingsBack(inspector,previous,label);
+        void openMind('activity',view.tab);
+      }});
+    });
+    contents.push(stack('activity-paused',make('p','',a.rolePaused?'角色已停用，活动和关注均暂停。':
+      '记忆已关闭，闲时活动与聊天关键词暂停。其他关注仍可运行。'),go));
+  }
+  contents.push(view.tab==='settings'?activitySchedule(view,a):view.tab==='watches'?watchList(view,a):activityFeed(view,a.items));
+  const zone=view.model.life?.zone;
+  if(zone && zone!==dates.resolvedOptions().timeZone && (a.enabled||a.watches.length||a.items.length))
+    contents.push(make('small','subtle','这里显示本机时间。伙伴作息按 '+zone+' 计算。'));
+  inspectDialog('activity',mindTitles.activity,contents);
 }

@@ -16,7 +16,7 @@ const {Roster,Channels}=await import('data:text/javascript;base64,'+Buffer.from(
 const id='new-first'
 const senderId='222222'
 const config={id,channel:'qq',senderId,groups:[],allowDirect:true,baseUrl:'ws://localhost:3001',token:'test',version:0}
-async function fixture(t){
+async function fixture(t,listGroups){
   const dir=await mkdtemp(join(tmpdir(),'companion-cleanup-'))
   const file=join(dir,'check.sqlite')
   const roster=new Roster(file)
@@ -30,7 +30,7 @@ async function fixture(t){
   }:{}}
   const adapters={
     createTransport(){return {
-      validate:async()=>'333333',close(){},
+      validate:async()=>'333333',close(){},listGroups,
       async poll(_,signal){started++;await once(signal,'abort');throw Error('aborted')},
     }},
   }
@@ -42,6 +42,31 @@ async function fixture(t){
   await call('enable',saved.channels[0].version)
   return {roster,service,call,create,records,file,started:()=>started,refuse:v=>{refuse=v}}
 }
+test('reading QQ groups does not write settings, accept a supplied endpoint or block revocation',async t=>{
+  let calls=0
+  const pending=Promise.withResolvers()
+  const result={groups:[{id:'998877',name:'合成群'}],truncated:false}
+  const {roster,service,started}=await fixture(t,async()=>++calls===1?result:pending.promise)
+  await t.waitFor(()=>assert.equal(started(),1))
+  const [before]=roster.channels.list()
+  const read=(overrides={})=>service.manage({id,op:'groups',channel:'qq',version:before.version,...overrides},AbortSignal.timeout(2000))
+  await assert.rejects(read({version:before.version-1}),/刷新状态/)
+  await assert.rejects(read({baseUrl:'ws:\/\/localhost'}),/已启用/)
+  await assert.rejects(read({channel:'wechat'}),/QQ/)
+  assert.equal(calls,0)
+  assert.deepEqual(await read(),result)
+  assert.deepEqual(roster.channels.list(),[before])
+  assert.equal(started(),1)
+  const second=read()
+  assert.equal(calls,2)
+  const {channels:[off]}=await read({op:'disable'})
+  pending.resolve(result)
+  await assert.rejects(second,/刷新状态/)
+  await assert.rejects(read({version:off.version}),/刷新状态/)
+  assert.equal(calls,2)
+  assert.equal(off.enabled,false)
+  assert.deepEqual(off.groups,[])
+})
 test('a failed partner removal resumes the same connection and preserves the grant',async t=>{
   const {service,roster,records,started}=await fixture(t)
   await assert.rejects(service.deleting(id,async()=>{

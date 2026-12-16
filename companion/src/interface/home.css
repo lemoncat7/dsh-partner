@@ -595,9 +595,12 @@
 #profile .latest,#profile .activity-line,#action-title,#action-caption,#home-timeline,#timeline-text{min-width:0}
 #profile .profile-day{width:55%;min-width:0}
 #profile .latest{width:100%;max-width:100%;grid-template-columns:minmax(0,1fr)}
-#home-life{display:flex;align-items:center;gap:8px;color:#e4edf8;min-height:38px;max-width:100%;font-size:clamp(13px,1.26vw,16px);text-shadow:0 1px 6px #0e0905}
-#home-life .mark{width:16px;height:16px;color:var(--accent-light)}
-#home-life:is([data-due],:hover){color:var(--accent-light)}
+.day-links{display:flex;align-items:center;gap:clamp(10px,1.5vw,18px)}
+.day-links button{display:flex;align-items:center;gap:6px;color:#e4edf8;min-height:38px;white-space:nowrap;font-size:clamp(13px,1.26vw,16px);text-shadow:0 1px 6px #0e0905}
+.day-links button+button{position:relative}
+.day-links button+button:before{content:'';width:1px;height:1em;background:#fef0d447;margin-right:clamp(4px,calc(1.5vw - 6px),12px)}
+.day-links .mark{width:16px;height:16px;color:var(--accent-light)}
+.day-links button:is([data-due],:hover){color:var(--accent-light)}
 #profile .activity-line,#action-caption{max-width:100%}
 #action-title,#action-caption{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;overflow-wrap:anywhere}
 #profile #home-timeline{grid-template-columns:auto minmax(0,1fr) auto}
@@ -614,7 +617,7 @@
  #profile .latest .section-intro{max-width:100%;gap:7px;letter-spacing:.04em;white-space:nowrap}
  #profile .latest .dash{width:clamp(0px,6vw,40px)}
  #profile .latest .signal{flex:none}
- #home-life{min-height:34px}
+ .day-links button{min-height:36px}
  #profile #home-timeline{grid-template-columns:auto auto minmax(0,1fr) auto}
  #profile .shore-nav{
   gap:clamp(11px,4vw,18px)
@@ -646,4 +649,7 @@
 }
 @media(max-width:365px){
  #profile .hero-controls{max-width:61%}
+}
+@media(max-width:400px){
+ .day-links .mark{display:none}
 }

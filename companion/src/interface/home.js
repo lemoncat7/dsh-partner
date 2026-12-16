@@ -4,6 +4,7 @@ const marks = {
   dialogue:'M4 4h16v12H9l-5 4V4ZM8 8h8m-8 4h5',
   network:'M15 5a3 3 0 1 0 6 0 3 3 0 0 0-6 0ZM3 12a3 3 0 1 0 6 0 3 3 0 0 0-6 0Zm12 7a3 3 0 1 0 6 0 3 3 0 0 0-6 0ZM8.6 10.5l6.8-4m-6.8 7 6.8 4',
   moon:'M20.8 14.4A9 9 0 0 1 9.6 3.2a9 9 0 1 0 11.2 11.2ZM17 3v6m-3-3h6',
+  activity:'M3 12h4l3-8 4 16 3-8h4',
   search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
   heart:'M20.2 5.8c-2.1-2.1-5.2-2.1-7.3 0L12 6.7l-.9-.9a5.16 5.16 0 0 0-7.3 7.3L12 21l8.2-7.9a5.16 5.16 0 0 0 0-7.3Z',
   memory:'M3 5.5c3-1.6 6-1.6 9 0q4.5-2.4 9 0V20q-4.5-2.4-9 0-4.5-2.4-9 0ZM12 5.5V20',
@@ -25,7 +26,6 @@ function mark(kind) {
 }
 for (const tag of profile.querySelectorAll('[data-mark]')) tag.replaceWith(mark(tag.dataset.mark));
 
-function linked(partner) { return nativeLinks.includes(partner.id); }
 function identityFor(partner) { return preferences[partner?.id]?.identity || {}; }
 function legacyRole(partner) {
   return partner?.role && partner.role!==partner.name && partner.role!=='新伙伴' ? partner.role : '';
@@ -59,9 +59,11 @@ function showMoment(partner,identity) {
     get('latest-activity').onclick=open;
   }
   if (identity.enabled===false)
-    return show('角色已暂停','查看角色开关',()=>openEditor(partner,'enabled',null,'角色开关'));
+    return show('角色已暂停','查看角色开关',()=>openEditor(partner,'enabled'));
   if (m?.unreadLetters)
     return show('给你的留言',m.unreadLetters+' 条新留言，点开看看',()=>openMind('life','letters'));
+  if (m?.activityUnread)
+    return show('动态与关注',m.activityUnread+' 条新动态',()=>openMind('activity','history'));
   if (m?.letterFailures)
     return show('作息与惦记','留言未生成，点此重试',()=>openMind('life','letters'));
   if (m?.pending)
@@ -76,11 +78,11 @@ function showMoment(partner,identity) {
     return show('上次记下',title||'回看最近的记忆',()=>openMind('journal'),m.lastMemoryAt);
   }
   if (!identity.roleText && !legacyRole(partner))
-    return show('人物设定','用一句话写下性格',()=>openEditor(partner,'roleText',null,'人物设定'));
+    return show('人物设定','用一句话写下性格',()=>openEditor(partner,'roleText'));
   if (!identity.address && !identity.initialRelation)
     return show('专属关系','希望我怎么称呼你？',()=>openEditor(partner,'address'));
   const line=cleanExcerpt(identity.roleText).split(/[。！？]/u,1)[0] || legacyRole(partner);
-  show('人物设定',line || '补充人物设定',()=>openEditor(partner,'roleText',null,'人物设定'));
+  show('人物设定',line || '补充人物设定',()=>openEditor(partner,'roleText'));
 }
 function updateProfile(partner) {
   const identity=identityFor(partner);
@@ -106,16 +108,20 @@ function updateProfile(partner) {
   const theme=preferences[partner.id]?.spaceTheme;
   profile.dataset.spaceTheme=['violet','blue','olive'].includes(theme)?theme:appearances[partner.group].spaceTheme;
   const role=legacyRole(partner);
-  profile.toggleAttribute('data-letter',Boolean(enabled && partner.mind?.unreadLetters));
+  profile.toggleAttribute('data-letter',Boolean(enabled && (partner.mind?.unreadLetters || partner.mind?.activityUnread)));
   showMoment(partner,identity);
   const m=partner.mind;
   const memoryActive=enabled && m?.policy==='automatic';
   get('timeline-text').textContent=memoryActive?'按天回顾':enabled&&m?.policy==='review'?'旧版记录中':'记录已暂停';
-  const day=m?.resting?'休息中':'作息与惦记';
-  const care=m?.care && !m.due?'惦记着 '+m.care+' 件事':'';
-  get('action-caption').textContent=care?day+' · '+care:m?.resting?'作息与惦记 · 休息中':day;
-  get('home-life').setAttribute('aria-label','作息与惦记'+(m?.resting?'，休息中':'')+(care?'，'+care:''));
+  const care=m?.care?'，惦记着 '+m.care+' 件事':'';
+  get('action-caption').textContent=m?.resting?'休息中':'作息与惦记';
+  get('home-life').title='作息与惦记'+(m?.resting?'，休息中':'')+care;
+  get('home-life').setAttribute('aria-label',get('home-life').title);
   get('home-life').toggleAttribute('data-due',Boolean(m?.due && enabled && m.policy!=='paused'));
+  const activity=get('home-activity');
+  activity.title='动态与关注'+(m?.activityUnread?'，'+m.activityUnread+' 条未读':'')+(m?.watchCount?'，关注 '+m.watchCount+' 项':'');
+  activity.setAttribute('aria-label',activity.title);
+  activity.toggleAttribute('data-due',Boolean(m?.activityUnread));
   summary('mood',!enabled||m?.enabled===false?'已暂停':m?.label || '平静');
   const lengthLabel=get('partner-length').querySelector('option[value="'+(identity.length||'adaptive')+'"]')?.textContent;
   summary('voice',[lengthLabel,identity.narration===false?'无旁白':''].filter(Boolean).join(' · '));
@@ -125,9 +131,7 @@ function updateProfile(partner) {
   summary('persona',identity.roleText?'性格与经历':role || '补充性格与经历');
   summary('address',identity.address || '昵称与关系');
   summary('rooms','@ 选择伙伴');
-  summary('recent',linked(partner)?'查看最近记录':'尚未开始');
-  const recent=recentChats.get(partner.id);
-  if (recent?.turns.length && linked(partner)) summary('recent',turnTime(recent.turns[0].at));
+  summary('recent',memoryActive?'最近 4 条':'回顾已有记录');
   get('feed').setAttribute('aria-busy','false');
 }
 
@@ -140,9 +144,9 @@ function openProfile(partner,keepGallery=false) {
   get('profile-name').focus({preventScroll:true});
 }
 
-get('condition').onclick=()=>openEditor(profilePartner,'enabled',null,'角色开关');
-get('home-persona').onclick=()=>openEditor(profilePartner,'roleText',null,'人物设定');
-get('home-voice').onclick=()=>openEditor(profilePartner,'length',null,'表达方式');
+get('condition').onclick=()=>openEditor(profilePartner,'enabled');
+get('home-persona').onclick=()=>openEditor(profilePartner,'roleText');
+get('home-voice').onclick=()=>openEditor(profilePartner,'length');
 get('home-address').onclick=()=>openEditor(profilePartner,'address');
 get('home-timeline').onclick=()=>openMind('journal');
 
@@ -178,7 +182,8 @@ function hasDraft(dialog) {
   const draft=drafts.get(dialog);
   return draft?.root.isConnected && ((draft.read?draft.read():draftValue(draft.root))!==draft.initial || (dialog===editor && picker.hasUpload()));
 }
-function requestDismiss(dialog,leave=()=>dialog.close()) {
+function requestDismiss(dialog,leave) {
+  leave??=(dialog===inspector&&currentSheet?.returnToDraft)||(()=>dialog.close());
   if (!dialog.open || (discard.open && dialog!==discard) || (deleteDialog.open && dialog!==deleteDialog)) return;
   if (pendingDeletion || (dialog===editor && picker.isSaving()) ||
       (dialog===inspector && currentSheet?.busy && currentSheet.mode!=='engine')) return;
@@ -242,50 +247,83 @@ function setSettingsBack(dialog,back,label='返回伙伴设置') {
 const settingsQuery=get('settings-query');
 const finder=settingsQuery.parentElement;
 finder.prepend(mark('search'));
+// The panel catalog is intentionally narrower than the supported transports.
 const channelDirectory=[
-  ['qq','QQ','群聊 群号 自主接话 互相 @ 跟进追问 喊名字'],
+  ['qq','QQ','连接与归属 OneBot 本人 QQ 号 机器人 私聊与主会话 直连 私聊续接 回执 群聊与自主接话 群号 全群参与 本人每条 本人上下文 互相 @ 跟进追问 喊名字 表情与语音 音色 SnowLuma 能力授权 权限 QQ 空间 群管理 说说 最近操作 群相册 收藏表情 群聊自动选用收藏表情包 聊天互动 拍一拍 群资料 群公告 群文件 好友资料 BGE-small-zh BGE 模型 一键训练 接话训练 本地识别 下载模型 重新下载 恢复内置'],
   ['wechat','微信','扫码'],
-  ['matrix','Matrix','房间'],
-  ['mattermost','Mattermost','私聊频道'],
 ];
+const hasChannelTab=id=>channelDirectory.some(([key])=>key===id);
 const channelNames={dsh:'DSH',...Object.fromEntries(channelDirectory.map(([id,label])=>[id,label]))};
-function privateChannelLabel(turn) {
-  return turn?.channel && Object.hasOwn(channelNames,turn.channel)?channelNames[turn.channel]+' 私聊':'';
+function turnLabel(turn) {
+  if(!turn)return '';
+  const channel=Object.hasOwn(channelNames,turn.channel)?channelNames[turn.channel]:'';
+  if(turn.source==='group')return (channel?channel+' ':'')+'群聊 · 本人';
+  if(channel)return channel+' 私聊';
+  if(turn.source==='main')return '主会话';
+  return turn.source==='direct'?'专属账号私聊':'';
 }
 const settingsGroups=[
   ['角色设定','persona',[
-    ['basic','名字与卡面','name','改名 类型 立绘 上传 随机'],
-    ['role','人物设定','roleText','角色试聊 试答 身份与人格 人设 性格 经历 人格 动机'],
-    ['address','专属关系','address','昵称 专属称呼 怎么称呼你 你们的关系 关系设定'],
-    ['persona','角色开关','enabled','启用 暂停 角色设定'],
+    ['role','人物设定','roleText','角色试聊 试答 私聊试聊 群聊人设 群聊设定 群聊设置 公开性格 群里说话 群聊试聊 群聊试答 别名 小名 群聊喊名 身份与人格 人设 经历 动机 相处约定 行为准则 行为约定 长任务转后台 工具调用 生图 边界 规则 指令 背景设定 关键词 世界书 兴趣','性格、唤醒外号与行为约定'],
+    ['address','专属关系','address','昵称 专属称呼 怎么称呼你 关系设定','你们的称呼与关系'],
+    ['basic','名字与卡面','name','改名 立绘 上传 随机 个人介绍 本人参考照 专属账号 我的照片 我的参考照 参考图','形象类型与主页简介'],
+    ['persona','角色开关','enabled','启用 暂停 角色设定','启用或暂停这个角色'],
   ]],
-  ['行为配置','dialogue',[
-    ['memory','记忆系统',()=>openMind('journal'),'共同记忆 记住 遗忘 记忆方式 自动记录 每日摘要'],
-    ['emotion','情感模拟',()=>openMind('mood'),'情感与相处 情绪 心情 好感度 亲密度 信任'],
-    ['expression','表达方式','length','回复方式 表达习惯 说话方式 语气 聊天偏好 回复篇幅 回复长度 旁白 分段回复 分条发送'],
-    ['instructions','行为约定','instructions','相处约定 边界 行为准则 规则 指令'],
+  ['交流与渠道','dialogue',[
+    ['channels','消息渠道',()=>openChannels(matchedChannel()||'qq',settingsQuery.value),channelDirectory.flat().join(' '),'QQ、微信账号与权限'],
+    ['expression','表达方式','length','回复方式 表达习惯 说话方式 语气 聊天偏好 回复篇幅 回复长度 旁白','回复长度与旁白'],
+    ['segmentedReplies','分段回复',null,'分条发送 消息分段','在消息渠道按段发送'],
+  ]],
+  ['主动与作息','moon',[
+    ['activity','主动活动',()=>openMind('activity','settings'),'闲时自主活动 主动联系 私密留言 创作 闲置 浏览空间 QQ 空间 发表说说 点赞 评论','闲时留言、创作与空间互动'],
+    ['watch','持续关注',()=>openMind('activity','watches'),'话题 关键词 GitHub 版本订阅 本地文件 QQ 空间 群公告 关注 置顶 结案','话题、文件、版本与 QQ 更新'],
+    ['activityLog','活动记录',()=>openMind('activity','history'),'动态与关注 近期动态 历史 已读 主会话通知','回看动态和关注进展'],
+    ['life','作息与惦记',()=>openMind('life','routine'),'主动联系 留言 休息 叫醒 睡眠 时区','休息时间和心里惦记的事'],
+  ]],
+  ['情绪与记忆','memory',[
+    ['emotion','情绪模拟',null,'情感模拟','随交流更新心情'],
+    ['mood','此刻心情',()=>openMind('mood'),'好感度 亲密度','查看心情和亲密度'],
+    ['memory','自动记忆',null,'记忆系统 自动记录','按天整理，可能计费'],
+    ['journal','共同记忆',()=>openMind('journal'),'每日摘要 按天回顾','按日期回顾相处片段'],
   ]],
 ];
 const moreGroups=[
-  ['补充资料','edit',[
-    ['description','主页简介','description','资料补充 简介 个人介绍'],
-    ['lore','背景设定','lore','关键词 世界书 兴趣'],
-    ['groupPersona','群聊人设','groupPersona','群聊设置 公开性格 群里说话 群聊试聊'],
-    ['life','作息与惦记',()=>openMind('life'),'主动联系 留言 休息 叫醒 睡眠 时区 兴趣'],
+  ['对话与回顾','dialogue',[
+    ['recent','当前会话',()=>loadExcerpts('session'),'DSH 主会话 近期会话 共享私聊 续接 对话 聊天记录 进度 历史 自选小组'],
+    ['timeline','记忆时间线',()=>openMind('timeline'),'记忆摘录 记忆时间轴 时间线 时间轴 总结 线索 回顾'],
   ]],
-  ['记录管理','memory',[
+  ['记忆管理','memory',[
     ['notes','记忆条目',()=>openMind('memory'),'管理记忆 记在心上 待确认 审核 记忆提议'],
     ['habits','相处习惯',()=>openMind('habits'),'习惯 偏好 交流方式'],
-    ['timeline','记忆时间线',()=>openMind('timeline'),'记忆时间轴 时间线 时间轴 总结 线索 回顾'],
-    ['recent','近期会话',()=>loadRecentChat(profilePartner),'共享私聊 续接 对话 聊天记录 进度 历史'],
   ]],
-  ['消息渠道','network',channelDirectory.map(([key,label,aliases])=>[
-    'channel-'+key,label,()=>openChannels(key),key+' 渠道接入 账号绑定 私聊 '+aliases,
-  ])],
 ];
+function matchedChannel() {
+  const query=settingsQuery.value.trim().toLowerCase();
+  return query && channelDirectory.find(row=>row.join(' ').toLowerCase().includes(query))?.[0];
+}
+function editorTarget(key,field,query,identity) {
+  if (key==='basic' && /本人|专属账号|照片|参考/.test(query)) return 'owner';
+  if (key==='basic' && /简介|介绍/.test(query)) return 'description';
+  if (key==='address' && /关系/.test(query)) return 'initialRelation';
+  if (key==='role') {
+    if (/唤醒|外号|别名|小名|喊名/.test(query)) return 'wakeAliases';
+    if (/后台|长任务|工具|生图/.test(query)) return 'forceBackground';
+    if (/动机/.test(query) && identity.drive) return 'drive';
+    if (/背景|关键词|世界书|兴趣/.test(query)) return 'lore';
+    if (/边界/.test(query) && identity.boundary) return 'boundary';
+    if (/约定|准则|边界|规则|指令/.test(query)) return 'instructions';
+  }
+  if (key==='expression') {
+    if (/说话|语气/.test(query) && identity.voice) return 'voice';
+    if (/聊天偏好/.test(query) && identity.chatStyle) return 'chatStyle';
+    if (/旁白/.test(query)) return 'narration';
+  }
+  return field;
+}
 function openConfiguration(restore,feedback) {
   clearSheet();
-  setSettingsBack(inspector);
+  const returnToActivity=restore?.returnToActivity;
+  setSettingsBack(inspector,returnToActivity,'返回动态与关注');
   const view=currentSheet={mode:'settings',partner:profilePartner};
   const body=get('inspect-body');
   const grid=make('div','settings-grid');
@@ -297,32 +335,23 @@ function openConfiguration(restore,feedback) {
   empty.setAttribute('role','status');
   const remove=command('删除伙伴',()=>askToDelete(profilePartner),'delete-link');
   remove.dataset.entry='remove';
-  const more=command('更多设置',()=>{
+  const more=command('',()=>{
     expanded=!expanded;
     filter();
-    if(expanded && body.scrollHeight>body.clientHeight)body.scrollTop=more.offsetTop-body.offsetTop;
   },'show-more');
   more.dataset.entry='more';
   more.setAttribute('aria-controls',extra.id);
-  more.append(make('i','key-arrow'));
+  const moreLabel=make('span');
+  more.append(moreLabel,make('i','key-arrow'));
   let expanded=Boolean(restore?.expanded);
-  const position=key=>({query:settingsQuery.value,top:body.scrollTop,key,expanded});
-  function visit(key,action,label) {
+  const position=key=>({query:settingsQuery.value,top:body.scrollTop,key,expanded,returnToActivity});
+  function visit(key,action) {
     const saved=position(key);
     if (typeof action==='string') {
       inspector.close();
-      const query=saved.query;
-      const identity=identityFor(profilePartner);
-      let target=action;
-      if (key==='address' && /关系/.test(query)) target='initialRelation';
-      if (key==='role' && /动机/.test(query) && identity.drive) target='drive';
-      if (key==='expression' && /分段|分条/.test(query)) target='segmentedReplies';
-      if (key==='expression' && (identity.voice||identity.chatStyle)) {
-        if (/说话|语气/.test(query)) target='voice';
-        if (/聊天偏好/.test(query)) target='chatStyle';
-      }
-      openEditor(profilePartner,target,message=>{editor.close();openConfiguration(saved,message)},label);
-      if ((key==='role'||key==='groupPersona') && /试聊|试答/.test(query)) get('try-role').click();
+      const target=editorTarget(key,action,saved.query,identityFor(profilePartner));
+      openEditor(profilePartner,target,message=>{editor.close();openConfiguration(saved,message)});
+      if (key==='role' && /试聊|试答/.test(saved.query)) openTrial(saved.query.includes('群')?'group':'direct');
     } else {
       setSettingsBack(inspector,()=>openConfiguration(saved));
       if (key==='recent' && /续接|共享私聊/.test(saved.query)) openPrivateHistory(()=>openConfiguration(saved));
@@ -330,58 +359,58 @@ function openConfiguration(restore,feedback) {
       get('inspect-back').focus({preventScroll:true});
     }
   }
-  function addEntry(parent,[key,label,action,aliases],icon) {
-    const button=command('',()=>visit(key,action,label),icon?'setting-action':'setting-row');
-    button.dataset.entry=key;
-    if (icon) button.append(mark(icon));
-    button.append(make('span','',label));
-    const mind=profilePartner.mind;
-    const count=key==='lore'?identityFor(profilePartner).lore?.length:
-      key==='notes'?mind?.count:key==='life'?mind?.care:key==='habits'?mind?.habits:0;
-    if (count) button.append(make('small','setting-count',String(count)));
-    button.toggleAttribute('data-attention',Boolean(key==='life' && mind?.due && mind.policy!=='paused' && identityFor(profilePartner).enabled!==false));
-    if (!icon) button.append(make('i','key-arrow'));
-    let row=button;
-    if (key==='memory'||key==='emotion'||key==='expression') {
-      const save=async change=>{
-        const saved=position(key);
-        view.busy=body.inert=true;
-        try {
-          if (key==='expression') {
-            await savePartner(view.partner,{segmentedReplies:change});
-          } else {
-            const previous=mind??(await portraits.host('mind',{id:view.partner.id,brief:true})).summary;
-            if(!inSheet(view))return;
-            const model=await portraits.host('change-mind',{id:view.partner.id,version:previous.version,brief:true,...change});
-            localEpoch++;
-            if (inSheet(view)) updateMind(view.partner,model);
-          }
-          if (!inSheet(view)) {invalidateRoster();return}
-          body.inert=false;
-          openConfiguration(saved);
-          get(setting.id).focus({preventScroll:true});
-        } catch (error) {
-          invalidateRoster();
-          if(inSheet(view)) mindError(error);
-        } finally {
-          view.busy=body.inert=false;
-        }
-      };
-      const setting=key==='expression'
-        ? settingSwitch('settings-segmentedReplies','分段回复',identityFor(view.partner).segmentedReplies===true,save)
-        : mindSwitch(key,'settings',mind,save);
-      row=stack('setting-switch',button);
-      if(key==='expression') {
-        const label=make('label','setting-inline','分段回复');
-        label.title=get('segmented-hint').textContent;
-        setting.setAttribute('aria-describedby','segmented-hint');
-        label.append(setting);
-        row.append(label);
-      } else row.append(setting);
-      if (key==='memory' && mind?.policy==='review') button.firstChild.append(make('small','subtle','旧版仍在记录'));
+  function addEntry(parent,[key,label,action,aliases,hint],icon) {
+    const mind=view.partner.mind;
+    const text=make('span','setting-label',label);
+    if (hint) text.append(make('small','subtle',hint));
+    const terms=[label,aliases,hint].join(' ').toLowerCase();
+    if (action) {
+      const button=command('',()=>visit(key,action),icon?'setting-action':'setting-row');
+      button.dataset.entry=key;
+      if (icon) button.append(mark(icon));
+      button.append(text);
+      const count=key==='notes'?mind?.count:key==='habits'?mind?.habits:key==='watch'?mind?.watchCount:key==='activityLog'?mind?.activityUnread:0;
+      if (count) button.append(make('small','setting-count',String(count)));
+      if (!icon) button.append(make('i','key-arrow'));
+      parent.append(button);
+      return {row:button,button,terms};
     }
+    const save=async change=>{
+      const saved=position(key);
+      view.busy=body.inert=true;
+      try {
+        if (key==='segmentedReplies') {
+          await savePartner(view.partner,{segmentedReplies:change});
+        } else {
+          const previous=mind??(await portraits.host('mind',{id:view.partner.id,brief:true})).summary;
+          if(!inSheet(view))return;
+          const model=await portraits.host('change-mind',{id:view.partner.id,version:previous.version,brief:true,...change});
+          localEpoch++;
+          if (inSheet(view)) updateMind(view.partner,model);
+        }
+        if (!inSheet(view)) {invalidateRoster();return}
+        body.inert=false;
+        openConfiguration(saved);
+        get(setting.id).focus({preventScroll:true});
+      } catch (error) {
+        invalidateRoster();
+        if(inSheet(view)) mindError(error);
+      } finally {
+        view.busy=body.inert=false;
+      }
+    };
+    const setting=key==='segmentedReplies'
+      ? settingSwitch('settings-'+key,label,identityFor(view.partner).segmentedReplies===true,save)
+      : mindSwitch(key,'settings',mind,save);
+    const row=make('label','setting-switch');
+    row.dataset.entry=key;
+    if (key==='memory' && mind?.policy==='review') text.lastChild.textContent='旧版仍在记录，需确认';
+    text.lastChild.id=setting.id+'-hint';
+    setting.setAttribute('aria-label',label);
+    setting.setAttribute('aria-describedby',text.lastChild.id);
+    row.append(text,setting);
     parent.append(row);
-    return {row,button,terms:(label+' '+aliases).toLowerCase()};
+    return {row,button:setting,terms};
   }
   function section(parent,[title,icon,entries]) {
     const group=make('section','settings-group');
@@ -402,18 +431,18 @@ function openConfiguration(restore,feedback) {
   const rows=[...groups.flatMap(group=>group.rows),...management];
   function filter() {
     const query=settingsQuery.value.trim().toLowerCase();
-    const direct=rows.some(item=>item.terms.includes(query));
     for (const {row,terms} of rows) row.hidden=!terms.includes(query);
     for (const {group,title,rows} of groups) {
-      if (!direct && title.includes(query)) for (const item of rows) item.row.hidden=false;
+      if (query && title.includes(query)) for (const item of rows) item.row.hidden=false;
       group.hidden=rows.every(item=>item.row.hidden);
     }
-    grid.hidden=primary.every(item=>item.group.hidden);
+    grid.hidden=query?primary.every(item=>item.group.hidden):expanded;
     moreGrid.hidden=secondary.every(item=>item.group.hidden);
     remove.hidden=!'删除伙伴 移除'.includes(query);
     actions.hidden=remove.hidden && management.every(item=>item.row.hidden);
     more.hidden=Boolean(query);
     extra.hidden=query?moreGrid.hidden&&actions.hidden:!expanded;
+    moreLabel.textContent=expanded?'返回常用设置':'记录与维护';
     more.setAttribute('aria-expanded',String(!extra.hidden));
     empty.hidden=!grid.hidden || !extra.hidden;
     body.scrollTop=0;
@@ -423,12 +452,15 @@ function openConfiguration(restore,feedback) {
   settingsQuery.onkeydown=event=>{
     if (event.key!=='Enter' || event.isComposing || event.keyCode===229) return;
     event.preventDefault();
-    rows.find(item=>!item.row.closest('[hidden]'))?.button.click();
+    const first=rows.find(item=>!item.row.closest('[hidden]'))?.button;
+    // Enter in search must not change a preference.
+    if (first?.type==='checkbox') first.focus();
+    else first?.click();
   };
   filter();
   // Keep the native dialog's initial focus out of the on-screen keyboard.
   settingsQuery.disabled=!matchMedia('(pointer:fine)').matches || Boolean(restore);
-  inspectDialog('settings','伙伴设置',[grid,empty,more,extra]);
+  inspectDialog('settings','伙伴设置',[grid,empty,extra,more]);
   settingsQuery.disabled=false;
   if (restore) {
     body.scrollTop=restore.top;
@@ -441,69 +473,80 @@ function openConfiguration(restore,feedback) {
 const dates=new Intl.DateTimeFormat('zh-CN',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 function turnTime(at) { return dates.format(new Date(at)); }
 
-// Read excerpts only on explicit demand. Carousel navigation never reads a session.
-async function loadRecentChat(partner,retry=false) {
-  if(currentSheet?.mode==='continuity')clearSheet();
-  if (!linked(partner)) {
-    inspectDialog('recent','近期会话',[historyLink(partner),make('p','subtle','尚未开始会话。首次打开会话时，DSH 会在「同伴」工作区创建这位伙伴的专属会话。'),
-      command('打开会话',()=>{inspector.close();openNativeConversation()},'primary')]);
-    return;
+// Read only when opened. A fresh view also drops excerpts hidden by a correction
+// or deletion in the timeline. Never fall back to a DSH transcript for memory.
+async function loadExcerpts(mode) {
+  const partner=profilePartner;
+  const session=mode==='session';
+  const view=currentSheet={partner,mode};
+  const openSession=()=>command('打开会话',()=>{inspector.close();openNativeConversation()},'primary');
+  const loading=make('p','subtle',session?'正在读取当前会话…':'正在读取记忆摘录…');
+  const header=session?sessionLinks():timelineLink(()=>{
+    setSettingsBack(inspector,async()=>{
+      setSettingsBack(inspector);
+      await loadExcerpts('recent');
+      if(inspector.dataset.sheet==='recent')inspector.querySelector('[data-op=timeline]')?.focus({preventScroll:true});
+    },'返回记忆摘录');
+    void openMind('timeline');
+  });
+  inspectDialog(mode,session?'当前会话':'记忆摘录',[header,loading]);
+  const retry=()=>loadExcerpts(mode);
+  try {
+    const {available,turns}=session?await portraits.host('session',{id:partner.id}):await portraits.host('recent',{id:partner.id});
+    if(!inSheet(view))return;
+    const items=[];
+    if(!session) {
+      if(!available) {
+        loading.replaceWith(make('p','subtle','Anima Brain 暂不可用，请检查引擎状态。'),command('重新读取',retry));
+        return;
+      }
+      items.push(make('p','subtle','来自 Anima Brain，归档会话后仍可回顾。群聊只显示你的发言。'));
+      if(!turns.length)items.push(make('p','subtle','还没有保存的摘录。'));
+    } else if(!turns.length) {
+      items.push(make('p','subtle',nativeLinks.includes(partner.id)?'当前会话还没有文字记录。':'尚未开始会话。首次打开时，DSH 会创建这位伙伴的专属会话。'),
+        openSession());
+    }
+    for (const turn of turns.slice(0,4)) {
+      const item=turnExcerpt(turn);
+      if (session && turn.progress) {
+        const p=turn.progress;
+        item.append(make('small','subtle',['进度 '+p.completed+'/'+p.total,p.active||p.next||p.finished].filter(Boolean).join(' · ')));
+      }
+      items.push(item);
+    }
+    loading.replaceWith(...items);
+  } catch(error) {
+    if(!inSheet(view))return;
+    const actions=stack('note-actions',command('重新读取',retry));
+    if(session)actions.append(openSession());
+    loading.replaceWith(make('p','delete-status',error.message),actions);
   }
-  let entry=recentChats.get(partner.id);
-  if (!entry || (!entry.loading && (retry || Date.now()-entry.checked>=3000))) {
-    entry={loading:true,checked:Date.now(),turns:entry?.turns || []};
-    recentChats.set(partner.id,entry);
-    showRecent(partner,entry);
-    try {
-      const {turns}=await portraits.host('recent',{id:partner.id});
-      entry.turns=turns;
-    } catch (error) { entry.error=error.message; }
-    finally { entry.loading=false; }
-    if (recentChats.get(partner.id)!==entry || profilePartner!==partner) return;
-    if (entry.turns.length) summary('recent',turnTime(entry.turns[0].at));
-    if (!inspector.open || inspector.dataset.sheet!=='recent') return;
-  }
-  showRecent(partner,entry);
 }
-function historyLink(partner) {
+function sessionLinks() {
   const parent=get('inspect-back').backAction;
-  const button=command('私聊续接',()=>openPrivateHistory(()=>{
+  const back=()=>{
     setSettingsBack(inspector,parent);
-    loadRecentChat(partner);
-  }),'text-action');
+    void loadExcerpts('session');
+  };
+  const button=command('私聊续接',()=>openPrivateHistory(back),'text-action');
   button.id='show-continuity';
   button.append(mark('out'));
-  const groups=command('自选小组',showRooms,'text-action');
+  const groups=command('自选小组',()=>showRooms(back),'text-action');
   groups.id='custom-rooms';
   return stack('directory-heading',make('strong','','DSH 主会话'),groups,button);
 }
-function showRecent(partner,entry) {
-  const items=[historyLink(partner)];
-  if (entry.loading) items.push(make('p','subtle','正在读取最近记录…'));
-  else if (entry.error) items.push(make('p','delete-status',entry.error),command('重新读取',()=>loadRecentChat(partner,true)));
-  else if (!entry.turns.length) items.push(make('p','subtle','这段会话还没有文字记录。'));
-  for (const turn of entry.turns) {
-    const item=turnExcerpt(turn);
-    if (turn.progress) {
-      const p=turn.progress;
-      item.append(make('small','subtle',['进度 '+p.completed+'/'+p.total,p.active||p.next||p.finished].filter(Boolean).join(' · ')));
-    }
-    items.push(item);
-  }
-  inspectDialog('recent','近期会话',items);
-}
-get('home-recent').onclick=()=>loadRecentChat(profilePartner);
+get('home-recent').onclick=()=>loadExcerpts('recent');
 
-
-function turnExcerpt(turn,label=privateChannelLabel(turn)) {
+function turnExcerpt(turn,label=turnLabel(turn)) {
   const item=make('article','recent-turn');
   item.append(make('time','',(label?label+' · ':'')+turnTime(turn.at)),make('p','',turn.prompt));
-  if(turn.reply)item.append(make('blockquote','',turn.reply));
+  if(excerptReply(turn))item.append(make('blockquote','',turn.reply));
   return item;
 }
 function openPrivateHistory(back) {
   const partner=profilePartner;
-  function render({channels}) {
+  function render(data) {
+    const channels=data.channels.filter(item=>hasChannelTab(item.channel));
     const rows=stack('private-history',make('p','subtle',channels.length?
       '每个账号只保留最近 24 小时内的 4 轮摘录。清除不影响原会话，也不会关闭续接。':
       '尚未开启私聊续接。选择渠道，确认已绑定本人账号，再开启「与 DSH 私聊续接」。'));

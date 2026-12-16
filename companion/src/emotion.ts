@@ -59,6 +59,8 @@ const day = 24 * hour
 export interface EmotionState {
   engineAxes?: boolean
   at: number
+  // An axis-only receipt must not restart the lifetime of the previous mood.
+  moodAt?: number
   mood: Mood
   score: number
   trust: number
@@ -72,8 +74,8 @@ export interface EmotionState {
 }
 
 const bounded = (n: number, min = 0) => Math.max(min, Math.min(100, n))
-const elapsed = (state: EmotionState, at: number) =>
-  Number.isFinite(at) ? Math.max(0, at - state.at) / hour : 0
+const elapsed = (since: number, at: number) =>
+  Number.isFinite(at) ? Math.max(0, at - since) / hour : 0
 
 export function initialEmotion(at: number, score = 0): EmotionState {
   const initial = Number.isFinite(score) ? bounded(Math.round(score), -100) : 0
@@ -112,9 +114,10 @@ export function immediateTone(input: string) {
 }
 
 function advance(state: EmotionState, at: number, mood: Mood, source: EmotionState['source']): EmotionState {
-  const hours = elapsed(state, at)
+  const hours = elapsed(state.at, at)
+  const {moodAt: _previous, ...base} = state
   return {
-    ...state, at, mood, source,
+    ...base, at, mood, source,
     tension: state.tension * 2 ** (-hours / 72),
     dailyMovement: Math.floor(state.at / day) === Math.floor(at / day) ? state.dailyMovement : 0,
   }
@@ -166,17 +169,25 @@ export function withEngineAxes(state: EmotionState, raw: unknown, at: number) {
     familiarity:Math.round(familiarity*100), tension:Math.round(tension*100)}
   if (state.engineAxes && state.trust === next.trust && state.warmth === next.warmth &&
       state.familiarity === next.familiarity && state.tension === next.tension) return state
-  const base = state.at === at ? state : advance(state, at, summarizeEmotion(state, at).mood, 'reflection')
+  const base = state.at === at ? state : {
+    ...advance(state, at, state.mood, state.source), moodAt:state.moodAt ?? state.at,
+  }
   return { ...base, ...next, engineAxes:true }
 }
 
-export function summarizeEmotion(state: EmotionState, at: number) {
-  const hours = elapsed(state, at)
+export function projectedMood(state: EmotionState, at: number) {
   // Project a discrete label from the remaining cue strength. The stored event
   // clock never advances during reads, so visiting a profile cannot change decay.
-  const strength = 2 ** (-hours / 12)
+  const moodAt = state.moodAt ?? state.at
+  const strength = 2 ** (-elapsed(moodAt, at) / 12)
   const settled = strength <= 0.25
   const mood = settled ? 'calm' : state.mood
+  return {moodAt, strength, settled, mood}
+}
+
+export function summarizeEmotion(state: EmotionState, at: number) {
+  const hours = elapsed(state.at, at)
+  const {moodAt, strength, settled, mood} = projectedMood(state, at)
   const label = moodLabels[mood]
   const reason = state.source === 'initial' ? '心情从平静开始。'
     : settled ? '之前的心情已逐渐平复。'
@@ -194,7 +205,7 @@ export function summarizeEmotion(state: EmotionState, at: number) {
     warmth >= 60 && '可以自然流露关心。',
     trust >= 60 && '可以坦率说自己的想法。',
   ].filter(Boolean).join('')
-  const feeling = state.at ? `伙伴此刻${tone}${label}，${expression[mood]}。` : ''
+  const feeling = moodAt ? `伙伴此刻${tone}${label}，${expression[mood]}。` : ''
   const prompt = feeling || relation ? feeling + relation + '尊重用户当下的需求和边界，不索取安慰或亲近。' : ''
   return { mood, label, score, level, trust, warmth, familiarity, tension, engineAxes:!!state.engineAxes, at: state.at, reason, prompt }
 }

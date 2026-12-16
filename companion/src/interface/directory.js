@@ -72,17 +72,17 @@ function roomBadge(name,partner) {
 }
 function roomPartner(id) {return partners.find(p=>p.id===id)}
 function roomEnabled(p) {return Boolean(p&&identityFor(p).enabled!==false)}
-function showRooms() {
+function showRooms(back,focusId) {
   stopDeck();
-  directoryTask('rooms','自选小组',{op:'list'},({rooms})=>roomList(rooms));
+  directoryTask('rooms','自选小组',{op:'list'},({rooms})=>roomList(rooms,back,focusId),back);
 }
-function roomList(rooms,focusId) {
+function roomList(rooms,back,focusId) {
   const root=stack('room-list');
   const enabled=partners.filter(roomEnabled);
   if(!rooms.length)root.append(make('p','subtle',enabled.length<2?
     '公共群聊已经包含所有启用的伙伴。启用两位及以上伙伴后，可以另建小组。':
     '公共群聊已包含全部伙伴。需要固定几位单独聊时，可以另建小组。'));
-  const header=stack('directory-heading',make('strong','',rooms.length+' 个群聊'),command('新建群聊',()=>editRoom(undefined,true),'primary'));
+  const header=stack('directory-heading',make('strong','',rooms.length+' 个群聊'),command('新建群聊',()=>editRoom(undefined,back),'primary'));
   root.append(header);
   const profileId=profilePartner?.id;
   const contains=room=>Number(room.members.some(m=>m.id===profileId));
@@ -98,7 +98,7 @@ function roomList(rooms,focusId) {
     open.disabled=disabled;
     open.setAttribute('aria-label','打开群聊 '+room.name);
     open.append(icons,meta,mark('out'));
-    const edit=command('管理',()=>editRoom(room),'text-action');
+    const edit=command('管理',()=>editRoom(room,back),'text-action');
     edit.setAttribute('aria-label','管理 '+room.name);
     const row=stack('directory-row',open,edit);
     if(room.id===focusId)row.dataset.fresh='';
@@ -108,10 +108,10 @@ function roomList(rooms,focusId) {
   status.id='room-status';status.setAttribute('role','status');status.hidden=true;
   root.append(status);
   if(rooms.length)root.append(make('p','subtle','点组名打开独立会话。输入 @昵称 和空格来点名，@全体 由前三位回应，不会转发到 QQ。'));
-  directorySheet('rooms','自选小组',[root]);
+  directorySheet('rooms','自选小组',[root],back);
   if(focusId)root.querySelector('.room-open')?.focus({preventScroll:true});
 }
-function editRoom(room,fromList=false) {
+function editRoom(room,returnToSession) {
   const enabled=partners.filter(roomEnabled);
   const first=roomEnabled(profilePartner)?profilePartner:enabled[0];
   const members=room?room.members.map(m=>({...m})):[];
@@ -135,7 +135,7 @@ function editRoom(room,fromList=false) {
   const selected=stack('room-selected');
   form.append(stack('directory-heading',summary,toggle),selected,aliases,search,choices);
   const relay=directorySwitch('允许伙伴互相 @','由你发起。每人每轮只发言一次，整轮最多三位。',room?.relay??true);
-  const info=make('p','subtle','点已选头像设为首位，未点名时由首位先说。在「伙伴设置 → 群聊人设」单独设定群里的语气。私聊记忆需逐条授权。');
+  const info=make('p','subtle','点已选头像设为首位，未点名时由首位先说。群聊沿用「人物设定」，不带入专属称呼和关系。私聊记忆需逐条授权。');
   form.append(info,relay.label);
   const changed=()=>room?.ready&&(room.members.length!==members.length||members.some(m=>!room.members.some(n=>n.id===m.id)));
   const confirm=directorySwitch('为新成员组合另开会话','原会话留在 DSH，新成员看不到之前的群聊。',false);
@@ -146,10 +146,10 @@ function editRoom(room,fromList=false) {
     if (!payload.name){title.focus();return warn('请填写群名。')}
     void run(payload,({room:saved})=>listAfter(saved.id));
   },'primary');
-  const listAfter=id=>directoryTask('rooms','自选小组',{op:'list'},({rooms})=>roomList(rooms,id),showRooms);
+  const listAfter=id=>showRooms(returnToSession,id);
   function confirmAction(op) {
     const reset=op==='reset';
-    const back=()=>editRoom(room);
+    const back=()=>editRoom(room,returnToSession);
     const okay=command(reset?'开始新会话':'移除群聊',()=>void page.run({op,id:room.id,version:room.version,confirm:true},()=>listAfter(reset?room.id:undefined)),reset?'primary':'danger-button');
     const page=directorySheet('rooms',reset?'开始新会话':'移除群聊',[
       make('p','inspect-copy',reset?'「'+room.name+'」将从新的 DSH 会话开始。旧记录仍留在 DSH。':
@@ -212,7 +212,7 @@ function editRoom(room,fromList=false) {
   }
   search.oninput=paint;
   confirm.input.onchange=render;
-  const {run,warn}=directorySheet('rooms',room?'群聊设置':'新建群聊',[form,footer],room||fromList?showRooms:undefined);
+  const {run,warn}=directorySheet('rooms',room?'群聊设置':'新建群聊',[form,footer],()=>listAfter());
   render();
   // Search is transient. Track just the saved semantics, including speaker order.
   const read=()=>JSON.stringify([title.value,members,relay.input.checked]);

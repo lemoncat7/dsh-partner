@@ -19,6 +19,7 @@ declare module '@deepseek-ai/dsh-llm' {
       kind:'plugin:@lemoncat7/dsh-companions'
       form:'notice'
       summary:string
+      taskOrigin?:string
       qqPrivate?:{name:string;promptLength:number;at?:number;repliedAt?:number}
     }
   }
@@ -29,6 +30,7 @@ declare module '@deepseek-ai/dsh-llm' {
 export class GroupSessions {
   private readonly opening=new Map<string,Promise<{session:SessionId}>>()
   private readonly queues=new Map<string,Promise<unknown>>()
+  private readonly unfinished=new Map<string,string>()
   private queued=0
   private readonly receipts=new Map<string,Set<string>>()
   constructor(private ctx:Context,private workspace:Workspace,private rooms:Rooms,private signal:AbortSignal){}
@@ -41,16 +43,39 @@ export class GroupSessions {
     return {workspaceId:this.workspace.id,kind:room?(room.kind??'custom'):null,
       members:room?.members.map(({id,name})=>({id,name}))??[]}
   }
-  open(event?:QQOrigin){
+  // Only a previously visible, still attached QQ conversation can wake
+  // from ambient text. Never query the session log or create on first sight.
+  archivedGroup(group:string){
+    const route='qq:'+group,link=this.rooms.groups.link(route)
+    if(!link || this.signal.aborted || this.opening.has(route))return
+    if(!link.ready)return this.unfinished.get(group)===link.session?link.session:undefined
+    const session=link.session as SessionId
+    const registry=this.ctx.workspaceRegistry
+    if(registry.archivedSessionIds.includes(session) && registry.get(this.workspace.id)?.sessionIds.includes(session))
+      return session
+  }
+  reopenGroup(origin:QQOrigin,archived:string,guard:()=>void){
+    return this.enqueue('group:'+origin.groupId,async()=>{
+      if(!archived || this.archivedGroup(origin.groupId)!==archived)return false
+      const verify=()=>{
+        guard()
+        if(!this.rooms.groups.authorized(origin))throw httpError(409,'QQ 群授权已变更。')
+      }
+      verify()
+      await this.open(origin,verify)
+      return true
+    })
+  }
+  open(event?:QQOrigin,wake?:()=>void){
     const route=event?'qq:'+event.groupId:publicRoomId
     let request=this.opening.get(route)
     if(!request){
-      request=this.ensure(event).finally(()=>this.opening.delete(route))
+      request=this.ensure(event,wake).finally(()=>this.opening.delete(route))
       this.opening.set(route,request)
     }
     return request
   }
-  private async ensure(event?:QQOrigin){
+  private async ensure(event?:QQOrigin,wake?:()=>void){
     this.signal.throwIfAborted()
     const registry=this.ctx.workspaceRegistry
     const current=registry.get(this.workspace.id)
@@ -62,8 +87,9 @@ export class GroupSessions {
     if(archived || (link.ready&&!current.sessionIds.includes(original))){
       // An archived group gets a new session. A manually moved QQ session
       // must not silently redirect incoming messages to another workspace.
-      if(event&&!archived)throw httpError(409,'QQ 群会话已移出工作区。')
+      if(event&&(!archived || (wake && !current.sessionIds.includes(original))))throw httpError(409,'QQ 群会话已移出工作区。')
       link=links.reserve(event,original)
+      if(event)this.unfinished.set(event.groupId,link.session)
     }
     const session=link.session as SessionId
     if(!link.ready){
@@ -73,11 +99,13 @@ export class GroupSessions {
       }
       this.signal.throwIfAborted()
       if(!this.attached(session))throw httpError(409,'未能关联群聊会话，请重试。')
+      wake?.()
       await this.ctx.sessionController.rename({sessionId:session,title:link.title})
       this.signal.throwIfAborted()
-      if(!event)await this.initialize(session)
+      if(!event || wake)await this.initialize(session,wake)
       this.signal.throwIfAborted()
       links.finish(link)
+      if(event)this.unfinished.delete(event.groupId)
     }
     if(!this.attached(session))throw httpError(409,'会话状态已变更，请重试。')
     return {session}
@@ -94,12 +122,19 @@ export class GroupSessions {
   // The workspace hides a blank session even after a rename. Let the host
   // own the first turn number, claiming exactly one plugin notice and no
   // human draft. Empty admission closes the turn without a model step.
-  private async initialize(session:SessionId){
-    if(!this.ctx.sessionController.resolveAgent||!this.ctx.get?.('agents')?.turnBoundaryOf)return
+  private async initialize(session:SessionId,wake?:()=>void){
+    if(!this.ctx.sessionController.resolveAgent||!this.ctx.get?.('agents')?.turnBoundaryOf){
+      if(wake)throw httpError(409,'当前 DSH 无法初始化群会话。')
+      return
+    }
     const live=await this.ctx.sessionController.resolveAgent(session)
     this.signal.throwIfAborted()
     if('error' in live || live.agent.session.id!==session)throw httpError(409,'未能打开群聊，请重试。')
-    const summary='输入 @ 点名伙伴，或直接说话。@全体 每批最多 8 位，每位调用一次模型。'
+    wake?.()
+    if(!this.attached(session))throw httpError(409,'会话状态已变更，请重试。')
+    // Presence only. No passive QQ text, speaker, or fabricated owner prompt.
+    const summary=wake?'QQ 群有新消息。这里只显示同伴参与的对话，在这里输入的内容不会发回 QQ。':
+      '输入 @ 点名伙伴，或直接说话。@全体 每批最多 8 位，每位调用一次模型。'
     await this.initializeBlank(live.agent,summary)
   }
   private async initializeBlank(agent:Agent,summary?:string){

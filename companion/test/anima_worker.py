@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -58,8 +59,8 @@ class WorkerTest(unittest.TestCase):
     def setUp(self):
         self.scope = {"id": "new-fixture", "namespace": uid()}
 
-    def call(self, op, *, ok=True, **data):
-        payload = {**self.scope, "op": op, **data}
+    def call(self, op, *, ok=True, scoped=True, **data):
+        payload = {**(self.scope if scoped else {}), "op": op, **data}
         self.worker.stdin.write(json.dumps(payload) + "\n")
         self.worker.stdin.flush()
         result = json.loads(self.worker.stdout.readline())
@@ -83,6 +84,112 @@ class WorkerTest(unittest.TestCase):
         values = dict(at=MIDNIGHT + i, source="direct", key=f"{i:064x}",
                       prompt=f"问题{i}", reply=f"答复{i}")
         return self.call("record", **{**values, **options})
+
+    def test_journal_reads_do_not_take_a_writer_lock(self):
+        self.journal(1)
+        path = self.root / "data" / self.scope["namespace"] / self.scope["id"] / "brain.sqlite3"
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE dsh_events SET visible=0")
+            self.assertEqual(len(self.call("history")["turns"]), 1)
+            self.assertEqual(len(self.call("days")["days"]), 1)
+            self.assertEqual(len(self.call("recall")["recent"]), 1)
+            writer.rollback()
+
+    def test_history_paging_and_cursor_revocation(self):
+        self.assertEqual(self.call("history"), {"ok": True, "turns": []})
+        self.assertEqual(self.call("history", before=1, ok=False)["error"], "conflict")
+        self.assertFalse((self.root / "data" / self.scope["namespace"]).exists())
+        for value in (0, 5, 33, True, 4.0, "4", None):
+            self.assertEqual(self.call("history", limit=value, ok=False)["error"], "invalid")
+        # Insert out of order, including tied timestamps across page boundaries.
+        for i in [*range(1, 35, 2), *range(2, 35, 2)]:
+            self.journal(i, at=MIDNIGHT + i//7)
+        page = self.call("history")
+        expected = [f"问题{i}" for i in range(34, 0, -1)]
+        self.assertEqual([r["prompt"] for r in page["turns"]], expected[:32])
+        self.assertEqual(page["before"], page["turns"][-1]["seq"])
+        self.assertEqual(self.call("history", limit=4)["turns"], page["turns"][:4])
+        self.assertNotIn("channel", page["turns"][0])
+        self.assertNotIn("noteIds", page["turns"][0])
+        self.stop()
+        self.start()
+        self.journal(35, at=MIDNIGHT-1)
+        self.journal(36)
+        older = self.call("history", before=page["before"])
+        self.assertEqual([r["prompt"] for r in older["turns"]], expected[32:] + ["问题35"])
+        self.assertNotIn("before", older)
+        seqs = [r["seq"] for r in page["turns"] + older["turns"]]
+        self.assertEqual(len(set(seqs)), 35)
+        self.assertTrue(all(type(n) is int and n > 0 for n in seqs))
+        self.call("invalidate", text="问题3")
+        for cursor in (page["before"], 0, -1, True, 1.0, "1", None, 99, 2**64):
+            self.assertEqual(self.call("history", before=cursor, ok=False)["error"], "conflict")
+        self.assertNotIn("问题3", [r["prompt"] for r in self.call("history")["turns"]])
+
+    def test_history_sources_ownership_and_excerpt_limits(self):
+        self.journal(1, source="group", reply="", channel="qq")
+        self.journal(1, channel="matrix")  # a replay cannot change the first grant
+        self.journal(2, prompt="水"*601, reply="答"*600, channel="matrix")
+        self.journal(3, prompt="我喜欢云", reply="星"*900, channel="mattermost")
+        self.journal(4, channel="unknown", ok=False)
+        native = self.prepare("我喜欢云")
+        args = dict(turn=native["turn"], reply="好", journalAt=MIDNIGHT+3)
+        self.call("commit", **args, channel="other", ok=False)
+        fact, = self.call("commit", **args, channel="wechat", memories=[draft("我喜欢云")])["facts"]
+        result = self.call("history")
+        by_channel = {r["channel"]: r for r in result["turns"]}
+        main, direct = by_channel["wechat"], by_channel["mattermost"]
+        long, group = by_channel["matrix"], by_channel["qq"]
+        self.assertNotIn("before", result)
+        self.assertEqual(len(result["turns"]), 4)
+        self.assertEqual((group["source"], group["reply"]), ("group", ""))
+        self.assertEqual((main["source"], main["noteIds"]), ("main", [fact["id"]]))
+        self.assertEqual((direct["source"], direct["prompt"]), ("direct", main["prompt"]))
+        self.assertNotIn("noteIds", direct)  # same prompt and timestamp, different origin
+        self.assertEqual((long["prompt"], long["reply"]), ("水"*599 + "…", "答"*600))
+        self.assertEqual(direct["reply"], "星"*599 + "…")
+        for hidden in (native["turn"], f"{1:064x}", "turn_id", "event_key", "key"):
+            self.assertNotIn(hidden, json.dumps(result))
+        self.assertEqual(self.call("history", namespace=uid())["turns"], [])
+        self.assertEqual(self.call("history", id="new-other")["turns"], [])
+        # Channel and note metadata are for the owner UI, not model input.
+        for context in (self.call("recall"), self.call("sources", date="2026-12-15", version=4)):
+            self.assertNotIn("channel", json.dumps(context))
+            self.assertNotIn("noteIds", json.dumps(context))
+
+    def test_history_alias_correction_and_deletion(self):
+        note = dict(id=uid(), text="喜欢红茶", kind="preference")
+        native = self.prepare("喜欢绿茶", notes=[note])
+        fact, = native["context"]["current_facts"]
+        change = dict(memory_id=note["id"], expected_revision=1, kind="superseded",
+                      draft=draft("喜欢绿茶", fact["key"]))
+        self.call("commit", turn=native["turn"], reply="好", journalAt=MIDNIGHT, corrections=[change])
+        item, = self.call("history")["turns"]
+        self.assertEqual(item["noteIds"], [note["id"]])
+        self.assertNotEqual(self.rows("SELECT memory_id FROM dsh_alias")[0][0], note["id"])
+        self.call("save", date="2026-12-15", version=1, status="deleted", text="")
+        self.assertEqual(self.call("history")["turns"], [])
+        self.assertEqual(self.call("history", before=item["seq"], ok=False)["error"], "conflict")
+        self.assertEqual(self.rows("SELECT status FROM turns"), [("committed",)])
+
+    def test_history_upgrade_preserves_old_grants_without_guessing_channel(self):
+        self.journal(1)
+        self.journal(2)
+        self.call("invalidate", text="问题2")
+        self.stop()
+        try:
+            path = self.root / "data" / self.scope["namespace"] / self.scope["id"] / "brain.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("DROP TABLE dsh_event_channels; DROP INDEX dsh_note_sources;")
+        finally:
+            self.start()
+        self.journal(3, channel="qq")
+        recent, old = self.call("history")["turns"]
+        self.assertEqual(recent["channel"], "qq")
+        self.assertEqual(old["prompt"], "问题1")
+        self.assertNotIn("channel", old)
+        self.assertEqual(self.rows("SELECT count(*) FROM dsh_event_channels"), [(1,)])
 
     def test_journal_combines_host_and_authorized_channels(self):
         self.assertFalse(self.call("recall")["recent"])
@@ -133,6 +240,7 @@ class WorkerTest(unittest.TestCase):
             self.call("commit", turn=turn["turn"], reply="好的", **grant)
         self.assertFalse(self.call("days")["days"])
         self.assertFalse(self.call("recall")["recent"])
+        self.assertEqual(self.call("history")["turns"], [])
         for i in range(8):
             result = self.prepare(f"主问题{i}？")
             self.call("commit", turn=result["turn"], reply=f"第{i}次回复", journalAt=MIDNIGHT+i,
@@ -145,6 +253,8 @@ class WorkerTest(unittest.TestCase):
                          [f"主问题{i}？" for i in range(2, 8)])
         self.call("abort", turn=final["turn"])
         self.assertEqual(self.call("days")["days"][0]["count"], 8)
+        self.assertEqual([r["prompt"] for r in self.call("history")["turns"]],
+                         [f"主问题{i}？" for i in reversed(range(8))])
 
     def test_journal_claim_retry_edit_delete_and_replay(self):
         self.journal(1)
@@ -169,6 +279,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.call("days")["days"][0]["status"], "ready")
         self.assertFalse(self.call("sources", **params)["items"])
         self.assertFalse(self.call("recall")["recent"])
+        self.assertEqual(self.call("history")["turns"], [])
         self.assertEqual(self.prepare("看看")["context"]["summaries"][0]["text"], "更新汇总")
         self.call("save", status="deleted", text="", **params)
         self.journal(2)
@@ -193,6 +304,7 @@ class WorkerTest(unittest.TestCase):
                       draft=draft("现在我喜欢瓷器"))
         self.call("commit", turn=new["turn"], reply="瓷器也好看", journalAt=MIDNIGHT, corrections=[change])
         self.assertNotIn("木雕", json.dumps(self.call("recall"), ensure_ascii=False))
+        self.assertEqual([r["prompt"] for r in self.call("history")["turns"]], ["现在我喜欢瓷器"])
         note["text"] = "现在我喜欢瓷器"
         projected = self.prepare("木雕", notes=[note])
         self.assertNotIn("木雕", json.dumps(projected, ensure_ascii=False))
@@ -308,7 +420,7 @@ class WorkerTest(unittest.TestCase):
         notes = [dict(id=fact["id"], text=text, kind="preference")]
         turn = self.prepare("白茶", notes=notes)
         self.assertEqual(turn["context"]["evidence"][0]["text"], text)
-        self.assertEqual(turn["context"]["recent_attunement"][0]["user_cue"], "白茶偏好")
+        self.assertEqual(turn["context"]["recent_attunement"][0]["user_cue"], text)
         self.assertNotEqual(first["context"]["pad"], turn["context"]["pad"])
         self.call("commit", turn=turn["turn"], reply="好")
         review = self.prepare("白茶和岩茶", notes=notes, policy="review", emotion=False)
@@ -322,6 +434,102 @@ class WorkerTest(unittest.TestCase):
         self.call("commit", turn=review["turn"], reply="好")
         again = self.prepare("岩茶", notes=notes)["context"]
         self.assertNotIn("岩茶", json.dumps(again, ensure_ascii=False))
+
+    def test_public_guidance_is_unscoped_and_leaves_private_turn_pending(self):
+        public = self.call("public-guidance", scoped=False)
+        self.assertEqual(set(public), {"ok", "guidance"})
+        self.assertIn("Never store an assistant's invention", public["guidance"])
+        self.assertEqual(public["guidance"].count("conversational language"), 1)
+        self.call("public-guidance", input="群消息", ok=False)
+        self.assertFalse((self.root / "data" / self.scope["namespace"]).exists())
+        private = self.prepare("私人问题", persona="私人设定")
+        self.assertEqual(self.call("public-guidance", scoped=False), public)
+        self.assertEqual(self.rows("SELECT id,status FROM turns"), [(private["turn"], "pending")])
+        self.call("commit", turn=private["turn"], reply="私聊回答")
+        self.assertEqual(self.rows("SELECT id,status FROM turns"), [(private["turn"], "committed")])
+        self.assertEqual(self.call("public-guidance", scoped=False), public)
+
+    def test_group_state_is_read_only_scoped_and_never_exports_private_data(self):
+        self.assertEqual(self.call("public-state"), {"ok": True})
+        self.assertFalse((self.root / "data" / self.scope["namespace"]).exists())
+        self.call("public-state", input="不能注入群消息", ok=False)
+        private = self.prepare("私聊内容", persona="私人设定")
+        path = self.root / "data" / self.scope["namespace"] / self.scope["id"] / "brain.sqlite3"
+        self.assertEqual(self.call("public-state", namespace=uid()), {"ok": True})
+        self.assertEqual(self.call("public-state", id="another"), {"ok": True})
+        with closing(sqlite3.connect(path)) as writer:
+            initial = json.loads(writer.execute("SELECT state FROM characters").fetchone()[0])
+            for pleasure, activity, hours, expected in [
+                (0, 0, 0, "steady"), (0.5, 0.5, 0, "energized"), (-0.5, 0, 0, "subdued"),
+                (-0.5, 0.5, 0, "tense"), (-0.5, 0.5, 48, "steady"),
+            ]:
+                raw = json.dumps(dict(initial, pad=[pleasure, activity, 0], at=initial["at"] - hours*3600))
+                writer.execute("UPDATE characters SET state=?", (raw,))
+                writer.commit()
+                writer.execute("BEGIN IMMEDIATE")
+                self.assertEqual(self.call("public-state"), {"ok": True, "state": expected})
+                writer.rollback()
+                self.assertEqual(self.rows("SELECT state FROM characters"), [(raw,)])
+        self.assertEqual(self.rows("SELECT id,status FROM turns"), [(private["turn"], "pending")])
+        self.call("commit", turn=private["turn"], reply="私聊回复")
+        disabled = self.prepare("已暂停", emotion=False)
+        self.assertEqual(self.call("public-state"), {"ok": True})
+        self.call("abort", turn=disabled["turn"])
+
+    def test_author_guidance_date_and_private_backlog(self):
+        hidden = self.prepare("未授权的旧消息", policy="review")
+        commit = self.call("commit", turn=hidden["turn"], reply="上次的私密回答")
+        self.assertEqual(commit["assessment"], dict(appraisal="missing", attuned=False, replayed=False))
+        self.assertNotIn("pending_analysis", json.dumps(commit))
+        zone = timezone(timedelta(hours=8))
+        before = datetime.now(zone).date().isoformat()
+        turn = self.prepare("你好")
+        self.assertIn(turn["context"]["current_date"], (before, datetime.now(zone).date().isoformat()))
+        self.assertIn("Never store an assistant's invention", turn["guidance"])
+        self.assertIn("conversational language", turn["guidance"])
+        self.assertNotIn("guidance", turn["context"])
+        for field in ("未授权", "私密回答", "pending_analysis", hidden["turn"]):
+            self.assertNotIn(field, json.dumps(turn, ensure_ascii=False))
+        # A host without a system zone database must still work with UTC-only
+        # portable builds. If present, the SDK must use the journal's zone.
+        sdk_zone = json.loads(self.rows("SELECT spec FROM characters")[0][0])["timezone"]
+        import zoneinfo
+        try:
+            zoneinfo.ZoneInfo("Asia/Shanghai")
+        except zoneinfo.ZoneInfoNotFoundError:
+            self.assertIn(sdk_zone, ("UTC", "Asia/Shanghai"))
+        else:
+            self.assertEqual(sdk_zone, "Asia/Shanghai")
+
+    def test_assessment_is_per_turn_not_a_default_mood(self):
+        prompt = "累"
+        turn = self.prepare(prompt)
+        args = dict(turn=turn["turn"], reply="我听着。", attunement=dict(intent="listen",
+            user_cue="一起去过冰岛", source_quote=prompt, uncertainty="陌生的猜测"),
+            appraisal=dict(source_quote=prompt, emotion="tender", intensity=1))
+        response = self.call("commit", **args)
+        self.assertEqual(response["assessment"], dict(attuned=True, appraisal="applied", replayed=False))
+        self.assertEqual(response["mood"], "tender")
+        replay = self.call("commit", **args)
+        self.assertTrue(replay["assessment"]["replayed"])
+        self.assertNotIn("mood", replay)
+        self.assertEqual(self.rows("SELECT count(*) FROM emotion_transitions"), [(1,)])
+        next_turn = self.prepare("嗯")
+        self.assertEqual(next_turn["context"]["recent_attunement"], [dict(intent="listen", user_cue=prompt)])
+        self.assertNotIn("冰岛", json.dumps(next_turn, ensure_ascii=False))
+        self.assertNotIn("猜测", json.dumps(next_turn, ensure_ascii=False))
+        neutral = self.call("commit", turn=next_turn["turn"], reply="嗯。", appraisal=dict(source_quote="嗯"))
+        self.assertEqual(neutral["assessment"], dict(attuned=False, appraisal="neutral", replayed=False))
+        self.assertFalse({"mood", "axes"} & neutral.keys())
+        move = self.prepare("放心")
+        axis = self.call("commit", turn=move["turn"], reply="好", appraisal=dict(source_quote="放心", trust=1))
+        self.assertEqual(axis["assessment"]["appraisal"], "applied")
+        self.assertIn("axes", axis)
+        self.assertNotIn("mood", axis)
+        disabled = self.prepare("你好", emotion=False)
+        receipt = self.call("commit", turn=disabled["turn"], reply="你好")
+        self.assertEqual(receipt["assessment"], dict(attuned=False, appraisal="disabled", replayed=False))
+        self.assertFalse({"mood", "axes"} & receipt.keys())
 
     def test_manual_sync_and_revisions(self):
         note = dict(id=uid(), text="我喜欢红茶", kind="preference")

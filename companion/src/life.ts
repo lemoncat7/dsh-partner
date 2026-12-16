@@ -64,6 +64,10 @@ function nextBoundary(life: Life, now: number): number {
   }
 }
 
+export function whenAwake(life:Life|undefined,at:number) {
+  return life && resting(life,at) ? nextBoundary(life,at) : at
+}
+
 function validItems(life: Life, notes: Note[], now: number) {
   return life.items.flatMap(item => {
     const note = notes.find(n => n.id === item.id)
@@ -92,7 +96,7 @@ export function nextLetter(life:Life, notes:Note[], now:number) {
     const {letter}=item
     if (!letter || !['queued','writing','later'].includes(letter.state)) continue
     const due=Math.max(item.at,now)
-    const at=letter.state==='writing'?0:resting(life,due)?nextBoundary(life,due):due
+    const at=letter.state==='writing'?0:whenAwake(life,due)
     if (!first || at<first.at) first={at,letter,text:note.text}
   }
   return first

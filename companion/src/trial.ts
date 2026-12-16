@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { channelReply } from './channel-reply.js'
+import { resolveCall } from './channel-follow.js'
 import { httpError } from './http.js'
 import { identityFields } from './identity.js'
 import { groupCheck } from './memory.js'
@@ -7,7 +8,7 @@ import type { Entry } from './shared-state.js'
 
 // The tester has no roster, credentials, channel, session or engine handle.
 // It can only make a single, tool-free call against the host's default model.
-export function createTrial(ctx:Context) {
+export function createTrial(ctx:Context,guidance?:()=>Promise<string>) {
   let busy=false
   return async (request:Record<string,unknown>, signal:AbortSignal)=>{
     signal.throwIfAborted()
@@ -29,7 +30,11 @@ export function createTrial(ctx:Context) {
     const deadline=AbortSignal.any([signal,AbortSignal.timeout(60_000)])
     busy=true
     try {
-      const reply=await channelReply(ctx,{...input,audience},deadline)
+      const brainGuidance=audience==='group' && guidance?await guidance():''
+      const named=audience==='group' && resolveCall(input.prompt,[entry],e=>
+        identity.wakeAliases?{name:e.name,wakeAliases:identity.wakeAliases}:e)
+      const reply=await channelReply(ctx,{...input,audience,...(brainGuidance&&{brainGuidance}),
+        ...(named && {group:{trigger:'name' as const}})},deadline)
       deadline.throwIfAborted()
       return {reply}
     } catch {

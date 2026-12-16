@@ -1,4 +1,4 @@
-import { apiPath, type RecentTurn, type Snapshot } from './shared-state.js'
+import { apiPath, type JournalPage, type RecentTurn, type Snapshot } from './shared-state.js'
 
 export const clientId = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) =>
   b.toString(16).padStart(2, '0')
@@ -27,12 +27,12 @@ export async function readState(signal: AbortSignal): Promise<Snapshot> {
 export async function readMind(id: string, signal: AbortSignal, brief=false): Promise<Record<string, unknown>> {
   return (await request('mind/' + encodeURIComponent(id) + (brief?'?brief=1':''), { signal })).json()
 }
-export async function readRecent(id: string, signal: AbortSignal): Promise<{ turns: RecentTurn[] }> {
-  return (await request('recent/' + encodeURIComponent(id), { signal })).json()
+export async function readSession(id: string, signal: AbortSignal): Promise<{ turns: RecentTurn[] }> {
+  return (await request('session/' + encodeURIComponent(id), { signal })).json()
 }
-export async function readHistory(id: string, before: number | undefined, signal: AbortSignal): Promise<{ turns: RecentTurn[]; before?: number }> {
+export async function readHistory(kind: 'recent'|'history', id: string, before: number | undefined, signal: AbortSignal): Promise<JournalPage> {
   const cursor = before === undefined ? '' : '?before=' + encodeURIComponent(String(before))
-  return (await request('history/' + encodeURIComponent(id) + cursor, { signal })).json()
+  return (await request(kind+'/' + encodeURIComponent(id) + cursor, { signal })).json()
 }
 export async function writeState(
   action: string,
@@ -53,6 +53,9 @@ export async function writeState(
 }
 export async function uploadedPortrait(id: string, signal: AbortSignal): Promise<Blob> {
   return (await request('images/' + encodeURIComponent(id), { signal })).blob()
+}
+export async function readOwnerPhoto(id: string, signal: AbortSignal): Promise<Blob> {
+  return (await request('owner-photo/' + encodeURIComponent(id), { signal })).blob()
 }
 export async function encodeImage(image: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

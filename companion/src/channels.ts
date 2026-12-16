@@ -1,3 +1,6 @@
+import type { AttentionRuntime } from './attention-runtime.js'
+import { signature } from './attention-profile.js'
+import { groupCharacter } from './group-character.js'
 import { restorePrivatePair } from './private-recovery.js'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
@@ -6,15 +9,15 @@ import { WeixinApi, WEIXIN_DEFAULT_BASE_URL } from '../../src/channels/weixin/ap
 import { httpError } from './http.js'
 import { adapters, ChannelRuntime, QQGroupHistory } from './channel-runtime.js'
 import { QQFollowups } from './channel-follow.js'
+import { qqRules, qqCatalog, updateQQRules, lastRoute } from './qq-policy.js'
 import { legacyOccupancy } from './legacy-import.js'
-import type { ChannelConfig, Platform, QQFeed, PrivateFeed, NativeDirect, NativeGroup } from './channel-types.js'
+import type { ChannelConfig, Platform, QQFeed, PrivateFeed, NativeDirect, NativeGroup, QQGroupRecovery } from './channel-types.js'
 import type { Connection } from './channel-store.js'
 import type { AccountJournal } from './journal.js'
 import { partnerId, type Roster } from './roster.js'
 
 type Fields=Record<string, unknown>
 const platforms=['qq','matrix','mattermost','wechat']
-const groupOptions=['relayGroups','followGroups','respondGroups','attentionGroups','communityGroups'] as const
 function identifier(value:unknown):value is string {
   return typeof value==='string' && value.length>0 && value.length<=512 && !/[\s\x00-\x1f\x7f]/u.test(value)
 }
@@ -30,41 +33,13 @@ function endpoint(value:unknown,platform:Platform) {
   }
   throw httpError(400,'请检查渠道服务地址，凭据需单独填写。')
 }
-function configure(channel:Platform,body:Fields,accountId=''):ChannelConfig {
+function configure(channel:Platform,body:Fields,prior?:Connection):ChannelConfig {
+  const accountId=prior?.accountId??''
   if (channel==='wechat') throw httpError(400,'微信需要扫码登录。')
   const baseUrl=endpoint(body.baseUrl,channel)
-  const {senderId,targetId,groups,allowDirect}=body
+  const {senderId,targetId}=body
   if (!identifier(senderId)) throw httpError(400,'请填写本人发言账号。')
-  if (channel==='qq') {
-    const valid=(v:unknown)=>typeof v==='string' && /^[1-9]\d{4,15}$/.test(v) && Number.isSafeInteger(Number(v))
-    if (!valid(senderId) || typeof allowDirect!=='boolean' || !Array.isArray(groups) || groups.length>100 ||
-        !groups.every(valid) || (!allowDirect && (!groups.length || body.groupReplies===false))) throw httpError(400,'请核对本人 QQ 号、私聊开关和群号，最多选择 100 个群。')
-    const config:ChannelConfig={channel,baseUrl,senderId,allowDirect,groups:[...new Set(groups)],targetId:'',accountId}
-    if (body.groupReplies!==undefined) {
-      if (typeof body.groupReplies!=='boolean') throw httpError(400,'请核对群聊回复开关。')
-      config.groupReplies=body.groupReplies
-    }
-    if (body.mentionSender!==undefined) {
-      if (typeof body.mentionSender!=='boolean') throw httpError(400,'请核对群聊回复时的 @ 设置。')
-      config.mentionSender=body.mentionSender
-    }
-    if (body.mirrorDirect!==undefined && typeof body.mirrorDirect!=='boolean')
-      throw httpError(400,'请核对私聊记录设置。')
-    if (body.mirrorDirect) {
-      if (!allowDirect) throw httpError(400,'请先开启本人私聊。')
-      config.mirrorDirect=true
-    }
-    for (const key of groupOptions) {
-      const ids=body[key]
-      if (ids===undefined) continue
-      if (!Array.isArray(ids) || ids.length>100 || ids.some(g=>!config.groups.includes(g)))
-        throw httpError(400,'仅能在指定的 QQ 群内启用群聊选项。')
-      if (ids.length) config[key]=[...new Set<string>(ids)]
-    }
-    if(config.communityGroups?.some(g=>!config.attentionGroups?.includes(g)))
-      throw httpError(400,'请为全群参与选择对应群聊的上下文模式。')
-    return config
-  }
+  if (channel==='qq') return qqRules(body,baseUrl,accountId,prior)
   if (!identifier(targetId)) throw httpError(400,'请填写双人会话 ID。')
   return {channel,baseUrl,senderId,targetId,groups:[],allowDirect:true,accountId}
 }
@@ -92,7 +67,8 @@ export class Channels {
 
   constructor(private readonly ctx:Context,private readonly store:Roster,private readonly services=adapters,
     private readonly workspace?:string,feed?:QQFeed,private readonly directFeed?:PrivateFeed,
-    private readonly journal?:AccountJournal,private readonly native?:NativeDirect,private readonly nativeGroup?:NativeGroup) {
+    private readonly journal?:AccountJournal,private readonly native?:NativeDirect,private readonly nativeGroup?:NativeGroup,
+    private readonly recovery?:QQGroupRecovery,private readonly attention?:AttentionRuntime) {
     this.groups=new QQGroupHistory(this.live,feed)
   }
   recentGroup(senderId:string,groupId:string) {
@@ -122,12 +98,13 @@ export class Channels {
     this.lifetime.abort()
     for (const live of this.live.values()) live.stop()
     this.live.clear()
+    this.attention?.close()
     this.login.clear()
   }
   private launch(c:Connection,check:ReturnType<typeof legacyOccupancy>) {
     const key=keyFor(c.partner,c.channel)
     this.live.get(key)?.stop()
-    const runtime=new ChannelRuntime(this.ctx,this.store,c,this.services,this.live,this.followups,this.groups,this.directFeed,this.journal,this.native,this.nativeGroup)
+    const runtime=new ChannelRuntime(this.ctx,this.store,c,this.services,this.live,this.followups,this.groups,this.directFeed,this.journal,this.native,this.nativeGroup,this.workspace,this.recovery,this.attention)
     this.live.set(key,runtime)
     void check.then(async occupied=>{
       if (this.lifetime.signal.aborted || this.live.get(key)!==runtime) return
@@ -146,12 +123,27 @@ export class Channels {
       }
     },()=>Object.assign(runtime.state,{status:'error',message:'无法核对旧「伙伴」连接，已暂停接收，请检查后重新启用。'}))
   }
+  // Pin a turn to one existing live socket and one saved revision. No
+  // credential read, login attempt or additional connection on tool discovery.
+  snowluma(partner:string) {
+    const key=keyFor(partner,'qq'), runtime=this.live.get(key)
+    if (!runtime || runtime.state.status!=='running' || !this.workspace) return
+    const config=this.store.channels.list(partner).find(c=>c.channel==='qq')
+    if (!config?.enabled || !config.autonomousActions || !config.enabledActions?.length) return
+    const leased=runtime.qqLease()
+    if (!leased()) return
+    return {config,workspace:this.workspace,store:this.store.channels,
+      current:()=>!this.lifetime.signal.aborted && this.live.get(key)===runtime && leased() && !this.removing.has(partner),
+      call:runtime.qqCall.bind(runtime,config.version)}
+  }
+  private topics(id:string) {return groupCharacter(this.store.channelProfile(id).identity).interests}
   private view(id:string) {
     const channels=this.store.channels.list(id).map(({partner,key,...row})=>{
       const runtime=this.live.get(keyFor(id,row.channel))
       return {...row,...(runtime?.state??{status:'stopped',message:''})}
     })
-    return {channels,available:this.available,linked:!!this.store.linkedSession(id)}
+    return {channels,qqCatalog,available:this.available,linked:!!this.store.linkedSession(id),
+      ...(this.attention && {attention:{...this.attention.status(id),trained:this.store.attention.status(id,this.topics(id))}})}
   }
   private async remove(c:Connection) {
     const key=keyFor(c.partner,c.channel)
@@ -166,7 +158,7 @@ export class Channels {
   private disable(c:Connection) {
     const key=keyFor(c.partner,c.channel)
     const {shareDirect,nativeDirect,...rest}=c
-    this.store.channels.save({...rest,enabled:false,version:c.version+1})
+    this.store.channels.save({...rest,...lastRoute(c),enabled:false,version:c.version+1})
     this.live.get(key)?.stop()
     this.live.delete(key)
   }
@@ -191,6 +183,7 @@ export class Channels {
       }
       try {
         const result=await operation()
+        this.attention?.forget?.(id)
         this.login.delete(id)
         await Promise.all(saved.map(c=>this.cleanup(c)))
         return result
@@ -215,6 +208,56 @@ export class Channels {
     const channel=body.channel as Platform
     if (!platforms.includes(channel)) throw httpError(400,'未知的消息渠道。')
     const signal=AbortSignal.any([peer,this.lifetime.signal,AbortSignal.timeout(24000)])
+    if(body.op==='download-attention' || body.op==='train-attention' || body.op==='reset-attention') {
+      if(!this.attention || channel!=='qq' || Object.keys(body).some(k=>!['id','op','version','channel'].includes(k)))
+        throw httpError(400,'请选择 QQ 群聊的本地模型。')
+      const current=()=>this.store.channels.list(id).find(c=>c.channel==='qq')?.version??0
+      if(this.removing.has(id) || current()!==body.version)throw httpError(409,'请先核对已保存的 QQ 连接。')
+      const topics=this.topics(id)
+      if(body.op==='reset-attention') {
+        if(this.attention.status(id).busy)throw httpError(409,'请等待本地模型任务完成。')
+        this.store.attention.reset(id)
+        this.attention.forget(id)
+      } else this.attention.maintain(id,body.op==='train-attention'?'train':'download',topics,fit=>{
+        this.lifetime.signal.throwIfAborted()
+        if(this.removing.has(id) || current()!==body.version || signature(this.topics(id))!==signature(topics))
+          throw Error('Role changed while training')
+        this.store.attention.save(id,topics,fit)
+      })
+      return this.view(id)
+    }
+    if (body.op==='qq-history' || body.op==='retry-attention') {
+      if (channel!=='qq' || Object.keys(body).some(k=>!['id','op','version','channel'].includes(k)))
+        throw httpError(400,'请选择当前 QQ 连接。')
+      const prior=this.store.channels.list(id).find(c=>c.channel==='qq')
+      if (!prior || prior.version!==body.version) throw httpError(409,'请先核对已保存的 QQ 连接。')
+      if(body.op==='retry-attention') {
+        if(!this.attention || !prior.enabled || prior.groupReplies===false || !prior.attentionGroups?.length ||
+            this.live.get(keyFor(id,'qq'))?.state.status!=='running')
+          throw httpError(409,'请先连接 QQ 并启用群聊上下文。')
+        this.attention.retry()
+        return this.view(id)
+      }
+      return {items:this.store.channels.qqHistory(prior)}
+    }
+    if (body.op==='groups' || body.op==='voices' || body.op==='sticker-count') {
+      const voices=body.op==='voices'
+      const group=voices && typeof body.groupId==='string'?body.groupId:undefined
+      // Do not hold the settings lock while looking up display names. The
+      // user can still stop the connection or revoke access during a read.
+      if (channel!=='qq' || typeof body.version!=='number' ||
+          (voices && !group) || Object.keys(body).some(key=>!['id','op','version','channel'].includes(key) && !(voices && key==='groupId')))
+        throw httpError(400,'请从已启用的 QQ 连接选择群聊。')
+      const key=keyFor(id,channel)
+      const runtime=this.live.get(key)
+      const directory=await runtime?.directory(body.version,signal,body.op,group).catch(()=>{
+        if(body.op==='sticker-count')throw httpError(503,'无法读取收藏表情，请核对 QQ 连接和收藏表情权限。')
+        throw httpError(503,voices?'无法读取音色，请确认来源群及 QQ 语音支持。':'无法读取群列表，请核对 QQ 登录状态，或手动填写群号。')
+      })
+      if (!directory || this.live.get(key)!==runtime)
+        throw httpError(409,'QQ 尚未连接或设置已更改，请刷新状态后再试。')
+      return directory
+    }
     return this.lock(id,async()=>{
       const prior=this.store.channels.list(id).find(c=>c.channel===channel)
       if (body.version!==(prior?.version??0)) throw httpError(409,'连接已在别处更改，请刷新后重试。')
@@ -245,14 +288,14 @@ export class Channels {
         if (!!prior[flag]!==enabled) {
           // A channel has one private route. Returning to text-only mode
           // never restores an earlier grant to share recent excerpts.
-          const {shareDirect,nativeDirect,...rest}=prior
+          const {shareDirect,nativeDirect,lastDirectMode,...rest}=prior
           const next:Connection={...rest,...(enabled && {[flag]:true}),version:prior.version+1}
           this.store.channels.save(next)
           runtime?.updateSharing(next)
         }
       } else if (op==='remove' && prior) await this.remove(prior)
       else {
-        if (!this.available) throw httpError(503,'宿主缺少凭据库或默认模型服务。')
+        if (!this.available && !(op==='policy' && prior && !prior.enabled && channel==='qq')) throw httpError(503,'宿主缺少凭据库或默认模型服务。')
         const verified=async (c:Connection)=>{
           const occupied=await legacyOccupancy(this.workspace,signal)
           signal.throwIfAborted()
@@ -260,29 +303,25 @@ export class Channels {
           if (conflict) throw httpError(409,conflict)
           return occupied
         }
-        if (op==='policy' && prior?.enabled && channel==='qq') {
-          // An online edit replaces only reply rules. Never accept a new
-          // account, transport, token or private continuity grant here.
-          if (Object.keys(body).some(k=>!['id','op','channel','version','groups','allowDirect',
-              'mirrorDirect','mentionSender','groupReplies',...groupOptions].includes(k)) ||
-              groupOptions.some(k=>!Array.isArray(body[k])) || (!prior.nativeDirect && typeof body.mirrorDirect!=='boolean'))
-            throw httpError(400,'请只提交完整的 QQ 回复设置。')
-          const config=configure('qq',{...body,baseUrl:prior.baseUrl,senderId:prior.senderId,
-            mirrorDirect:prior.nativeDirect ? body.allowDirect===true && !!prior.mirrorDirect : body.mirrorDirect,
-            groupReplies:body.groupReplies===undefined?prior.groupReplies:body.groupReplies,
-            mentionSender:body.mentionSender===undefined?prior.mentionSender:body.mentionSender},prior.accountId)
-          if (config.mirrorDirect && !prior.mirrorDirect && (!this.directFeed || !this.store.linkedSession(id)))
+        if (op==='policy' && prior && channel==='qq') {
+          const next=updateQQRules(prior,body)
+          if (next.mirrorDirect && !prior.mirrorDirect && (!this.directFeed || !this.store.linkedSession(id)))
             throw httpError(409,'请先在同伴里打开这位伙伴的主会话。')
+          // Saving a stopped connection never opens its socket, reads a grant
+          // or starts the listener. Membership is rechecked on activation.
+          if (!prior.enabled) {
+            signal.throwIfAborted()
+            this.store.channels.save(next)
+            return this.view(id)
+          }
           const checked=await verified(prior)
-          const added=config.groupReplies===false?[]:config.groups.filter(group=>prior.groupReplies===false || !prior.groups.includes(group))
-          const newFriend=config.allowDirect && !prior.allowDirect
+          const added=next.groupReplies===false?[]:next.groups.filter(group=>prior.groupReplies===false || !prior.groups.includes(group))
+          const newFriend=next.allowDirect && !prior.allowDirect
           if (added.length || newFriend) {
-            await this.probe({...config,groups:added,allowDirect:newFriend},await this.token(prior),signal)
+            await this.probe({channel,accountId:prior.accountId,senderId:prior.senderId,baseUrl:prior.baseUrl,
+              targetId:'',groups:added,allowDirect:newFriend},await this.token(prior),signal)
           }
           signal.throwIfAborted()
-          const next:Connection={...config,partner:id,key:prior.key,enabled:true,version:prior.version+1,
-            ...(config.allowDirect && prior.shareDirect && {shareDirect:true}),
-            ...(config.allowDirect && prior.nativeDirect && {nativeDirect:true})}
           const runtime=this.live.get(keyFor(id,channel))
           if (!this.store.channels.active(prior)) throw httpError(409,'连接已在别处更改，请刷新后重试。')
           this.store.channels.save(next)
@@ -307,7 +346,7 @@ export class Channels {
         } else if (channel==='wechat' && !prior && (op==='scan' || op==='qr')) {
           return this.scan(id,body,signal)
         } else if (op==='save' || op==='test') {
-          const config=configure(channel,body,prior?.accountId)
+          const config=configure(channel,body,prior)
           if (config.mirrorDirect && (!this.directFeed || !this.store.linkedSession(id)))
             throw httpError(409,'请先在同伴里打开这位伙伴的主会话。')
           if (typeof body.token!=='string' || body.token.length>8192 || /[\r\n\0]/.test(body.token))
@@ -339,7 +378,9 @@ export class Channels {
   }
   private async save(id:string,config:ChannelConfig,token:string,prior?:Connection) {
     const vault=this.vault!
-    const next:Connection={...config,partner:id,enabled:false,key:prior?.key??'link-'+randomUUID(),
+    const next:Connection={...config,partner:id,enabled:false,
+      ...(prior && prior.senderId===config.senderId && prior.baseUrl===config.baseUrl && lastRoute(prior)),
+      key:prior?.key??'link-'+randomUUID(),
       version:Math.max(Date.now(),(prior?.version??0)+1)}
     const key=secretKey(next)
     const previous=await vault.readRecord(key)

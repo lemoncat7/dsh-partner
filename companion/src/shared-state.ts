@@ -23,6 +23,16 @@ export interface Entry {
   reviewLevel?: number
 }
 export type Preferences = Record<string, unknown>
+export interface JournalTurn {
+  seq: number
+  at: number
+  source: 'direct' | 'group' | 'main'
+  channel?: import('./channel-types.js').Platform
+  prompt: string
+  reply: string
+  noteIds?: string[]
+}
+export type JournalPage = { available: boolean; turns: JournalTurn[]; before?: number }
 export interface RecentTurn {
   channel?: import('./channel-types.js').Platform
   seq: number

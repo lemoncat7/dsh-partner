@@ -186,3 +186,16 @@ test('an SDK relationship receipt updates all four axes once, without changing a
   assert.strictEqual(withEngineAxes(received,raw,start+200),received)
   assert.strictEqual(withEngineAxes(received,{...raw,tension:0.5},start),received)
 })
+
+test('a zero-intensity SDK axis update keeps manual mood and its original decay clock', () => {
+  const prior=setMood(base,'playful',start)
+  const axes={warmth:0.3,trust:0.1,familiarity:0.1,tension:0.1}
+  const updated=withEngineAxes(prior,axes,start+23*hour)
+  assert.match(view(updated).reason,/手动/)
+  assert.equal(view(updated).mood,'playful')
+  assert.equal(view(updated,hour).mood,'calm')
+  assert.equal(view(updated).tension,10)
+  const next=setMood(updated,'curious',start+day)
+  assert.equal(view(next,hour).mood,'curious')
+  assert.equal(view(next,day).mood,'calm')
+})

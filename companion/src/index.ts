@@ -4,11 +4,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { WebServer } from './http.js'
 import { AnimaRuntime } from './anima-runtime.js'
+import { registerWork } from './turn-work.js'
 import { registerIdentity } from './identity.js'
 import { registerRooms } from './room-runtime.js'
 import { registerCare } from './care-runtime.js'
 import { localPortraits } from './portrait-library.js'
 import { Roster } from './roster.js'
+import { AttentionRuntime } from './attention-runtime.js'
 import { registerRoster } from './roster-api.js'
 
 export const name = 'dsh-companions'
@@ -42,27 +44,34 @@ export function apply(ctx: Context, config: Config): void {
       const store = new Roster(statePath)
       const engineRoot = config.animaRoot || (basename(workspacePath)==='dsh-companions' ? resolve(workspacePath,'../companions-anima') : undefined)
       const engine = engineRoot ? await AnimaRuntime.load(resolve(engineRoot),store.database) : undefined
+      let detachWork: (() => void) | undefined
       let detachIdentity: (() => void) | undefined
       let detachRooms: (() => void) | undefined
+      let detachRoster: ReturnType<typeof registerRoster> | undefined
       let detachCare: (() => void) | undefined
       try {
+        detachRoster = registerRoster(scoped, scoped.get('webServer') as WebServer, store, registered, portraits, engine,
+          new AttentionRuntime(basename(workspacePath)==='dsh-companions' ? resolve(workspacePath,'../companions-attention') : resolve(dirname(statePath),'attention')))
+        detachWork = registerWork(scoped, registered.id, store, detachRoster.channels)
         detachIdentity = registerIdentity(scoped, registered, store, engine)
-        detachRooms = registerRooms(scoped,registered,sid=>store.rooms.resolve(sid))
+        detachRooms = registerRooms(scoped,registered,sid=>store.rooms.resolve(sid),store.publicGuidance)
         detachCare = registerCare(scoped,store)
-        const detachRoster = registerRoster(scoped, scoped.get('webServer') as WebServer, store, registered, portraits, engine)
         return () => {
           detachCare?.()
           detachRooms?.()
           detachIdentity?.()
+          detachWork?.()
           engine?.close()
-          detachRoster()
+          detachRoster?.()
         }
       } catch (error) {
         detachCare?.()
         detachRooms?.()
         detachIdentity?.()
+        detachWork?.()
         engine?.close()
-        store.close()
+        if (detachRoster) detachRoster()
+        else store.close()
         throw error
       }
     })

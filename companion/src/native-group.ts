@@ -3,11 +3,31 @@ import type { GenerateOptions, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { NativeGroup } from './channel-types.js'
 import type { GroupLinks } from './group-links.js'
-import { channelPrompt, channelReply } from './channel-reply.js'
+import { channelPrompt, channelReply, publicPersona } from './channel-reply.js'
+import { stickerStream } from './qq-expression.js'
 import { groupCheck } from './memory.js'
 import { runNativeTurn } from './native-direct.js'
 
 type Job=Parameters<NativeGroup>[0]
+
+// Only the display alias and the verified trigger belong in the transcript
+// heading. A model deciding to join the conversation is not a QQ mention.
+function groupHeading({origin,input}:Job,name:string,repeat:boolean) {
+  const author=origin.member?'群友':'我'
+  const trigger=input.group?.trigger ?? input.attention?.trigger ??
+    (input.previous?'relay':input.follow?'follow':input.attention?.addressed===false?'ambient':'mention')
+  switch (trigger) {
+    case 'check-name':return author+'发言 · '+name+'回应'
+    case 'ambient':return author+'发言 · '+name+'主动接话'
+    case 'ordinary':return author+'发言 · '+name+'回应'
+    case 'name':return author+'点名了'+name
+    case 'reply':return author+'引用了'+name+'的消息'
+    case 'continuation':
+    case 'follow':return author+'和'+name+'继续聊'
+    case 'relay':return name+'接力回应'
+    case 'mention':return repeat?'继续回应 · @'+name:author+' → @'+name
+  }
+}
 
 // A community member, relay or autonomous reply has no authority to
 // execute actions. Validate the entire public response before yielding it
@@ -35,9 +55,10 @@ function ownerReply(llm:LlmRuntime,job:Job,options:GenerateOptions,signal:AbortS
     if(message.role!=='user'||!message.source||'principal' in message.source)return false
     return ['skill-invocation','skill-catalog','time-context','latest-reminder','agent-instructions'].includes(message.source.kind)
   })
-  return llm.stream({...settings,signal,
+  const stream=llm.stream({...settings,signal,
     system:[options.system,projection.system].filter(Boolean).join('\n'),
     messages:[...messages.filter(m=>m.role==='system'),...projection.messages,...current]})
+  return job.input.stickers?stickerStream(stream,job.input.stickers):stream
 }
 
 export async function nativeGroupTurn(ctx:Context,links:GroupLinks,session:SessionId,job:Job,
@@ -53,10 +74,13 @@ export async function nativeGroupTurn(ctx:Context,links:GroupLinks,session:Sessi
   guard()
   const actor=links.resolve(session)?.members.find(m=>m.id===origin.partner)
   if(!actor || input.audience!=='group' || input.prompt!==origin.prompt)throw Error('群聊成员已变更')
-  const author=origin.member?'群友':'我'
-  const text=repeat?'继续回应 · @'+actor.name:author+' → @'+actor.name+'\n'+origin.prompt
+  const heading=groupHeading(job,actor.name,repeat)
+  const text=repeat?heading:heading+'\n'+origin.prompt
   let routed=false
   const turn=await runNativeTurn(ctx,session,{signal,guard,digest,status,text,channel:'qq-group',
+    ...(!repeat && !origin.member && !input.previous && !job.prepared && {
+      partner:origin.partner,publicPersona:publicPersona(input),
+    }),
     bind(match){
       if(links.incoming.has(session))throw Error('群会话正在处理其他消息')
       links.incoming.set(session,(llm,options)=>{
@@ -77,6 +101,10 @@ export async function nativeGroupTurn(ctx:Context,links:GroupLinks,session:Sessi
       return ()=>{links.incoming.delete(session)}
     },
   })
+  if (turn.files?.length) {
+    turn.reply='附件请在 DSH 群会话中查看。'
+    delete turn.files
+  }
   if(!routed || !groupCheck(input.identity)(turn.reply))throw Error('本轮未获得可公开的群回复')
   if(turn.reply.length>2000)turn.reply=turn.reply.slice(0,1999).replace(/[\uD800-\uDBFF]$/u,'')+'…'
   return turn

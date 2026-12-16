@@ -111,3 +111,47 @@ test('an unbound WeChat client or host without a native handler cannot grant dir
   await assert.rejects(wechat.call('native',{nativeDirect:true}),{status:409})
   await assert.rejects(matrix.call('native',{nativeDirect:true}),{status:503})
 })
+
+test('QQ offline drafts keep voice, faces and route preference, without granting access or launching a socket',async t=>{
+  const {call,start,read,launches}=fixture(t,'qq',{mirror:true})
+  await start()
+  await call('native',{nativeDirect:true})
+  const off=await call('disable')
+  assert.equal(off.lastDirectMode,'native')
+  const choices={facesEnabled:true,replyVoiceEnabled:true,replyVoiceGroupId:'331122',voiceCharacter:'id-1'}
+  const rules={...policy,offline:true,mirrorDirect:true}
+  await assert.rejects(call('policy',{...policy,mirrorDirect:true}),{status:400})
+  for (const mismatch of [{accountId:'123456'},{nativeDirect:true},{voiceCharacter:'x <y>'},{replyVoiceEnabled:'1'},
+    {replyVoiceGroupId:'123456'},{allGroups:['331122']},{allGroups:['111111']}]) {
+    await assert.rejects(call('policy',{...rules,...mismatch}),{status:400})
+  }
+  assert.equal(read().version,off.version)
+  const draft=await call('policy',{...rules,...choices})
+  assert.equal(draft.enabled,false)
+  assert.equal(draft.nativeDirect,undefined)
+  assert.equal(draft.lastDirectMode,'native')
+  await assert.rejects(call('policy',{...rules,version:off.version}),{status:409})
+  await assert.rejects(call('voices',{groupId:'331122'}),{status:409})
+  const retained=await call('policy',{...rules,mentionSender:true})
+  for(const key in choices)assert.equal(retained[key],choices[key])
+  assert.equal(launches(),1)
+  const online=await call('enable')
+  assert.equal(online.lastDirectMode,'native')
+  assert.equal(online.nativeDirect,undefined)
+  assert.equal(online.shareDirect,undefined)
+  await assert.rejects(call('policy',rules),{status:400})
+  const cleared=await call('policy',{...policy,mirrorDirect:true,replyVoiceGroupId:'',voiceCharacter:'',facesEnabled:false})
+  assert.equal(cleared.replyVoiceGroupId,undefined)
+  assert.equal(cleared.voiceCharacter,undefined)
+  assert.equal(cleared.facesEnabled,false)
+})
+
+test('stopping a QQ private continuity grant leaves a reminder only',async t=>{
+  const {call,start}=fixture(t,'qq')
+  await start()
+  await call('share',{shareDirect:true})
+  const off=await call('disable')
+  assert.equal(off.lastDirectMode,'share')
+  assert.equal(off.shareDirect,undefined)
+  assert.equal((await call('enable')).shareDirect,undefined)
+})

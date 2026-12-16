@@ -77,6 +77,17 @@ test('group previews expose only public settings, even when the public persona i
   }
 })
 
+test('group trials recognize a wake alias without injecting the list or a relationship',async()=>{
+  const {run,requests}=fixture()
+  const data=draft('group')
+  data.identity.wakeAliases=['弟弟','小舟']
+  await run({...data,prompt:'弟弟，在吗？'})
+  assert.match(requests[0].system,/名字或外号/)
+  assert.doesNotMatch(JSON.stringify(requests[0]),/小舟|小贝壳|童年玩伴/)
+  await run({...data,prompt:'我弟弟也在。'})
+  assert.doesNotMatch(requests[1].system,/名字或外号/)
+})
+
 test('private names, relationships and contacts are blocked both before and after a group trial', async () => {
   for (const unsafe of ['小 贝 壳，来玩吧', '你是童年玩伴', '我的手机号是 12345678901']) {
     const { run, requests } = fixture((_, n) => n === 1 ? [text(unsafe), finish] : ok())
@@ -163,4 +174,15 @@ test('a stalled provider cannot lock all later trials past the 60 second deadlin
     assert.notEqual(settled, 'still waiting')
     assert.deepEqual(await run(draft()), { reply: '来吧！' })
   } finally { stalled.resolve() }
+})
+
+test('one role supplies public character and interests without the private relationship or obsolete group role',async()=>{
+  const {run,requests}=fixture()
+  const data=draft('group')
+  data.identity.roleText='远舟，爱拍星轨，小贝壳的老朋友。说话慢条斯理。'
+  await run(data)
+  assert.match(requests[0].system,/远舟，爱拍星轨。说话慢条斯理/)
+  assert.doesNotMatch(JSON.stringify(requests[0]),/天文爱好者|小贝壳|老朋友|隐私|山顶的秘密基地/)
+  await run({...data,audience:'direct'})
+  assert.match(requests[1].system,/远舟，爱拍星轨，小贝壳的老朋友。说话慢条斯理。/)
 })

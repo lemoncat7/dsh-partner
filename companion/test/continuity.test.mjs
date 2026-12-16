@@ -302,13 +302,14 @@ test('DSH sends one owner turn to Anima Brain, revises a fact and honors the mem
     memoryId: note.id, revision: 1, change: 'superseded',
   }
   await revise({ afterInput: () => step(session, async run => {
-    await assert.rejects(run({ ...correction, revision: 2 }))
+    await assert.rejects(run({ ...correction, revision: 2, intent:undefined, mood:undefined }))
     await assert.rejects(run({ ...correction, fact:'我家的猫叫小白',intent:undefined,mood:undefined }))
     await run(correction)
   }, prompt => {
     const brain = context(prompt)
     assert.ok(brain.axes.warmth > initial.axes.warmth)
     assert.equal(brain.recent_attunement[0].intent, 'listen')
+    assert.equal(brain.recent_attunement[0].user_cue, first)
     const [fact] = brain.current_facts
     assert.deepEqual([fact.id, fact.key, fact.revision, fact.text], [note.id, hint.key, 1, first])
   }) })
@@ -358,6 +359,47 @@ test('DSH sends one owner turn to Anima Brain, revises a fact and honors the mem
   await assert.rejects(access(file), { code: 'ENOENT' })
 })
 
+test('private or paused turns never advertise the Brain reflection tool', {
+  skip: !process.env.DSH_ANIMA_TEST_ROOT && 'Set DSH_ANIMA_TEST_ROOT to an installed runtime',
+}, async t=>{
+  const {create,claim,step,details,change}=await fixture(t,true,process.env.DSH_ANIMA_TEST_ROOT)
+  const session=await create()
+  await claim(session,'今天的话不要记录')({afterInput:()=>step(session)})
+  await change(await details(), {op:'policy',policy:'paused'})
+  await claim(session,'天气不错')({afterInput:()=>step(session)})
+})
+
+test('DSH and Brain accept one-character reactions and questions without adding facts or relationship points', {
+  skip: !process.env.DSH_ANIMA_TEST_ROOT && 'Set DSH_ANIMA_TEST_ROOT to an installed runtime',
+}, async t=>{
+  const {animaRoot,call,create,claim,step,assemble,details}=await fixture(t,true,process.env.DSH_ANIMA_TEST_ROOT)
+  const session=await create()
+  const file=join(animaRoot,'data',(await call('state')).database,id,'brain.sqlite3')
+  for(const [input,mood] of [['累','anxious'],['能陪我吗？','tender']]) {
+    const finish=claim(session,input)
+    const prompt=await assemble(session)
+    assert.match(prompt,/Respond as the configured fictional character/)
+    await finish({afterInput:()=>step(session,run=>run({
+      intent:'listen',quote:input,cue:'编出来的共同经历',mood,intensity:2,trust:2,warmth:2,
+    }))})
+    await t.waitFor(async()=>{
+      const state=await details()
+      assert.equal(state.emotion.mood,mood)
+      assert.equal(state.summary.score,56)
+      assert.deepEqual(state.notes,[])
+    },{interval:25,timeout:6500})
+    const db=new DatabaseSync(file,{readOnly:true})
+    try {
+      const row=db.prepare('SELECT a.data AS intent,p.data AS appraisal FROM turns t '+
+        'JOIN turn_analysis a ON a.turn_id=t.id JOIN turn_appraisals p ON p.turn_id=t.id '+
+        'WHERE t.status=? AND t.user_message=?').get('committed',input)
+      assert.equal(JSON.parse(row.intent).user_cue,input)
+      const reaction=JSON.parse(row.appraisal)
+      assert.deepEqual([reaction.emotion,reaction.intensity,reaction.trust,reaction.warmth],[mood,2,0,0])
+    } finally { db.close() }
+  }
+})
+
 test('first DSH assembly uses only the linked profile, matching lore and approved memories', async t => {
   const { call, create, claim, assemble, query, change, details, mount, db, archivedSessionIds } = await fixture(t)
   const at = Date.now() - 60000
@@ -403,7 +445,9 @@ test('first DSH assembly uses only the linked profile, matching lore and approve
   assert.deepEqual(await details(), paused)
   await call('save', { entry, version: 1, identity: { enabled: false } })
   assert.equal(await query(first, '我信任你'), 'host')
-  assert.deepEqual(await details(), paused)
+  // The activity inspector distinguishes a disabled character from paused
+  // memory. Neither operation detaches the main session or edits its notes.
+  assert.deepEqual(await details(), {...paused,activity:{...paused.activity,rolePaused:true}})
   await call('save', { entry, version: 2, identity: { enabled: true } })
   await mount()
   assert.deepEqual(await details(), paused)
@@ -512,7 +556,7 @@ test('only completed native user turns can change mood or persist new evidence',
   assert.deepEqual(await details(), disabled)
 })
 
-test('timeline recognizes DSH native appends and links only completed owner turns to their evidence', async t => {
+test('current session only shows eligible owner appends, never used as a fallback for Brain', async t => {
   const { ctx, create, claim, details, call, dataVersion } = await fixture(t)
   const session = await create()
   const log = ctx.sessions.get(session)
@@ -529,10 +573,63 @@ test('timeline recognizes DSH native appends and links only completed owner turn
   await claim(session, '跳过中断')({interrupted:true})
   await claim(session, '这次不要保存')()
   const before = dataVersion()
-  const { turns } = await call('history/' + id)
+  const { turns } = await call('session/' + id)
   assert.deepEqual(turns.map(t => [t.prompt,t.reply]), [['我喜欢山茶花。','记下了。']])
-  assert.equal(turns[0].seq, (await details()).notes[0].turnSeq)
+  assert.ok((await details()).notes[0].turnSeq>0)
+  assert.deepEqual(await call('history/'+id),{available:false,turns:[]})
   assert.equal(dataVersion(), before)
+})
+
+test('Brain excerpts and evidence survive archived and replacement main sessions without reading a DSH log', {
+  skip: !process.env.DSH_ANIMA_TEST_ROOT && 'Set DSH_ANIMA_TEST_ROOT to an installed runtime',
+}, async t=>{
+  const {ctx,call,create,claim,query,assemble,step,details,change,mount,dataVersion,archivedSessionIds}=await fixture(t,true,process.env.DSH_ANIMA_TEST_ROOT)
+  const reads=t.mock.fn(()=>assert.fail('memory must not inspect native logs'))
+  const old=await create()
+  const first='我家的猫叫纸团'
+  const finish=claim(old,'帮我记住，'+first+'。')
+  await assemble(old)
+  await finish({afterInput:()=>step(old,run=>run({quote:first,kind:'fact',key:'cat.name',fact:first}))})
+  const history=()=>call('history/'+id)
+  const recent=()=>call('recent/'+id)
+  const waitForCount=n=>t.waitFor(async()=>assert.equal((await history()).turns.length,n),{interval:25,timeout:6000})
+  await waitForCount(1)
+  const note=(await details()).notes[0]
+  const page=await history()
+  assert.equal(page.available,true)
+  assert.deepEqual(page.turns[0].noteIds,[note.id])
+  assert.ok(!JSON.stringify(page).includes(old))
+  archivedSessionIds.push(old)
+  const version=dataVersion()
+  assert.deepEqual(await history(),page)
+  assert.equal((await recent()).turns[0].prompt,page.turns[0].prompt)
+  assert.equal(dataVersion(),version)
+  await mount()
+  assert.deepEqual(await history(),page)
+  const next=(await call('chat',{id})).session
+  assert.notEqual(next,old)
+  // DSH itself needs the persistence service to create sessions, so
+  // intercept all log lookups only after both session fixtures exist.
+  ctx.provide('sessionPersistence',{stat:reads,open:reads})
+  assert.deepEqual(await history(),page)
+  assert.match(await query(next,'猫叫什么？'),/我家的猫叫纸团/)
+  await waitForCount(2)
+  const [fresh,retained]=(await history()).turns
+  assert.notEqual(fresh.seq,retained.seq)
+  assert.deepEqual(retained,page.turns[0])
+  assert.equal(fresh.noteIds,undefined)
+  const paused=await change(await details(),{op:'policy',policy:'paused'})
+  await query(next,'在暂停期间的交流')
+  assert.equal((await recent()).turns.length,2)
+  await change(paused,{op:'policy',policy:'automatic'})
+  await query(next,'这次请不要记录')
+  await waitForCount(2)
+  await change(await details(),{op:'remove',noteId:note.id})
+  assert.deepEqual((await history()).turns,[fresh])
+  await mount()
+  assert.deepEqual((await recent()).turns,[fresh])
+  await call('history/'+id+'?before='+retained.seq,undefined,409)
+  assert.equal(reads.mock.callCount(),0)
 })
 
 test('automatic memory deduplicates turns and keeps pinned facts until a replacement is confirmed', async t => {
@@ -1002,17 +1099,20 @@ test('the same brief persona can use saved context, while disabling memory and m
   assert.doesNotMatch(await peek('我不难过了，走，去打球！'),/伙伴此刻温柔/)
 })
 
-test('a missing engine or failed Python startup leaves native chat and local edits available', {
+test('a failed Python startup preserves chat and manual edits without silently switching automatic learners', {
   skip: !process.env.DSH_ANIMA_TEST_ROOT && 'Set DSH_ANIMA_TEST_ROOT to an installed runtime',
 }, async t => {
-  const {animaRoot,call,create,query,details} = await fixture(t,true,process.env.DSH_ANIMA_TEST_ROOT)
+  const {animaRoot,call,create,query,details,change} = await fixture(t,true,process.env.DSH_ANIMA_TEST_ROOT)
   const session = await create()
   // Remove the fixture link only. Simulate a runtime disappearing after init.
   await rm(join(animaRoot,'python'))
   const prompt = await query(session,'帮我记住，我喜欢青提')
   assert.match(prompt,/收集雨声的旅人/)
   assert.doesNotMatch(prompt,/Anima Brain/)
-  await t.waitFor(async () => assert.equal((await details()).notes[0].text,'我喜欢青提'))
+  const snapshot=await details()
+  assert.deepEqual(snapshot.notes,[])
+  const edited=await change(snapshot,{op:'add',kind:'preference',text:'我喜欢青提'})
+  assert.equal(edited.notes[0].source,'manual')
   assert.equal((await call('engine',{op:'status'})).available,false)
   await call('engine',{op:'check'},503)
   await call('engine',{op:['status']},400)

@@ -97,6 +97,24 @@ test('public projection rechecks grants, natural expiration and member changes w
   store.change('remove',{id:a.id},'')
   assert.deepEqual(view().members,[])
 })
+test('wake aliases are validated against the merged role, normalized once and explicitly clearable',t=>{
+  const {store,manage,start,rooms}=fixture(t)
+  const session=start(manage(group).room)
+  const update=identity=>store.change('save',{entry:a,version:store.channelProfile(a.id).version,identity},'test')
+  for(const value of ['外号',{},['大家'],['all'],['@小星'],['小队长'],['验证码'],['x'.repeat(17)],
+    [4],[''],Array.from({length:9},(_,i)=>String(i))])
+    assert.throws(()=>update({wakeAliases:value}),e=>e.status===400 && /外号/.test(e.message))
+  update({wakeAliases:[' 弟弟 ','Ａki','aki','弟弟']})
+  const current=()=>rooms.resolve(session).members[0]
+  assert.deepEqual(current().wakeAliases,['弟弟','Aki'])
+  assert.throws(()=>update({address:'弟弟'}),/外号/)
+  update({roleText:'爱画漫画'})
+  assert.deepEqual(store.snapshot().preferences[a.id].identity.wakeAliases,['弟弟','Aki'])
+  assert.equal(current().persona,'爱画漫画')
+  update({wakeAliases:[]})
+  assert.equal(current().wakeAliases,undefined)
+  assert.deepEqual(store.snapshot().preferences[a.id].identity.wakeAliases,[])
+})
 test('a native group survives reload and cannot be claimed as a private browser-import session',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'room-reload-'))
   const file=join(dir,'roster.sqlite')

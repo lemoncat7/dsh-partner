@@ -2,15 +2,22 @@ import { addAbortListener } from 'node:events'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import type { NativeDirect } from './channel-types.js'
 import type { Roster } from './roster.js'
+import { TurnFiles } from './turn-files.js'
+import { deliveryText, hasLocalAttachment } from './channel-files.js'
+import { directAttachmentText } from './task-reply.js'
+import { workRoutes, type WorkRoute } from './work-route.js'
 import { hostReminder } from './turn-observer.js'
 
 type Request=Pick<Parameters<NativeDirect>[0],'text'|'signal'|'guard'|'status'> & {
   channel:string
   digest:string
+  partner?:string
+  publicPersona?:string
+  qqStyle?:string
   // The group model projection can only read the matching, admitted input.
   bind?:(match:()=>string|undefined)=>()=>void
 }
@@ -23,6 +30,9 @@ function hostInstruction(event:SessionEvent<'user/message'>) {
   if(hostReminder(event))return true
   const source:{kind:string;form?:string}=event.data.source
   if(event.surfaceOp!=='append' || !source || 'principal' in source || 'rpcId' in source)return false
+  // When resuming a program-mode session the host appends a fresh-runtime
+  // reminder after the owner input. Its contents are never part of the reply.
+  if(source.kind==='ptc-mode' && Object.keys(source).length===1)return true
   switch(source.form){
     case 'instructions':return source.kind==='agent-instructions' || source.kind==='skill-invocation'
     case 'snapshot':return source.kind==='tmux-context' || source.kind==='todo-reminder'
@@ -57,96 +67,169 @@ export async function runNativeTurn(ctx:Context,session:SessionId,input:Request)
   if ('error' in result || result.agent.session.id!==session || result.agent.session.header?.origin==='subagent')
     throw Error('会话暂时不可用')
   const {agent}=result
+  if (agent.status!=='idle') input.status('会话正在处理其他消息，等待接入')
+  return atIdle(agent,signal,guard,async aborted=>{
+    input.status('DSH 会话正在回复')
+    const requestId=('companions-'+input.channel+'-'+input.digest) as SessionRequestId
+    const route:WorkRoute|undefined=input.partner?{
+      partner:input.partner,group:input.channel==='qq-group',requestId,signal,guard,
+      outputs:new TurnFiles(agent.session.header?.cwd,input.partner),
+      ...(input.channel==='qq' && input.qqStyle && {qqStyle:input.qqStyle}),
+      ...(input.publicPersona && {publicPersona:input.publicPersona}),
+    }:undefined
+    if (route) workRoutes.set(agent,route)
+    try {
+      const answer=await submit(ctx,agent,input,requestId,aborted,route)
+      guard()
+      return {...answer,guard,...(route?.completion && {completion:route.completion})}
+    } finally {
+      if (route && workRoutes.get(agent)===route) workRoutes.delete(agent)
+    }
+  })
+}
+
+// whenIdle is an observation, not a reservation. Two ready deliveries or a
+// delivery and a channel input must not both install a route in the same gap.
+// A child running in the background never holds this queue.
+const lanes=new WeakMap<Agent,Promise<void>>()
+export async function atIdle<T>(agent:Agent,signal:AbortSignal,guard:()=>void,
+    start:(aborted:Promise<void>)=>Promise<T>) {
+  signal.throwIfAborted()
+  const prior=lanes.get(agent)??Promise.resolve()
+  let release!:()=>void
+  const done=new Promise<void>(resolve=>{release=resolve})
+  const lane=prior.then(()=>done)
+  lanes.set(agent,lane)
   let cancel!:()=>void
   const aborted=new Promise<void>(resolve=>{cancel=resolve})
   const listener=addAbortListener(signal,cancel)
   try {
     // Wait outside the host inbox so revocation while waiting cannot
     // leave an unstarted prompt for a future browser turn to pick up.
-    if(agent.status!=='idle') input.status('会话正在处理其他消息，等待接入')
+    await Promise.race([prior,aborted])
+    signal.throwIfAborted()
     await Promise.race([agent.whenIdle(),aborted])
+    signal.throwIfAborted()
     guard()
     if(agent.status!=='idle' || agent.inbox.nextStep.length || agent.inbox.nextTurn.length)
       throw Error('会话有待处理输入')
-    input.status('DSH 会话正在回复')
-    const requestId=('companions-'+input.channel+'-'+input.digest) as SessionRequestId
-    const reply=await submit(ctx,agent,input,requestId,aborted)
-    guard()
-    return {reply,guard}
-  } finally {listener[Symbol.dispose]()}
+    return await start(aborted)
+  } finally {
+    listener[Symbol.dispose]()
+    release()
+    void lane.then(()=>{if(lanes.get(agent)===lane) lanes.delete(agent)})
+  }
 }
 
-// Follow only this RPC's turn. Reading "the latest assistant message" could
+// Follow only the claimed turn. Reading "the latest assistant message" could
 // pick up unrelated browser input, a tool preamble or another channel's reply.
-async function submit(ctx:Context,agent:Agent,input:Request,requestId:SessionRequestId,aborted:Promise<void>) {
-  const {text,signal,status}=input
+export function observeReply(ctx:Context,agent:Agent,text:string,match:(message:UserMessage)=>boolean,status?:Request['status']) {
   const session=agent.session
-  let finish!:(reply:string)=>void
-  const complete=new Promise<string>(resolve=>{finish=resolve})
-  let turn:number|undefined,claimed:string|undefined,admitted=false,mixed=false,answer=''
+  type Reply={reply:string;turn:number}
+  let finish!:(response:Reply|undefined)=>void
+  const complete=new Promise<Reply|undefined>(resolve=>{finish=resolve})
+  let turn:number|undefined,claimed:string|undefined,admitted=false,mixed=false,settled=false
+  let answer:string|undefined
   const offClaim=ctx.on('agent/inbox/claimed',({agent:owner,turn:n,message})=>{
-    if(owner!==agent || n!==turn)return
+    if(settled || owner!==agent || n!==turn)return
     const source=message.source
-    if(source.kind==='user' && 'rpcId' in source && source.rpcId===requestId &&
-        !('principal' in source && source.principal?.kind!=='owner') && !claimed) claimed=message.id
+    if(!claimed && match(message)) claimed=message.id
     else if(source.kind==='user' || String(source.kind)==='retry' || 'principal' in source) mixed=true
   })
   const offEvent=ctx.on('session/event',(current,event)=>{
-    if(current!==session)return
+    if(current!==session || settled)return
     if(event.type==='turn/start'){
       turn=event.data.turn
       mixed=admitted=false
       claimed=undefined
-      answer=''
+      answer=undefined
       return
     }
     if(turn===undefined)return
     if(event.type==='user/message'){
       if(hostInstruction(event))return
-      const {source,content,id}=event.data
+      const {content,id}=event.data
       if(admitted || !claimed || claimed!==id || event.surfaceOp!=='append' ||
-          source.kind!=='user' || !('rpcId' in source) || source.rpcId!==requestId ||
-          ('principal' in source && source.principal?.kind!=='owner') ||
+          !match(event.data) ||
           content.length!==1 || content[0]?.type!=='text' || content[0].text!==text) mixed=true
       else admitted=true
       return
     }
     if(!claimed)return
     const kind:string=event.type
-    if(kind==='approval/asked')status('等待你在 DSH 会话审批')
-    if(kind==='approval/decided')status('DSH 会话正在回复')
+    if(kind==='approval/asked')status?.('等待你在 DSH 会话审批')
+    if(kind==='approval/decided')status?.('DSH 会话正在回复')
     if(event.type==='assistant/message' && event.data.turn===turn){
       const {interrupted,message}=event.data
       answer=admitted && !interrupted && event.surfaceOp==='append' && message.source?.kind==='model' &&
         message.content.every(block=>block.type==='text'||block.type==='reasoning')
-          ?message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n').trim():''
+          ?message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n').trim():undefined
     }
     if(event.type==='turn/end' && event.data.turn===turn){
-      finish(!mixed && admitted && event.data.reason.kind==='completed'?answer:'')
+      settled=true
+      finish(!mixed && admitted && event.data.reason.kind==='completed' && answer!==undefined?{reply:answer,turn}:undefined)
       turn=undefined
     }
   })
+  return {
+    active:()=>turn!==undefined && admitted && !mixed ? claimed : undefined,
+    complete,
+    dispose(){
+      offClaim()
+      offEvent()
+      // Never cancel the whole shared agent or remove somebody else's input.
+      if(!admitted){
+        const item=agent.inbox.nextTurn.find(match)
+        if(item)agent.inbox.remove(item.id)
+      }
+    },
+  }
+}
+
+async function submit(ctx:Context,agent:Agent,input:Request,requestId:SessionRequestId,aborted:Promise<void>,route?:WorkRoute) {
+  const {text,signal,status}=input
+  const watch=observeReply(ctx,agent,text,({source})=>source.kind==='user' && 'rpcId' in source &&
+    source.rpcId===requestId && !('principal' in source && source.principal?.kind!=='owner'),status)
+  const outputs=route?.outputs
+  const offResult=outputs && ctx.on('tools/result',(exec,result)=>{
+    if (watch.active() && exec.agent===agent && !result.isError)
+      outputs.record(exec.name,result.value)
+  })
   let unbind:(()=>void)|undefined
   try {
-    unbind=input.bind?.(()=>turn!==undefined && admitted && !mixed ? claimed : undefined)
-    const result=await ctx.sessionController.prompt({sessionId:session.id,requestId,
+    unbind=input.bind?.(watch.active)
+    const result=await ctx.sessionController.prompt({sessionId:agent.session.id,requestId,
       mode:'queue',content:[{type:'text',text}]},signal)
     if(!result.accepted)throw Error('会话未接收来信')
     // A duplicate request, discard or pre-step rejection can go idle
     // without producing a matching user message. Never retry the tool call.
-    const reply=await Promise.race([complete,agent.whenIdle(),aborted])
+    const response=await Promise.race([watch.complete,agent.whenIdle(),aborted])
     signal.throwIfAborted()
-    if(!reply || /\[CQ:|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\p{Bidi_Control}]/iu.test(reply))
+    if(!response)throw Error('本轮未完成')
+    const {reply}=response
+    if (reply.includes('.companion-references-')) throw Error('本轮含有临时参考图路径')
+    // A foreground handoff is only an acknowledgement. The child owns the
+    // merged receipts, including any earlier writes from the parent.
+    const files=route?.resend?.files??(outputs && !route?.completion?await outputs.selected(reply):[])
+    if((!reply && !files.length) || /\[CQ:|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\p{Bidi_Control}]/iu.test(reply))
       throw Error('未取得本轮的独立文字答复')
-    return reply.length<=16000?reply:reply.slice(0,15976).replace(/[\uD800-\uDBFF]$/u,'')+'…（完整回复见 DSH 会话）'
-  } finally {
-    unbind?.()
-    offClaim()
-    offEvent()
-    // Never cancel the whole shared agent or remove somebody else's input.
-    if(!admitted){
-      const item=agent.inbox.nextTurn.find(m=>m.source.kind==='user' && 'rpcId' in m.source && m.source.rpcId===requestId)
-      if(item)agent.inbox.remove(item.id)
+    // DSH already owns the final words. Strip verified local links and
+    // transport markers for WeChat instead of generating a second answer.
+    let textReply=reply
+    if (input.channel==='wechat') {
+      if (files.length && !route?.resend) {
+        const text=deliveryText(agent.session.header?.cwd??'',reply,files,true)
+        textReply=directAttachmentText(text,files)
+      } else if (!files.length && hasLocalAttachment(reply)) {
+        textReply='【DSH 状态】附件未能核实，未发送文件或链接。'
+      }
     }
+    if (textReply.length>16000)
+      textReply=textReply.slice(0,15976).replace(/[\uD800-\uDBFF]$/u,'')+'…（完整回复见 DSH 会话）'
+    return {reply:textReply,...(files.length && {files}),...(route?.resend && {resendHashes:route.resend.hashes})}
+  } finally {
+    offResult?.()
+    unbind?.()
+    watch.dispose()
   }
 }

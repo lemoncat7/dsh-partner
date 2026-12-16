@@ -122,15 +122,25 @@ export function importedNotes(data: unknown, now: number): Note[] {
   return result
 }
 
+// A denial or challenge can quote a perfectly plausible first-person fact.
+// Apply this to the entire message before accepting a shorter quote.
+export function personalStatement(input:string) {
+  if (!safeInput(input)) return false
+  const text=input.normalize('NFKC').replace(/\s+/gu,'')
+  return !/(?:对吧|是吧|好不好|有没有|[吗么呢])[。!]*$/u.test(text) &&
+    !/没(?:有)?(?:说|让你)|并非|不是我|你(?:自己)?(?:猜|编|想象|推测|以为)|(?:猜|编|臆想|杜撰|虚构)的|误会了/u.test(text) &&
+    !/(?:不(?:要|用|许|必)|别|勿|禁止)(?:再|去|帮我)?(?:更新|更改|改动|改写|修改)/u.test(text)
+}
+
 // Only the user's own short, unambiguous statement can supply a proposal.
 // Never infer a memory from the assistant's answer, tool results or role play.
 export function learn(notes: Note[], policy: Policy, input: string, turn: string, at: number): Note[] {
   const quote = input.trim()
-  if (policy === 'paused' || quote.length > 180 || !safeInput(input) || currentCue(input).temporary ||
+  if (policy === 'paused' || quote.length > 180 || !personalStatement(input) || currentCue(input).temporary ||
       /演戏|例如|暂时|测试|帮我(?!记住|记一下|记下来)|提醒我|记得吗|是不是|能不能|可不可以/u.test(quote)) return notes
   const explicit = quote.match(/^(?:请|帮忙|帮我)?(?:记住|记一下|记下来|记好了|你要记住)[啊哦吧，、,：: ]*(.+)$/u)
   const text = (explicit?.[1] ?? quote).trim().replace(/[。！!]+$/u, '')
-  if (text.length < 3 || /[。；;！!，,]|(?:[吗么呢]|对吧|是吧|好不好|有没有)$|(?:今天|此刻|现在|这会儿|最近|有点).*(?:累|哭|烦|伤心|难过|失眠|生气|心情|焦虑)|^(?:明天|后天|下周|下次|你要|你需要|去|帮|把|给)/u.test(text)) return notes
+  if (text.length < 3 || /[。；;！!，,]|(?:今天|此刻|现在|这会儿|最近|有点).*(?:累|哭|烦|伤心|难过|失眠|生气|心情|焦虑)|^(?:明天|后天|下周|下次|你要|你需要|去|帮|把|给)/u.test(text)) return notes
   const stable = /^(?:我(?:现在|以后|一直)?(?:最喜欢|喜欢|不喜欢|不再喜欢|爱吃|不吃|不喝|偏爱|讨厌|习惯|名字叫|的名字是)|以后(?:叫我|称呼我|喊我|不要|别再|别(?:叫我|喊我|称呼我).)|请别再|我们(?:一起|上次|那天))/u
   if ((!explicit && !stable.test(text)) || commandText.test(text)) return notes
   const valid = notes.filter(n => current(n, at))
@@ -305,6 +315,7 @@ export function recall(notes: Note[], input: string, now: number): string {
 export function canStoreExchange(text: string): boolean {
   if (!text || text.length > 16000) return false
   const normalized = text.normalize('NFKC').toLowerCase().replace(/\s+/gu,'')
+  if (/不(?:记录|留档|保存|存档)/u.test(normalized) || /\boff\s+the\s+record\b/iu.test(text)) return false
   if (/^(?:请|帮忙|帮我)?(?:记住|记一下|记下来|记好了|你要记住)/u.test(normalized) && /^[a-z0-9_+/@=.!#$%-]{5,}$/iu.test(normalized.replace(/^(?:请|帮忙|帮我)?(?:记住|记一下|记下来|记好了|你要记住)[啊哦吧,、:]*/u,'')) ||
       /[a-z]{2,}[0-9]{4,}/iu.test(normalized)) return false
   if (/(?:不要|不用|不许|不准|不可以|不必|禁止|别|勿|无需|不能|不需要|不想|不希望|请勿).{0,24}(?:记|存|留|收集|学习)|忘掉|忘记|清除记忆|保密|不留痕|不.{0,6}写入|(?:don['’]?t|donot|never)(?:remember|save|store|record)/u.test(normalized)) return false

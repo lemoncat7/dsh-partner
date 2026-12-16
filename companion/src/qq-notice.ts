@@ -1,6 +1,6 @@
 // DSH's native notice puts the producer's package name before the useful
 // summary. On a phone that leaves zero pixels for the actual conversation.
-// Keep its disclosure button and body intact. Only mark our own QQ rows.
+// Keep its disclosure button and body intact. Only mark our own private notices.
 export function readableQQNotices() {
   if(typeof document==='undefined' || !document.body || typeof MutationObserver==='undefined')return
   const style=document.createElement('style')
@@ -21,7 +21,7 @@ export function readableQQNotices() {
     if(source.textContent!=='plugin:@lemoncat7/dsh-companions')return
     const summary=source.parentElement?.querySelector('[data-context-summary]')?.textContent
     const row=source.closest('[data-disclosure-row]')
-    if(row && summary && /^QQ (私聊|群) · 已送达/u.test(summary))row.setAttribute('data-companion-qq','')
+    if(row && summary && /^(?:QQ (?:私聊|群) · 已送达|同伴留言 · |持续关注 · )/u.test(summary))row.setAttribute('data-companion-qq','')
   }
   const scan=(root:Element)=>{
     if(root.matches(selector))mark(root)

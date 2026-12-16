@@ -65,7 +65,7 @@
  <div class="shore">
    <header class="shore-nav">
      <button id="back" type="button" class="back" aria-label="返回名册"><i aria-hidden="true"></i>名册</button>
-     <button id="edit-identity" type="button" aria-haspopup="dialog"><i data-mark="edit"></i>编辑资料</button>
+     <button id="edit-identity" type="button" aria-haspopup="dialog"><i data-mark="edit"></i>名字与卡面</button>
      <button id="settings" type="button" class="settings" aria-haspopup="dialog">伙伴设置</button>
    </header>
    <section class="portrait-scene">
@@ -89,9 +89,14 @@
            <span class="section-intro"><i class="signal"></i><span id="moment">角色设定</span><i class="dash"></i></span>
            <span class="activity-line"><strong id="action-title"></strong><i data-mark="out"></i></span>
          </button>
-         <button id="home-life" type="button" aria-haspopup="dialog">
-           <i data-mark="moon"></i><span id="action-caption"></span><i class="key-arrow" aria-hidden="true"></i>
-         </button>
+         <div class="day-links">
+           <button id="home-life" type="button" aria-haspopup="dialog">
+             <i data-mark="moon"></i><span id="action-caption"></span>
+           </button>
+           <button id="home-activity" type="button" aria-haspopup="dialog">
+             <i data-mark="activity"></i><span>动态与关注</span>
+           </button>
+         </div>
        </div>
        <button type="button" aria-haspopup="dialog" id="home-timeline">
          <i class="spark" aria-hidden="true"><i></i></i>
@@ -129,7 +134,7 @@
        </button>
        <button type="button" class="home-line" id="home-recent" aria-haspopup="dialog">
          <span class="home-icon" aria-hidden="true"><i data-mark="memory"></i></span>
-         <span class="home-key">近期会话</span><span class="summary"></span><i class="key-arrow" aria-hidden="true"></i>
+         <span class="home-key">记忆摘录</span><span class="summary"></span><i class="key-arrow" aria-hidden="true"></i>
        </button>
      </div>
    </div>
@@ -146,7 +151,7 @@
       <button class="close" type="button" data-close aria-label="关闭">×</button>
     </div>
     <div class="edit-content">
-    <section id="section-basic">
+    <section id="section-basic" data-title="名字与卡面">
       <div class="appearance-fields">
         <div>
           <label for="partner-name">名字</label>
@@ -169,10 +174,34 @@
           <button id="card-retry" class="outline" type="button" hidden>重新载入</button>
         </div>
       </div>
-      <div id="role-fields">
+      <div id="profile-extras">
+        <label for="partner-description">主页简介 <span class="optional">选填</span></label>
+        <textarea maxlength="180" rows="2" id="partner-description" name="bio" placeholder="显示在名字下方的一句话"></textarea>
+        <details class="role-option" id="owner-reference">
+          <summary>我的参考照 <span id="owner-state"></span><i class="key-arrow"></i></summary>
+          <p id="partner-owner" tabindex="-1" class="subtle">画伙伴时参考当前卡面。私聊中要求画你或合照时，会将你的参考照交给生图服务。群聊不使用这张照片。</p>
+          <div class="owner-controls">
+            <img id="owner-preview" alt="我的参考照" hidden>
+            <input type="file" id="owner-upload" hidden accept="image/png,image/webp,image/jpeg" aria-label="上传我的参考照">
+            <button type="button" id="owner-select" class="outline">选择照片</button>
+            <button type="button" id="owner-remove" class="text-action" hidden>移除</button>
+          </div>
+          <p id="owner-status" class="subtle" role="status"></p>
+        </details>
+      </div>
+    </section>
+    <section id="section-role" data-title="人物设定" hidden>
         <label for="partner-roleText">他是怎样的人</label>
-        <textarea id="partner-roleText" maxlength="48000" rows="4" placeholder="比如，嘴硬又黏人的弟弟。平时爱拌嘴，我难过时会收起玩笑。"></textarea>
-        <p class="subtle">性格、经历和说话风格都可以写在这里。</p>
+        <textarea id="partner-roleText" maxlength="48000" rows="4" aria-describedby="role-scope" placeholder="比如，好奇心强，爱旅行，偶尔冒出一句冷笑话。"></textarea>
+        <p class="subtle" id="role-scope">私聊和群聊共用可公开的性格、兴趣和说话习惯。对你的称呼和关系请填在「<span id="role-address-title"></span>」。群聊不带入这些信息或私聊原文。</p>
+        <button type="button" class="text-action" id="role-legacy-toggle" aria-expanded="false" aria-controls="role-legacy" hidden>查看旧群聊设定</button>
+        <div id="role-legacy" hidden>
+          <p class="subtle">只有人物设定里没有可公开的内容时，群聊才会参考这份旧稿。</p>
+          <p id="role-legacy-text"></p>
+        </div>
+        <label for="partner-wakeAliases">唤醒外号 <span class="optional">选填 · 多个用逗号分隔</span></label>
+        <input id="partner-wakeAliases" autocomplete="off" placeholder="弟弟，小殇" aria-describedby="wake-aliases-hint" aria-errormessage="editor-error">
+        <p id="wake-aliases-hint" class="subtle">同伴群聊和支持喊名的 QQ 群可直接叫外号。</p>
         <div id="legacy-role" hidden>
           <label for="partner-role">原有身份 <span class="optional">上方人物设定为空时使用</span></label>
           <input id="partner-role" maxlength="32" autocomplete="off">
@@ -181,38 +210,39 @@
           <label for="partner-drive">角色动机</label>
           <textarea id="partner-drive" maxlength="3000" rows="2"></textarea>
         </div>
-      </div>
+        <details class="role-option" id="agreements">
+          <summary>行为约定 <span id="agreement-state"></span><i class="key-arrow"></i></summary>
+          <label class="enable-role"><span>长任务转后台<small id="background-hint">生图等耗时任务直接转后台，短任务从第 4 次工具调用起转后台。完成后回到原会话。</small></span><input id="partner-forceBackground" type="checkbox" role="switch" aria-label="长任务转后台" aria-describedby="background-hint"></label>
+          <div id="legacy-boundary" hidden>
+            <label for="partner-boundary">已有的相处边界</label>
+            <textarea id="partner-boundary" maxlength="1000" rows="3" placeholder="比如，拿不准我的意思时，先问一句。"></textarea>
+          </div>
+          <label for="partner-instructions">希望伙伴怎么做，有哪些事需要避免？</label>
+          <textarea id="partner-instructions" maxlength="12000" rows="3" placeholder="比如，我说想安静一会儿，就别接着追问。"></textarea>
+        </details>
+        <details class="role-option" id="world-list">
+          <summary>背景设定 <span id="lore-count"></span><i class="key-arrow"></i></summary>
+          <p class="subtle" tabindex="-1" id="lore-hint">只有提到关键词时，才带入对应背景。</p>
+          <div id="lore-items"></div>
+          <button type="button" id="add-lore" class="outline">＋ 添加背景</button>
+        </details>
     </section>
     <section id="section-address" data-title="专属关系" hidden>
+     <details id="address-fields" class="role-option">
+      <summary>专属称呼与关系 <span>选填</span><i class="key-arrow"></i></summary>
       <label for="partner-address">怎么称呼你</label>
       <input id="partner-address" maxlength="40" placeholder="你的昵称" autocomplete="off">
       <label for="partner-initialRelation">你们的关系 <span class="optional">选填</span></label>
       <textarea id="partner-initialRelation" maxlength="12000" rows="4" placeholder="比如，我们从小一起长大，一直是彼此最好的朋友。"></textarea>
+     </details>
     </section>
-    <section id="section-groupPersona" data-title="群聊人设" hidden>
-      <label for="partner-groupPersona">在群里，这位伙伴会怎么说话？</label>
-      <textarea id="partner-groupPersona" maxlength="400" rows="4" placeholder="比如，爱抛冷笑话，听到旅行话题，会请熟悉当地的伙伴接话。"></textarea>
-      <p class="subtle">在群聊输入 @ 选择伙伴，@全体 每批最多 8 位，每位调用一次模型。这里只写适合公开的性格和语气，私聊人设和专属称呼不会自动带入。</p>
-    </section>
-    <section id="section-persona" hidden>
+    <section id="section-persona" data-title="角色开关" hidden>
       <label class="enable-role">
         <span>启用角色设定<small>暂停后，DSH 主会话不再使用这份设定，已接入的渠道也会暂停回复。资料和记忆仍会保留。</small></span>
         <input type="checkbox" id="partner-enabled" role="switch" checked>
       </label>
-      <label for="partner-boundary">已有的相处边界</label>
-      <textarea id="partner-boundary" maxlength="1000" rows="3" placeholder="比如，拿不准我的意思时，先问一句。"></textarea>
-      <label for="partner-instructions">希望伙伴怎么做，有哪些事需要避免？</label>
-      <textarea id="partner-instructions" maxlength="12000" rows="4" placeholder="比如，我说想安静一会儿，就别接着追问。"></textarea>
-      <div id="world-list">
-        <p class="subtle" tabindex="-1" id="lore-hint">只有提到关键词时，才带入对应背景。已添加 <span id="lore-count"></span> 条。</p>
-        <div id="lore-items"></div>
-        <button type="button" id="add-lore" class="outline">＋ 添加背景</button>
-      </div>
-      <div id="profile-extras">
-        <label for="partner-description">显示在名字下方的介绍</label>
-        <textarea maxlength="180" rows="2" id="partner-description" name="bio" placeholder="写一句让人记住他的话"></textarea>
-      </div>
-      <div id="expression">
+    </section>
+    <section id="expression" data-title="表达方式" hidden>
         <label for="partner-length">回复篇幅</label>
         <select id="partner-length"><option value="adaptive">随对话调整</option><option value="short">简短</option><option value="balanced">自然</option><option value="rich">展开细节</option></select>
         <div id="legacy-style" hidden>
@@ -223,7 +253,6 @@
         </div>
         <label class="enable-role"><span>允许动作旁白</span><input type="checkbox" id="partner-narration" role="switch"></label>
         <label class="enable-role"><span>分段回复<small id="segmented-hint">渠道按语意分条发送，DSH 保留一轮完整问答。</small></span><input type="checkbox" id="partner-segmentedReplies" role="switch" aria-label="分段回复" aria-describedby="segmented-hint"></label>
-      </div>
     </section>
     </div>
     <div class="dialog-actions">
@@ -239,6 +268,10 @@
     <button class="close" type="button" data-close aria-label="返回编辑">×</button>
   </div>
   <div class="trial-body">
+    <div id="trial-audience" role="group" aria-label="试聊场景">
+      <button type="button" class="choice" data-audience="direct" aria-pressed="true">私聊</button>
+      <button type="button" class="choice" data-audience="group" aria-pressed="false">群聊</button>
+    </div>
     <p class="subtle" id="trial-help"></p>
     <div id="trial-examples" role="group" aria-label="试聊示例"></div>
     <label for="trial-input">你想对伙伴说</label>

@@ -3,11 +3,14 @@
 import json
 import os
 import re
+import sqlite3
 import stat
 import sys
 import tempfile
+import time
 import unicodedata
 import zoneinfo
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -46,7 +49,7 @@ os.umask(0o077)
 output = sys.stdout.buffer
 sys.stderr = sys.stdout = open(os.devnull, "w")
 ROOT = load_sdk()
-from companion_engine import CharacterSpec, CommitRequest, Conflict, Engine, MemoryAutomation, NotFound
+from companion_engine import BrainConfig, CharacterSpec, CommitRequest, Conflict, Engine, MemoryAutomation, NotFound
 from companion_engine.runtime import Runtime, Settings
 
 
@@ -94,6 +97,18 @@ UI_KIND = {"identity": "fact", "emotional": "fact", "style": "preference",
            "goal": "event", "date": "event"}
 STYLE_LIMIT = 8
 ZONE = timezone(timedelta(hours=8))
+try:
+    SDK_ZONE = zoneinfo.ZoneInfo("Asia/Shanghai").key
+except zoneinfo.ZoneInfoNotFoundError:
+    # Older portable runtimes ship only UTC. Keep the journal and visible
+    # local date on UTC+8 even if the host has no timezone database.
+    SDK_ZONE = "UTC"
+REPLY_STYLE = BrainConfig().reply_instructions
+CHANNELS = ("qq", "wechat", "matrix", "mattermost")
+
+
+def reply_guidance(guidance):
+    return guidance + "\n" + REPLY_STYLE
 
 
 def init_journal(db):
@@ -110,6 +125,13 @@ def init_journal(db):
     db.execute("CREATE INDEX IF NOT EXISTS dsh_day_events ON dsh_events(day,at,key) WHERE visible=1")
     db.execute("CREATE INDEX IF NOT EXISTS dsh_recent ON dsh_events(at,key) WHERE visible=1")
     db.execute("CREATE INDEX IF NOT EXISTS dsh_pending ON dsh_days(day) WHERE status='pending'")
+    # Keep the event layout compatible with older workers. Only new channel
+    # events have a display label. No account identifiers or transcript copy.
+    db.execute("CREATE TABLE IF NOT EXISTS dsh_event_channels("
+               "event_key TEXT PRIMARY KEY REFERENCES dsh_events(key) ON DELETE CASCADE,"
+               "channel TEXT NOT NULL) WITHOUT ROWID")
+    db.execute("CREATE INDEX IF NOT EXISTS dsh_note_sources ON memories(source_turn_id,owner,character_id) "
+               "WHERE source_turn_id IS NOT NULL")
 
 
 def day(value):
@@ -117,7 +139,7 @@ def day(value):
     return value
 
 
-def record(db, key, at, source, prompt=None, reply=None, turn=None):
+def record(db, key, at, source, prompt=None, reply=None, turn=None, channel=None):
     require(type(at) is int and 0 < at < 253402272000000)
     when = datetime.fromtimestamp(at // 1000, ZONE).date().isoformat()
     if turn is None:
@@ -132,6 +154,8 @@ def record(db, key, at, source, prompt=None, reply=None, turn=None):
     )
     if not added.rowcount:
         return  # The digest also survives a user-requested deletion.
+    if channel is not None:
+        db.execute("INSERT INTO dsh_event_channels VALUES(?,?)", (key, channel))
     db.execute(
         "INSERT INTO dsh_days VALUES(?,'pending','',1,1,1) ON CONFLICT(day) DO UPDATE SET "
         "status=CASE WHEN status='edited' AND visible THEN status ELSE 'pending' END,"
@@ -240,12 +264,61 @@ def pair(row, size):
 
 # The explicit day grant is separate from long-term fact evidence. A
 # question can appear in a day's conversation without becoming a user fact.
-EVENTS = (
-    "SELECT e.key,e.day,e.at,e.source,e.turn_id,coalesce(t.user_message,e.prompt) AS prompt,"
-    "coalesce(t.assistant_reply,e.reply) AS reply FROM dsh_events e "
+VISIBLE_EVENTS = (
+    "FROM dsh_events e "
     "LEFT JOIN turns t ON t.id=e.turn_id "
     "WHERE e.visible=1 AND (e.turn_id IS NULL OR t.status='committed') "
 )
+EVENTS = (
+    "SELECT e.key,e.day,e.at,e.source,e.turn_id,coalesce(t.user_message,e.prompt) AS prompt,"
+    "coalesce(t.assistant_reply,e.reply) AS reply " + VISIBLE_EVENTS
+)
+
+
+def history(engine, character, data):
+    """Owner-only journal excerpts, independent of the current DSH session."""
+    limit = data.get("limit", 32)
+    require(type(limit) is int and limit in (4, 32))
+    boundary, params = "", ()
+    if "before" in data:
+        # Never send the channel digest or native SDK turn id to the client.
+        # A late delivery can have a larger rowid but an earlier timestamp.
+        before = data["before"]
+        if not engine or type(before) is not int or not 0 < before < 2**53:
+            raise Conflict
+        cursor = engine.db.execute("SELECT e.at,e.key " + VISIBLE_EVENTS + "AND e.rowid=?",
+                                   (before,)).fetchone()
+        if not cursor:
+            raise Conflict
+        boundary, params = "AND (e.at,e.key)<(?,?) ", tuple(cursor)
+    if not engine:
+        return {"turns": []}
+
+    rows = engine.db.execute(
+        "SELECT e.rowid AS seq,e.at,e.source,"
+        "substr(coalesce(t.user_message,e.prompt),1,601) AS prompt,"
+        "substr(coalesce(t.assistant_reply,e.reply),1,601) AS reply,"
+        "(SELECT channel FROM dsh_event_channels WHERE event_key=e.key) AS channel,"
+        "(SELECT json_group_array(coalesce(a.note_id,m.id)) FROM memories m "
+        "LEFT JOIN dsh_alias a ON a.memory_id=m.id "
+        "WHERE m.source_turn_id=e.turn_id AND m.owner=? AND m.character_id=?) AS ids "
+        + VISIBLE_EVENTS + boundary + "ORDER BY e.at DESC,e.key DESC LIMIT ?",
+        (engine.owner, character, *params, limit + 1),
+    )
+    turns = []
+    for row in rows:
+        if len(turns) == limit:
+            return {"turns": turns, "before": turns[-1]["seq"]}
+        item = dict(seq=row["seq"], at=row["at"], source=row["source"],
+                    prompt=excerpt(row["prompt"], 600),
+                    reply="" if row["source"] == "group" else excerpt(row["reply"], 600))
+        if row["channel"] in CHANNELS:
+            item["channel"] = row["channel"]
+        ids = json.loads(row["ids"])
+        if ids:
+            item["noteIds"] = ids
+        turns.append(item)
+    return {"turns": turns}
 
 
 def sources(db, data):
@@ -369,7 +442,8 @@ def axes(state):
 
 
 def compact(engine, ctx, aliases, rules):
-    result = {"current_facts": [], "recent_attunement": [], "evidence": []}
+    local_date = ctx.current_date if SDK_ZONE == "Asia/Shanghai" else datetime.now(ZONE).date().isoformat()
+    result = {"current_date": local_date, "current_facts": [], "recent_attunement": [], "evidence": []}
     if ctx.character_state:
         result.update(relationship_note=ctx.relationship_note, axes=axes(ctx.character_state),
                       pad=ctx.character_state["pad"])
@@ -409,10 +483,14 @@ def compact(engine, ctx, aliases, rules):
     invalid = {update["source_id"] for update in ctx.continuity.get("knowledge_updates", [])}
     for item in ctx.recent_attunement:
         interpretation = item["interpretation"]
-        fields = ["intent"]
+        prior = {"intent": interpretation["intent"]}
         if automatic and visible(item) and item["turn_id"] + ":user" not in invalid:
-            fields.extend(("user_cue", "uncertainty", "avoid", "responsive_move"))
-        add("recent_attunement", {k: interpretation[k] for k in fields if interpretation.get(k)}, 2)
+            # Only source_quote is checked by the SDK against the speaker's
+            # own text. Older user_cue fields can contain model inventions.
+            prior["user_cue"] = interpretation["source_quote"]
+        add("recent_attunement", prior, 2)
+        if len(result["recent_attunement"]) == 2:
+            break
     if automatic:
         for item in ctx.evidence:
             if item["speaker"] != "user" or item.get("partial_source") or not visible(item):
@@ -452,7 +530,7 @@ def prepare(runtime, character, data):
     require(data["policy"] in ("automatic", "review") and type(data["emotion"]) is bool)
     spec = CharacterSpec(id=character, name=data["name"], persona=data["persona"],
                          memory_policy=data["policy"], relationship_enabled=data["emotion"],
-                         romance_enabled=False)
+                         romance_enabled=False, timezone=SDK_ZONE)
     existing = engine.characters()
     if not existing:
         runtime.create_character(spec)
@@ -467,7 +545,10 @@ def prepare(runtime, character, data):
             engine.update_character(spec)
     aliases, rules = sync(engine, character, data["notes"])
     ctx = runtime.prepare(character, data["input"], request)
-    return {"turn": ctx.turn_id, "context": compact(engine, ctx, aliases, rules)}
+    # This static SDK guidance does not compete with the bounded evidence
+    # budget. Never forward the full context (including pending_analysis).
+    return {"turn": ctx.turn_id, "context": compact(engine, ctx, aliases, rules),
+            "guidance": reply_guidance(ctx.response_guidance)}
 
 
 def commit(runtime, character, data):
@@ -497,7 +578,7 @@ def commit(runtime, character, data):
         if not data.get("transient"):
             engine.db.execute("INSERT INTO dsh_visible VALUES(?)", (turn,))
         if "journalAt" in data:
-            record(engine.db, turn, data["journalAt"], "main", turn=turn)
+            record(engine.db, turn, data["journalAt"], "main", turn=turn, channel=data.get("channel"))
     facts = []
     # A reinforcement also gets a receipt but retains its original source turn.
     for row in engine.db.execute(
@@ -510,10 +591,42 @@ def commit(runtime, character, data):
         if fact["key"] in prior and prior[fact["key"]] != fact["id"]:
             fact["previousId"] = prior[fact["key"]]
         facts.append(fact)
-    result = {"facts": facts, "axes": axes(engine.relationship(character)["state"])}
-    if spec.relationship_enabled and request.appraisal:
-        result["mood"] = request.appraisal.emotion
+    status = receipt["continuity_status"]
+    appraisal = request.appraisal if status["character_appraisal_recorded"] else None
+    outcome = "missing" if status["relationship_enabled"] else "disabled"
+    if appraisal:
+        changed = any((appraisal.intensity, appraisal.trust, appraisal.warmth,
+                       appraisal.tension, appraisal.disclosure))
+        outcome = "applied" if changed else "neutral"
+    result = {"facts": facts, "assessment": {"attuned": status["attunement_recorded"],
+              "appraisal": outcome, "replayed": receipt["replayed"]}}
+    if outcome == "applied" and not receipt["replayed"]:
+        result["axes"] = axes(engine.relationship(character)["state"])
+        # Zero intensity carries no PAD movement, even when an axis moved.
+        if appraisal.intensity:
+            result["mood"] = appraisal.emotion
     return result
+
+
+def public_state(path, namespace, character):
+    # Never prepare/tick for a group or switch the worker's active private turn.
+    # Project only the two mood bands used by the SDK's emotion.note().
+    if not path.exists():
+        return {}
+    from companion_engine import emotion
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        row = db.execute(
+            "SELECT state FROM characters WHERE owner=? AND id=? "
+            "AND json_extract(spec,'$.relationship_enabled')=1 "
+            "AND json_extract(spec,'$.memory_policy') IN ('automatic','review')",
+            (namespace, character),
+        ).fetchone()
+    if not row:
+        return {}
+    pad = emotion.decayed(json.loads(row[0]), time.time())["pad"]
+    if pad[0] < -0.15:
+        return {"state": "tense" if pad[1] > 0.25 else "subdued"}
+    return {"state": "energized" if pad[1] > 0.25 else "steady"}
 
 
 class Worker:
@@ -527,9 +640,19 @@ class Worker:
             self.runtime = None
 
     def handle(self, data):
+        if data == {"op": "public-guidance"}:
+            # A prepared context may contain private, per-character additions.
+            # Use the installed SDK's static guidance before touching any DB.
+            from companion_engine.guidance import RESPONSE_GUIDANCE
+            return {"guidance": reply_guidance(RESPONSE_GUIDANCE)}
         op, character, namespace = data["op"], data["id"], data["namespace"]
+        if op == "public-state":
+            require(set(data) == {"op", "id", "namespace"})
+            return public_state(database(self.root, namespace, character, False)[0], namespace, character)
         require(op in ("prepare", "commit", "abort", "delete", "days", "sources", "save",
-                       "invalidate", "recall", "record"))
+                       "invalidate", "recall", "record", "history"))
+        if op in ("record", "commit") and "channel" in data:
+            require(data["channel"] in CHANNELS)
         create = op in ("prepare", "record")
         files = database(self.root, namespace, character, create)
         path = files[0]
@@ -541,6 +664,8 @@ class Worker:
                 path.parent.rmdir()
             return {}
         if not create and not path.exists():
+            if op == "history":
+                return history(None, character, data)
             if op == "days":
                 return {"days": []}
             if op == "recall":
@@ -563,15 +688,23 @@ class Worker:
                 engine.close()
                 raise
         engine = self.runtime.engine
+        # The worker processes one request at a time. A deferred read
+        # transaction keeps pagination consistent without reserving the
+        # writer lock while another process commits a conversation.
+        if op in ("history", "days", "recall"):
+            with engine.db:
+                engine.db.execute("BEGIN")
+                if op == "history":
+                    return history(engine, character, data)
+                if op == "days":
+                    return {"days": listed_days(engine.db, data.get("before"), data.get("pending", False))}
+                return recall(engine)
         # SDK operations nest with savepoints. Project and commit the whole request atomically.
         with engine._transaction():
             if op == "record":
-                record(engine.db, data["key"], data["at"], data["source"], data["prompt"], data["reply"])
+                record(engine.db, data["key"], data["at"], data["source"], data["prompt"], data["reply"],
+                       channel=data.get("channel"))
                 return {}
-            if op == "recall":
-                return recall(engine)
-            if op == "days":
-                return {"days": listed_days(engine.db, data.get("before"), data.get("pending", False))}
             if op == "sources":
                 return sources(engine.db, data)
             if op == "save":
@@ -589,9 +722,7 @@ class Worker:
 
 
 def check():
-    from contextlib import closing
     from datetime import timedelta
-    import sqlite3
     import ssl
     import httpx
 

@@ -1,0 +1,745 @@
+// Real AgentLoop, both root registries, PTC subprocess and spawn provider.
+// All messages, user identities, tools and model streams are local fixtures.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
+
+const runtime=process.env.DSH_TEST_RUNTIME
+const fixture={skip:!runtime && 'Set DSH_TEST_RUNTIME to the 0.3 host',timeout:25000}
+const bundle=runtime && await build({
+  stdin:{resolveDir:fileURLToPath(new URL('../src',import.meta.url)),contents:[
+    "export {registerWork} from './turn-work.ts'",
+    "export {registerIdentity} from './identity.ts'",
+    "export {runNativeTurn} from './native-direct.ts'",
+  ].join('\n')},
+  bundle:true,packages:'external',platform:'node',format:'esm',write:false,
+})
+const day=n=>({name:'forecast',args:{day:n}})
+const image={name:'generate_image',args:{prompt:'画一朵云，内部构图参数甲'}}
+const selfie={name:'generate_image',args:{prompt:'画一张纪念照，内部构图参数乙'}}
+const compile={name:'bash',args:{command:'npm run build'}}
+const notePath='generated/周末计划.md'
+const writeNote={name:'write',args:{file_path:notePath,content:'文档内容只随文件交付。'}}
+const delegate={name:'companions_background',args:{task:'整理天气预报并交付要求的文件'}}
+const noteAnswer='周六先去公园，周日留给你安排。'
+const noteDraft=noteAnswer+'[查看计划](<'+notePath+'>)'
+const done='周三有雨，周日最高温二十四度。'
+const nextMessage='可以继续聊。'
+const queuedQuestion='另外，我想换个话题，聊点别的行吗？'
+const queuedReply='行，你想聊什么？'
+const privateName='专属小星星'
+const publicPersona='群里的天气播报员'
+const received='好呀，我先忙这个，咱们接着聊。'
+const picture='画好啦，给你看看这张。'
+const forecast='周三记得带伞，周日能暖到二十四度。'
+const blocked={
+  'missing-owner':'还没看到你的照片呢，先在「我的参考照」里放一张吧。',
+  approval:'这次还缺审批，我没能帮你画出来。',
+  unverified:'这次没能核实图片，先别重复画，免得多扣一次。',
+}
+
+function *modelStep(step,seq,ptc) {
+  if (typeof step==='string') {
+    yield {type:'block-start',index:0,blockType:'text'}
+    yield {type:'text-delta',index:0,text:step}
+    yield {type:'block-end',index:0,block:{type:'text',text:step}}
+    yield {type:'finish',reason:{kind:'stop'}}
+    return
+  }
+  if (ptc) {
+    const calls=step.map(({name,args})=>'tools.'+name+'('+JSON.stringify(args)+')')
+    step=[{name:'run_code',args:{code:'inspect(await Promise.all(['+calls.join(',')+']))',description:'查询模拟天气信息'}}]
+  }
+  for (const [index,{name,args}] of step.entries()) {
+    const block={type:'tool-call',name,id:'tool-'+seq+'-'+index,arguments:JSON.stringify(args)}
+    yield {type:'block-start',index,blockType:'tool-call'}
+    yield {type:'tool-call-delta',index,id:block.id,name,argumentsDelta:block.arguments}
+    yield {type:'block-end',index,block}
+  }
+  yield {type:'finish',reason:{kind:'tool-calls'}}
+}
+
+async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,source={kind:'user'},
+    prompt='查查下周天气',repeat=false,archive=false,references=[],steer,generationFailure,
+    history=[],voiceFailure,fastChild=false,document=false,queueDuringDelivery=false,qq,concern}) {
+  const load=createRequire(join(resolve(runtime),'package.json'))
+  const host=key=>import(pathToFileURL(load.resolve('@deepseek-ai/'+key)))
+  const {Context}=await host('cordis')
+  const {LlmAdapter,createUserMessage}=await host('dsh-llm')
+  const fetch=t.mock.method(globalThis,'fetch',()=>assert.fail('Unexpected network request'))
+  const ctx=new Context(),cleanup=[]
+  const root=await mkdtemp(join(tmpdir(),'companion-work-'))
+  const release=Promise.withResolvers()
+  t.after(async()=>{
+    release.resolve()
+    try { for (const dispose of cleanup.reverse()) await dispose() }
+    finally { await rm(root,{recursive:true,force:true}) }
+    assert.equal(fetch.mock.callCount(),0)
+  })
+  // Bundle against the host SDK: its request marker is identity-based.
+  const outfile=join(root,'turn-work.mjs')
+  await symlink(resolve(runtime,'node_modules'),join(root,'node_modules'),'dir')
+  await writeFile(outfile,bundle.outputFiles[0].contents)
+  const {registerWork,registerIdentity,runNativeTurn}=await import(pathToFileURL(outfile))
+  const generated=join(root,'generated','cloud.png')
+  const note=join(root,notePath)
+  const directDocument=document && !work.length
+  const workspace={id:'companions',path:root,sessionIds:['main']}
+  ctx.provide('workspaceRegistry',{archivedSessionIds:[],get:id=>id===workspace.id?workspace:undefined})
+  ctx.provide('workingDirectory',{host:()=>undefined,get:()=>root,ensure:async()=>root,set:async()=>{}})
+  ctx.provide('sessionController',{
+    async resolveAgent(id){return {agent:ctx.agents.get(id)}},
+    async prompt({sessionId,requestId,content}) {
+      ctx.agents.get(sessionId).followup(createUserMessage({source:{kind:'user',rpcId:requestId},content}))
+      return {accepted:true}
+    },
+  })
+  for (const name of ['dsh-llm','dsh-session-data-persisted','dsh-session-store','dsh-session-projection',
+    'dsh-system-prompt','dsh-tools','dsh-agent','dsh-agent-loop','dsh-user-approval','dsh-subagent',
+    'dsh-subagent-spawn-in-process',...(ptc?['dsh-fs-local','dsh-subprocess-local','dsh-sandbox-local',
+      'dsh-sandbox-policy','dsh-ptc-runtime-node','dsh-tool-registry-ptc']:['dsh-tool-registry-native'])]) {
+    const plugin=await host(name)
+    const service=await ctx.plugin(plugin.default??plugin,{})
+    cleanup.push(()=>service.dispose())
+  }
+  const binding={id:'new-0000000000000001',name:'小雨',text:'天气助手，私下叫对方'+privateName,chat:'聊天形象，私下叫对方'+privateName,lore:[]}
+  const portrait='upload-'+'b'.repeat(32)
+  const photos={},observed=[]
+  if (references.length || history.length) {
+    for (const [subject,index] of [['card',1],['owner',2]])
+      photos[subject]={bytes:await readFile(new URL('../portraits/male/0'+index+'.webp',import.meta.url)),mime:'image/webp'}
+  }
+  const subscriptions=[],watchResponses=[]
+  const store={
+    mind(id){assert.equal(id,binding.id);return {activity:{version:subscriptions.length,watches:subscriptions}}},
+    change(route,{id,subject,op,action,kind,activityVersion}){
+      assert.equal(id,binding.id)
+      assert.deepEqual([route,op,action,activityVersion],['mind','activity','add',0])
+      subscriptions.push({id:'watch',subject,kind})
+    },
+    channels:{list:()=>[{channel:'wechat'}],claimedBatch:(_,digests)=>new Set(digests)},
+    image(id){assert.equal(id,portrait);return photos.card},
+    hasOwnerPhoto:id=>id===binding.id && !!photos.owner,
+    ownerPhoto(id){assert.equal(id,binding.id);return photos.owner},
+    binding:id=>id==='main'?binding:undefined,context:()=>'',capabilities:()=>({}),nativeWindow(){},complete(){},
+    channelProfile(id){
+      assert.equal(id,binding.id)
+      return {entry:{id,name:binding.name,portrait,group:'male'},
+        identity:{forceBackground:force,roleText:'私密天气助手',address:privateName,groupPersona:publicPersona},
+        enabled:true,version:1}
+    },
+  }
+  const noStart=generationFailure==='missing-owner'
+  const drawing=work.some(call=>call.name==='generate_image')
+  const speakerText=channel==='qq-group'?prompt.slice(prompt.indexOf('\n')+1):prompt
+  const success=document?'整理好了，给你看看。':drawing?picture:forecast
+  const failure=blocked[generationFailure]??blocked.unverified
+  const qqCalls=[],qqResults=[]
+  const actions=qq && {snowluma(partner){
+    assert.equal(partner,binding.id)
+    return {workspace:root,config:{partner,accountId:'123456',senderId:'234567',channel:'qq',
+      enabled:true,autonomousActions:true,enabledActions:['get_qzone_feeds'],nativeDirect:qq!=='independent'},
+      store:{active:()=>true},current:()=>true,
+      async call(op,args,signal,guard){
+        guard()
+        signal.throwIfAborted()
+        qqCalls.push({op,args})
+        return {items:[{uin:987654,content:'模拟动态'}]}
+      }}
+  }}
+  const requests=[],replies=[],executed=[],errors=[],notices=[],summaries=[],voices=[]
+  const claims=[],assistant=[],turnEnds=[],toolCalls=[],presented=[],triggers=[]
+  const imageResult='后台绘图原稿，内部构图参数甲。图片生成成功！'+generated
+  const report=voiceFailure==='echo'?done:'[debug] 不应进入前台的日志\n'+done+'\n文件路径 '+generated
+  const foreground=[...steps,directDocument?noteDraft:'前台完成']
+  const background=[work,document?'周六先去公园。\nATTACHMENT: '+notePath:drawing?imageResult:report]
+  const children=new Set()
+  let followup=false,assignment,seeding=false,childFinished=false,queued,afterDelivery
+  class Local extends LlmAdapter {
+    async resolveModel(provider,model) {return {id:model,name:model,provider}}
+    async *stream(req) {
+      if (req.system?.includes('同伴前台回应')) {
+        const {sessionId,provider,model,tools,system,messages}=req
+        const stage=system.match(/同伴前台回应 · (已接手|完成交付|未能执行)/)?.[1]
+        voices.push({stage,sessionId,provider,model,tools,system,messages,acknowledged:replies.length>0})
+        if (fastChild && stage==='已接手') await until(()=>childFinished)
+        if (queueDuringDelivery && stage==='完成交付' && !queued) {
+          // The real owner posts a separate question *while* the front model
+          // is composing the handoff. It must get its own turn and answer.
+          queued=createUserMessage({source:{kind:'user'},content:[{type:'text',text:queuedQuestion}]})
+          parent.agent.followup(queued)
+        }
+        if (archive==='voice' && stage==='完成交付') ctx.workspaceRegistry.archivedSessionIds.push('main')
+        if (voiceFailure==='error') throw Error('模拟服务内部诊断 '+generated)
+        const line=voiceFailure==='unsafe'?'[CQ:image,file='+generated+']':
+          voiceFailure==='echo'?(stage==='已接手'?received:done):
+          stage==='已接手'?received:stage==='完成交付'?success:failure
+        yield *modelStep(line,voices.length,false)
+        return
+      }
+      const main=req.sessionId==='main' || (identity && !req.sessionId && req.system.includes(binding.text))
+      if (seeding && main) {
+        yield *modelStep('知道啦。',0,false)
+        return
+      }
+      const ownerInput=main && req.messages.findLast(m=>m.role==='user' && m.source?.kind==='user')
+      const answeringQueue=queued && ownerInput?.content?.some(block=>block.type==='text' && block.text===queuedQuestion)
+      if (answeringQueue) afterDelivery=req.messages
+      let step=main?(answeringQueue?queuedReply:followup?nextMessage:foreground.shift()):background.shift()
+      if (!main && step===work) {
+        const input=req.messages.flatMap(msg=>msg.content).find(b=>b.type==='text' && b.text.includes('{"prompt":'))
+        assignment=JSON.parse(input.text.slice(input.text.indexOf('{"prompt":')))
+        // Only reproduce the known, local fixture program. Never eval a model's response.
+        if (assignment.pending.length && assignment.pending[0].name!=='run_code') step=assignment.pending
+      }
+      requests.push({main,step})
+      if (step===undefined) errors.push('额外的模型请求')
+      yield *modelStep(step??'意外请求',requests.length,ptc)
+    }
+  }
+  cleanup.push(ctx.llm.registerAdapter(['mock'],new Local()))
+  cleanup.push(ctx.on('agent/inbox/claimed',({agent,turn,message})=>{
+    if (agent.id==='main') claims.push({turn,id:message.id,source:message.source.kind})
+  }))
+  cleanup.push(ctx.on('session/event',(session,event)=>{
+    if (session.id!=='main') {
+      children.add(session.id)
+      if (event.type==='turn/end') childFinished=true
+      return
+    }
+    if (event.type==='user/message' && event.data.source.form==='notice') {
+      notices.push(event.data.content.map(b=>b.text).join(''))
+      summaries.push(event.data.source.summary)
+      triggers.push(event.data)
+    }
+    if (event.type==='tool/call') toolCalls.push(event.data)
+    if (event.type==='deliverables/presented') presented.push(event.data)
+    if (event.type==='turn/end') turnEnds.push(event.data)
+    if (event.type==='assistant/message') {
+      assistant.push({...event.data,surfaceOp:event.surfaceOp})
+      const text=event.data.message.content.filter(b=>b.type==='text').map(b=>b.text).join('')
+      if (text) replies.push(text)
+    }
+    if (event.type==='turn/end' && event.data.reason.kind!=='completed') errors.push(event.data.reason)
+  }))
+  cleanup.push(ctx.on('tools/result',(exec,result)=>{
+    if (exec.name==='companions_concerns' && !result.isError) watchResponses.push(result.value)
+    if (exec.name==='companions_qq' && !result.isError) qqResults.push(result.value)
+    if (result.isError) errors.push([exec.name,result.content])
+  }))
+  if (generationFailure==='approval') cleanup.push(ctx.on('tools/pre-execute',async (exec,next)=>
+    exec.agent.id!=='main' && exec.name==='generate_image'?{kind:'ask'}:next()))
+  // Mirror the canonical DSH write result, separate from its text rendering.
+  // All bytes and the destination are fixed by this fixture, never by a model.
+  if (document) cleanup.push(ctx.tools.register({
+    name:'write',description:'local text output',isConcurrencySafe:()=>true,
+    parameters:{type:'object',required:['file_path','content'],additionalProperties:false,
+      properties:{file_path:{type:'string'},content:{type:'string'}}},
+    output:{schema:{type:'object',required:['path','operation','before','after'],additionalProperties:false,
+      properties:{path:{type:'string'},operation:{type:'string'},before:{type:'null'},after:{type:'string'}}},
+      render:(_args,value)=>[{type:'text',text:'Created file '+value.path}]},
+    async execute(args,exec) {
+      const main=exec.agent.id==='main'
+      executed.push({main,name:'write',args})
+      if (!main) await release.promise
+      assert.deepEqual(args,writeNote.args)
+      await mkdir(join(root,'generated'),{recursive:true})
+      await writeFile(note,writeNote.args.content,{flag:'wx'})
+      return {path:note,operation:'create',before:null,after:writeNote.args.content}
+    },
+  }))
+  for (const name of ['forecast','generate_image','bash']) cleanup.push(ctx.tools.register({
+    name,description:'local fixture',isConcurrencySafe:()=>true,
+    parameters:{type:'object',properties:{day:{type:'number'},prompt:{type:'string'},command:{type:'string'},
+      referenceImages:{type:'array',items:{type:'string'}}},additionalProperties:false},
+    output:{schema:{type:'string'},render:(_args,text)=>[{type:'text',text}]},
+    async execute(args,exec) {
+      const main=exec.agent.id==='main'
+      executed.push({main,name,args})
+      if (!main) await release.promise
+      if (main && steer && args.day===1) exec.agent.steer(createUserMessage({source,content:[{type:'text',text:steer}]}))
+      if (name==='forecast') return '天气回执-'+args.day
+      if (name==='bash') return '模拟编译完成'
+      for (const path of args.referenceImages??[]) observed.push({path,bytes:await readFile(path)})
+      await mkdir(join(root,'generated'),{recursive:true})
+      if (generationFailure!=='no-file') await writeFile(generated,Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64'))
+      if (generationFailure==='no-receipt') return '模拟未确认的生成结果 '+generated
+      return JSON.stringify({files:[{path:generated}]})
+    },
+  }))
+  // Match the plugin service boundary. The host root would allow direct
+  // property access to agents even when the plugin has not injected it.
+  let scoped
+  const plugin=await ctx.plugin({name:'companion-work-fixture',
+    inject:['workspaceRegistry','sessionController','systemPrompt'],
+    apply(scope){
+      scoped=scope
+      scope.effect(()=>registerWork(scope,workspace.id,store,actions))
+      if(identity) scope.effect(()=>registerIdentity(scope,workspace,store))
+    },
+  },{})
+  cleanup.push(()=>plugin.dispose())
+  assert.equal(typeof scoped.get('agents')?.get,'function')
+  const parent=await ctx.agents.create({sessionId:'main',agentOptions:{provider:'mock',model:'weather'},meta:{cwd:root}})
+  cleanup.push(()=>parent.dispose())
+  function ask(text) {
+    parent.agent.followup(createUserMessage({source,content:[{type:'text',text}]}))
+    return parent.agent.whenIdle()
+  }
+  function trace(){return JSON.stringify({executed,replies,notices,steps:requests.map(x=>x.step),stages:voices.map(x=>x.stage),errors})}
+  function checkVoices(...stages) {
+    assert.deepEqual(voices.map(x=>x.stage),stages,trace())
+    for (const call of voices) {
+      assert.equal(call.provider,'mock')
+      assert.equal(call.model,'weather')
+      assert.equal(call.acknowledged,!noStart && call.stage!=='已接手',trace())
+      assert.equal(call.sessionId,undefined)
+      assert.deepEqual(call.tools,[])
+      assert.equal(call.messages.length,1)
+      const [message]=call.messages
+      assert.equal(message.role,'user')
+      assert.equal(message.content.length,1)
+      assert.equal(message.content[0].type,'text')
+      const data=JSON.parse(message.content[0].text)
+      assert.ok(data && typeof data==='object' && !Array.isArray(data))
+      const body=JSON.stringify(data)
+      const {后续来信:later,...material}=data
+      const request=call.system+'\n'+JSON.stringify(material)
+      if (later) {
+        assert.ok(!channel || (document && channel==='wechat'))
+        assert.equal(call.stage,'完成交付')
+        assert.deepEqual(later,['能继续说话吗？'])
+      }
+      assert.ok(!request.includes(root))
+      assert.doesNotMatch(request,/cloud\.png|\.companion-references-|内部构图参数|后台绘图原稿|图片生成成功|天气回执-|能继续说话吗|可以继续聊。|不应进入前台的日志/)
+      assert.doesNotMatch(request,/周末计划\.md|ATTACHMENT:|后台文档交接草稿|报告草稿只在 DSH 展示|文档内容只随文件交付|另外，我想换个话题|行，你想聊什么/)
+      assert.equal(data.原话,steer?speakerText+'\n'+steer:speakerText)
+      if (channel==='qq-group') {
+        assert.ok(request.includes(publicPersona),request)
+        assert.doesNotMatch(request,/专属小星星|私密天气助手|私下叫对方/)
+      } else assert.ok(request.includes(privateName),request)
+      if (call.stage==='完成交付') {
+        if (drawing || document) {
+          assert.equal(data.已核实附件,Number(document)+Number(drawing))
+          assert.equal(data.类型,document?(drawing?'混合附件':'文档'):'图片')
+          assert.equal(data.结果要点,document?'周六先去公园。':undefined)
+        } else assert.equal(data.结果要点,done)
+      } else if (call.stage==='未能执行') {
+        assert.match(body,noStart?/参考照|本人的照片/:generationFailure==='approval'?/审批/:/未能核实|无法核实|未确认/)
+      } else {
+        assert.equal(data.已核实附件,undefined)
+        assert.equal(data.结果要点,undefined)
+      }
+    }
+  }
+  function checkLine(line,expected) {
+    assert.ok(line?.trim(),trace())
+    assert.doesNotMatch(line,/内部构图参数|后台绘图原稿|图片生成成功|cloud\.png|\.companion-references-|模拟服务内部诊断|\[CQ:|已转到后台处理，完成后会在这里告诉你/)
+    assert.ok(!line.includes(root) && !line.includes('我已经完成了。'))
+    if (voiceFailure==='echo') assert.equal(line,expected===received?received:done)
+    else if (!voiceFailure) assert.equal(line,expected,trace())
+    else {
+      assert.notEqual(line,expected)
+      assert.match(line,/^【DSH 状态】/)
+      assert.doesNotMatch(line,/专属小星星|私密天气助手|私下叫对方/)
+    }
+  }
+  // A completion is an ordinary, independent AgentLoop turn. Its input is
+  // only the status. The assistant owns the words and DSH owns the files.
+  function checkDelivery(reply,files=[]) {
+    const summary=generationFailure?'任务未完成':
+      channel==='qq-group'||(!drawing&&!document)?'任务已返回结果':
+      drawing && document?'已备好 2 份混合附件':drawing?'已备好 1 份图片':'已备好 1 份文档'
+    assert.deepEqual(notices,[summary],trace())
+    assert.deepEqual(summaries,[summary])
+    const [trigger]=triggers
+    assert.equal(trigger.source.kind,'plugin:@lemoncat7/dsh-companions')
+    assert.deepEqual(trigger.content,[{type:'text',text:summary}])
+    assert.equal(trigger.source.taskOrigin,claims.find(item=>item.source==='user')?.id)
+    const claimed=claims.filter(item=>item.id===trigger.id)
+    assert.equal(claimed.length,1,trace())
+    const {turn}=claimed[0]
+    assert.ok(claims.some(item=>item.source==='user' && item.turn<turn))
+    assert.equal(claims.some(item=>item.turn===turn && item.source==='user'),false)
+    assert.deepEqual(toolCalls.filter(call=>call.turn===turn),[])
+    const delivered=assistant.filter(event=>event.turn===turn)
+    if (archive==='voice') {
+      assert.equal(delivered.some(event=>event.message.content.some(b=>b.type==='text' && b.text.trim())),false)
+      assert.deepEqual(presented,[])
+      return
+    }
+    assert.equal(turnEnds.find(end=>end.turn===turn)?.reason.kind,'completed',trace())
+    assert.equal(delivered.length,1,trace())
+    const [{message,stream,interrupted,surfaceOp}]=delivered
+    assert.ok(!interrupted && stream.length>0)
+    assert.equal(surfaceOp,'append')
+    assert.equal(message.role,'assistant')
+    assert.equal(message.source.kind,'model')
+    assert.equal(message.source.provider,'mock')
+    assert.equal(message.source.model,'weather')
+    assert.equal(message.content.filter(b=>b.type==='text').map(b=>b.text).join(''),reply,trace())
+    assert.equal(message.content.some(b=>b.type==='tool-call'),false)
+    assert.notEqual(reply,summary)
+    if (files.length) {
+      assert.equal(presented.length,1)
+      assert.equal(presented[0].turn,turn)
+      assert.ok(typeof presented[0].callId==='string' && presented[0].callId.length>0)
+      assert.deepEqual(presented[0].files.map(file=>file.path).sort(),[...files].sort())
+    } else assert.deepEqual(presented,[])
+    if (queueDuringDelivery) {
+      assert.ok(queued)
+      assert.ok(afterDelivery.some(m=>m.role==='assistant' && m.id===message.id && m.content.some(b=>b.text===reply)))
+      assert.equal(afterDelivery.some(m=>m.id===trigger.id),false)
+      const queueClaims=claims.filter(item=>item.id===queued.id)
+      assert.equal(queueClaims.length,1)
+      const next=queueClaims[0].turn
+      assert.ok(next>turn)
+      assert.equal(turnEnds.find(end=>end.turn===next)?.reason.kind,'completed')
+      assert.deepEqual(assistant.filter(event=>event.turn===next).flatMap(event=>event.message.content)
+        .filter(block=>block.type==='text').map(block=>block.text),[queuedReply])
+      assert.deepEqual(replies.slice(-2),[reply,queuedReply])
+      assert.deepEqual(toolCalls.filter(call=>call.turn===next),[])
+    }
+  }
+  async function until(predicate) {
+    for(let i=0;i<200 && !predicate();i++) await delay(20)
+    assert.ok(predicate(),trace())
+  }
+  const original=steps.flat()
+  const expected=original.slice(0,original.length-work.length)
+  const native=(text,from,digest)=>runNativeTurn(scoped,'main',{channel:from,text,digest,partner:binding.id,
+    ...(from==='qq-group'&&{publicPersona}),signal:new AbortController().signal,guard(){},status(){}})
+  // Seed actual channel RPC turns, including their source and completed
+  // assistant response, without mocking the session history reader.
+  seeding=true
+  for (const [index,line] of history.entries()) {
+    const prior=await native(line.text??line,line.channel??channel,String(index+1).repeat(64))
+    await parent.agent.whenIdle()
+    assert.equal(prior.reply,'知道啦。')
+    assert.equal(prior.completion,undefined)
+  }
+  seeding=false
+  replies.length=0
+  claims.length=0
+  if (fastChild) release.resolve()
+  const direct=channel?await native(prompt,channel,'a'.repeat(64)):undefined
+  if (!direct) await ask(prompt)
+  else if (qq || concern) await parent.agent.whenIdle()
+  else {
+    if (!directDocument) assert.equal(direct.reply,replies[0])
+    assert.equal(!!direct.completion,!noStart && !directDocument,trace())
+    if (document && !directDocument) assert.equal(direct.files,undefined,'a handoff must not send files at acknowledgement')
+    await parent.agent.whenIdle()
+  }
+  if (concern) {
+    assert.equal(ctx.tools.get('companions_concerns',parent.agent),undefined)
+    assert.equal(children.size,0)
+    if (concern==='allowed') {
+      assert.deepEqual(errors,[],trace())
+      assert.deepEqual(subscriptions,[{id:'watch',subject:'example/test',kind:'github'}],trace())
+      assert.equal(watchResponses[0].version,1)
+    } else {
+      assert.deepEqual(subscriptions,[],trace())
+      assert.deepEqual(watchResponses,[])
+    }
+    return
+  }
+  if (qq) {
+    assert.equal(ctx.tools.get('companions_qq',parent.agent),undefined)
+    if (qq==='allowed') {
+      assert.deepEqual(errors,[],trace())
+      assert.deepEqual(qqCalls,[{op:'get_qzone_feeds',args:{count:3}}],trace())
+      assert.equal(qqResults.length,3,trace())
+      assert.equal(qqResults[0].actions.length,1)
+      assert.equal(qqResults[1].operation,'get_qzone_feeds')
+      assert.equal(qqResults[2].result.items[0].content,'模拟动态')
+    } else {
+      assert.deepEqual(qqCalls,[])
+      assert.deepEqual(qqResults,[])
+    }
+    assert.equal(children.size,0)
+    return
+  }
+  assert.deepEqual(executed.filter(x=>x.main).map(({name,args})=>({name,args})),expected,trace())
+  async function newerWeChatTurn() {
+    const newer=await native('能继续说话吗？','wechat','b'.repeat(64))
+    await parent.agent.whenIdle()
+    assert.equal(newer.reply,nextMessage,trace())
+    assert.equal(newer.files,undefined)
+    assert.equal(newer.completion,undefined)
+  }
+  if (directDocument) {
+    assert.deepEqual(replies,[noteDraft],trace())
+    checkLine(direct.reply,noteAnswer)
+    assert.deepEqual(direct.files,[note])
+    assert.equal(await readFile(note,'utf8'),writeNote.args.content)
+    followup=true
+    await newerWeChatTurn()
+    checkVoices()
+    assert.deepEqual(notices,[])
+    assert.equal(children.size,0)
+    assert.deepEqual(errors,[])
+    return
+  }
+  if (noStart) {
+    checkVoices('未能执行')
+    checkLine(direct.reply,failure)
+    assert.equal(children.size,0)
+    assert.deepEqual(executed,[])
+    assert.deepEqual(notices,[])
+    assert.equal(replies.length,1)
+    return
+  }
+  if (!work.length) {
+    if (repeat) {
+      foreground.push(...steps,'第二轮也完成')
+      await ask('再复查一次')
+      assert.deepEqual(executed.map(({name,args})=>({name,args})),[...expected,...expected],trace())
+    }
+    assert.equal(children.size,0,trace())
+    assert.deepEqual(replies,repeat?['前台完成','第二轮也完成']:['前台完成'],trace())
+    assert.deepEqual(errors,[])
+    checkVoices()
+    return
+  }
+  checkLine(replies[0],received)
+  if (generationFailure==='approval') {
+    const final=await direct.completion
+    await parent.agent.whenIdle()
+    assert.equal(children.size,1,trace())
+    assert.deepEqual(executed,[],trace())
+    assert.equal(final.files?.length??0,0)
+    checkVoices('已接手','未能执行')
+    checkLine(final.reply,failure)
+    checkDelivery(final.reply)
+    return
+  }
+  await until(()=>executed.some(x=>!x.main))
+  if (fastChild) {
+    await until(()=>notices.length>0)
+    await parent.agent.whenIdle()
+    assert.deepEqual(replies,[received,success])
+  }
+  assert.equal(parent.agent.status,'idle')
+  assert.equal(children.size,1,trace())
+  if (!fastChild) assert.equal(replies.length,1,trace())
+  assert.notEqual(replies[0],'前台完成',trace())
+  assert.equal(requests.filter(x=>x.main).length,steps.length,trace())
+  if (channel==='qq-group') assert.equal(assignment.prompt,speakerText,trace())
+  else assert.ok(assignment.prompt.includes(prompt),trace())
+  if (steer) assert.ok(assignment.prompt.includes(steer),trace())
+  assert.deepEqual(assignment.completed.map(({name,args})=>({name,args})),expected)
+  for (const {name,args,result} of assignment.completed)
+    assert.ok(result.includes(name==='write'?notePath:'天气回执-'+args.day))
+  if (original[0].name==='companions_background') {
+    assert.ok(assignment.prompt.includes(original[0].args.task))
+    assert.deepEqual(assignment.pending,[])
+  } else if (assignment.pending[0]?.name==='run_code') {
+    assert.ok(ptc)
+    for (const {name,args} of work)
+      assert.ok(assignment.pending[0].args.code.includes('tools.'+name+'('+JSON.stringify(args)+')'))
+  } else if (!references.length) assert.deepEqual(assignment.pending,work)
+  if (archive===true) {
+    ctx.workspaceRegistry.archivedSessionIds.push('main')
+    release.resolve()
+    await assert.rejects(direct.completion)
+    assert.deepEqual(notices,[],trace())
+    checkVoices('已接手')
+    return
+  }
+  followup=true
+  if (document) await newerWeChatTurn()
+  else await ask('能继续说话吗？')
+  assert.equal(replies.at(-1),nextMessage,trace())
+  if (fastChild) assert.ok(childFinished)
+  else assert.equal(ctx.agents.get([...children][0])?.status,'running')
+  release.resolve()
+  if (archive==='voice') {
+    await assert.rejects(direct.completion)
+    await parent.agent.whenIdle()
+    checkVoices('已接手','完成交付')
+    checkDelivery()
+    assert.deepEqual(replies,[received,nextMessage])
+    return
+  }
+  await until(()=>!ctx.agents.get([...children][0]))
+  const expectedWork=references.length?[{name:'generate_image',args:{...selfie.args,referenceImages:observed.map(r=>r.path)}}]:work
+  assert.deepEqual(executed.filter(x=>!x.main).map(({name,args})=>({name,args})),expectedWork,trace())
+  assert.equal(children.size,1,trace())
+  assert.equal(requests.filter(x=>!x.main).length,2,trace())
+  const delivered=direct?await direct.completion:undefined
+  await until(()=>notices.length>0)
+  await parent.agent.whenIdle()
+  checkVoices('已接手',generationFailure?'未能执行':'完成交付')
+  assert.equal(notices.length,1,trace())
+  assert.equal(replies.length,queueDuringDelivery?4:3,trace())
+  assert.equal(requests.filter(x=>x.main).length,steps.length+(queueDuringDelivery?2:1),trace())
+  if (generationFailure) {
+    assert.equal(delivered.files?.length??0,0)
+    checkLine(delivered.reply,failure)
+    checkDelivery(delivered.reply)
+    return
+  }
+  const reply=delivered?.reply??success
+  checkLine(reply,success)
+  const expectedFiles=[...(drawing?[generated]:[]),...(document?[note]:[])]
+  checkDelivery(reply,channel==='qq-group'?[]:expectedFiles)
+  if (direct) {
+    if (channel==='wechat' && expectedFiles.length) assert.deepEqual([...delivered.files].sort(),expectedFiles.sort())
+    else assert.equal(delivered.files,undefined)
+    if (document) assert.equal(await readFile(note,'utf8'),writeNote.args.content)
+  }
+  assert.equal(observed.length,references.length)
+  if (references.length) {
+    for (const [i,key] of references.entries()) {
+      assert.ok(observed[i].path.endsWith('/'+key+'.webp'))
+      assert.ok(observed[i].bytes.equals(photos[key].bytes))
+    }
+    assert.deepEqual(await readdir(join(root,binding.id)),[])
+    assert.equal(notices.some(text=>text.includes(generated)),false)
+    assert.doesNotMatch(JSON.stringify([replies,notices]),/\.companion-references-/)
+  }
+}
+
+test('exactly three short calls stay in the foreground and reset next turn',fixture,t=>run(t,{
+  steps:[[day(1),day(2),day(3)]],repeat:true,
+}))
+test('fourth sequential call hands off and the next message runs immediately',fixture,t=>run(t,{
+  steps:[[day(1)],[day(2)],[day(3)],[day(4)]],work:[day(4)],
+}))
+test('owner steering adds context to the handoff without resetting or blocking tool calls',fixture,t=>run(t,{
+  identity:true,steer:'另外要算上周日。',steps:[[day(1)],[day(2)],[day(3)],[day(4)]],work:[day(4)],
+}))
+test('a parallel five-call batch sends only calls four and five to one child',fixture,t=>run(t,{
+  steps:[[day(1),day(2),day(3),day(4),day(5)]],work:[day(4),day(5)],
+}))
+test('a first-call image task runs only in the child',fixture,t=>run(t,{
+  steps:[[image]],work:[image],prompt:'帮我生成一张云朵图片',
+}))
+test('a slow command moves to the child even below the three-call limit',fixture,t=>run(t,{
+  steps:[[day(1),compile]],work:[compile],prompt:'查天气并编译报表',
+}))
+test('a model can hand off a long job before any ordinary calls with companion identity active',fixture,t=>run(t,{
+  identity:true,steps:[[{name:'companions_background',args:{task:'分析下周天气数据并整理详细报告'}}]],work:[day(1)],
+}))
+test('a shared viewer does not start a private companion job',fixture,t=>run(t,{
+  steps:[[image]],source:{kind:'user',principal:{kind:'share-viewer',shareId:'qa',actor:{providerId:'qa',tenantId:'t',subjectId:'v'}}},
+}))
+test('switch off permits image generation and four ordinary calls',fixture,t=>run(t,{
+  steps:[[image,day(1),day(2),day(3),day(4)]],force:false,
+}))
+test('PTC switch off permits calls through the real run_code registry',fixture,t=>run(t,{
+  ptc:true,steps:[[image,day(1),day(2),day(3),day(4)]],force:false,
+}))
+test('PTC counts nested calls once and hands off the fourth tool',fixture,t=>run(t,{
+  ptc:true,steps:[[day(1),day(2),day(3),day(4)]],work:[day(4)],
+}))
+test('separate PTC programs do not consume a slot in addition to their inner calls',fixture,t=>run(t,{
+  ptc:true,steps:[[day(1)],[day(2)],[day(3)],[day(4)]],work:[day(4)],
+}))
+test('PTC forwards an image job immediately while the companion prompt is active',fixture,t=>run(t,{
+  identity:true,ptc:true,steps:[[image]],work:[image],
+}))
+test('a WeChat turn has a foreground receipt and a completion with only this image',fixture,t=>run(t,{
+  channel:'wechat',identity:true,steps:[[image]],work:[image],prompt:'画一朵白云',
+}))
+test('an owner question queued during the real completion gets its own answer and no WeChat files',fixture,t=>run(t,{
+  channel:'wechat',identity:true,queueDuringDelivery:true,steps:[[image]],work:[image],prompt:'帮我画白云',
+}))
+test('WeChat reuses the foreground reply without an extra model call and DSH keeps the document link',fixture,t=>run(t,{
+  channel:'wechat',identity:true,document:true,steps:[[writeNote]],prompt:'整理一份周末计划给我',
+}))
+test('WeChat receives a verified background document after a newer same-channel request',fixture,t=>run(t,{
+  channel:'wechat',identity:true,document:true,steps:[[delegate]],work:[writeNote],prompt:'帮我整理天气报告发过来',
+}))
+test('WeChat gets one mixed handoff with both the image and the written report through PTC',fixture,t=>run(t,{
+  channel:'wechat',identity:true,document:true,ptc:true,steps:[[delegate]],work:[image,writeNote],prompt:'天气报告配图，两个都发来',
+}))
+test('a background ATTACHMENT marker can select this turn’s foreground write, never delivered early',fixture,t=>run(t,{
+  channel:'wechat',identity:true,document:true,steps:[[writeNote],[day(1)],[day(2)],[day(3)]],
+  work:[day(3)],prompt:'写份计划，查完三天天气再一起发给我',
+}))
+for (const generationFailure of ['no-file','no-receipt','approval']) {
+  test('a model cannot claim a successful image without verification ('+generationFailure+')',fixture,t=>run(t,{
+    channel:'wechat',steps:[[image]],work:[image],prompt:'画一朵云',generationFailure,
+  }))
+}
+test('private WeChat portrait gives the child just the companion card and delivers only the generated file',fixture,t=>run(t,{
+  channel:'wechat',identity:true,steps:[[selfie]],work:[selfie],references:['card'],prompt:'给我画一张你的头像',
+}))
+test('private WeChat group portrait preserves card and owner order across PTC and clears both temporary files',fixture,t=>run(t,{
+  channel:'wechat',identity:true,ptc:true,steps:[[selfie]],work:[selfie],references:['card','owner'],prompt:'画一张我们俩的合影',
+}))
+test('QQ group route excludes the private owner reference and returns text only',fixture,t=>run(t,{
+  channel:'qq-group',steps:[[selfie]],work:[selfie],references:['card'],prompt:'我 → @小雨\n画一张我们俩的合影',
+}))
+test('QQ group tools receive only the original multiline request after a quote heading',fixture,t=>run(t,{
+  channel:'qq-group',steps:[[image]],work:[image],prompt:'我引用了小雨的消息\n画一朵云\n署名 @天空',
+}))
+test('QQ group never uses a private nickname in a fallback or notice',fixture,t=>run(t,{
+  channel:'qq-group',voiceFailure:'unsafe',steps:[[image]],work:[image],prompt:'我 → @小雨\n画一朵白云',
+}))
+test('a QQ turn keeps its own receipt after a newer browser message',fixture,t=>run(t,{
+  channel:'qq',identity:true,steps:[[day(1),day(2),day(3),day(4)]],work:[day(4)],
+}))
+test('a child finishing before the acknowledgement never overtakes it or triggers another tool',fixture,t=>run(t,{
+  channel:'wechat',fastChild:true,steps:[[image]],work:[image],prompt:'画一朵白云',
+}))
+test('archiving the original chat suppresses the late channel completion and notice',fixture,t=>run(t,{
+  channel:'qq',archive:true,steps:[[image]],work:[image],
+}))
+test('archiving during delivery leaves only the status trigger, never the answer or file',fixture,t=>run(t,{
+  channel:'wechat',archive:'voice',steps:[[image]],work:[image],prompt:'画一朵云',
+}))
+test('missing owner photo explains the problem without acknowledging or launching a child',fixture,t=>run(t,{
+  channel:'wechat',generationFailure:'missing-owner',steps:[[selfie]],work:[selfie],prompt:'请画一张我的头像',
+}))
+for (const voiceFailure of ['error','unsafe']) {
+  test('an explicit system status preserves image delivery on '+voiceFailure,fixture,t=>run(t,{
+    channel:'wechat',identity:true,voiceFailure,steps:[[image]],work:[image],prompt:'画一朵云',
+  }))
+}
+test('a verified plain answer can match the background report verbatim',fixture,t=>run(t,{
+  channel:'qq',voiceFailure:'echo',steps:[[day(1),day(2),day(3),day(4)]],work:[day(4)],
+}))
+for (const [scenario,history,prompt,references] of [
+  ['continues a portrait',['画一张你的头像'],'再来一张',['card']],
+  ['continues a portrait through two short follow-ups',['画一张你的头像','再来一张'],'？',['card']],
+  ['does not reuse owner consent',['画一张我们俩的合影'],'再来一张',['card']],
+  ['stops on a subject change',['画一张你的头像','画一只猫'],'再来一张',[]],
+  ['does not inherit a QQ request',[{channel:'qq',text:'画一张你的头像'}],'再来一张',[]],
+]) {
+  test('native WeChat history '+scenario,fixture,t=>run(t,{
+    channel:'wechat',identity:true,history,prompt,references,steps:[[selfie]],work:[selfie],
+  }))
+}
+
+const qqStep=args=>[{name:'companions_qq',args}]
+const feedCall=qqStep({action:'call',operation:'get_qzone_feeds',params:{count:3}})
+for(const ptc of [false,true])for(const channel of [undefined,'qq']) {
+  test('SnowLuma scoped tool reads the authorized space through '+(channel??'main')+(ptc?' PTC':' native'),fixture,t=>run(t,{
+    prompt:'看看 QQ 空间的最新动态',qq:'allowed',channel,ptc,identity:true,
+    steps:[qqStep({action:'list',category:'space'}),qqStep({action:'describe',operation:'get_qzone_feeds'}),feedCall],
+  }))
+}
+for(const [name,options] of Object.entries({
+  'visitor':{source:{kind:'user',principal:{kind:'visitor'}}},
+  'group':{channel:'qq-group'},'other platform':{channel:'wechat'},'independent QQ':{channel:'qq',qq:'independent'},
+})) test('SnowLuma denies a tool call from '+name,fixture,t=>run(t,{
+  prompt:'打开 QQ 空间',qq:'denied',...options,steps:[feedCall],
+}))
+
+for (const [name,options] of Object.entries({
+  main:{concern:'allowed',identity:true},ptc:{concern:'allowed',identity:true,ptc:true},
+  group:{channel:'qq-group'},visitor:{source:{kind:'user',principal:{kind:'visitor'}}},
+  channel:{channel:'qq'},unrequested:{prompt:'example/test 发布了什么？'},
+})) test('DSH owner concern scope '+name,fixture,t=>run(t,{
+  prompt:'持续关注 example/test 的正式版',concern:'denied',...options,
+  steps:[[{name:'companions_concerns',args:{action:'add',kind:'github',subject:'example/test'}}]],
+}))

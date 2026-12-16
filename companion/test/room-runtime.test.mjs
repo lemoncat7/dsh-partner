@@ -316,6 +316,21 @@ async function nativeTests(registerRooms,parseRelay,validMentionName,GroupSessio
     assert.match(await ask('还在吗？'),/QQ 连接和群授权/)
   })
 
+  test('room calls and explicit @ use the same aliases without listing them in the model context',async t=>{
+    const {room,rooms,ask,incoming}=await fixture(t)
+    const config=rooms.get(room.id)
+    config.kind='public'
+    config.members[2].wakeAliases=['弟弟','小雨同学','云舟']
+    assert.equal(await ask('弟弟在不','在。'),'小雨：在。')
+    assert.equal(await ask('弟弟','在呢。'),'小雨：在呢。')
+    assert.equal(await ask('@弟弟 @小雨 在吗','在。'),'小雨：在。')
+    assert.doesNotMatch(JSON.stringify(incoming),/小雨同学/)
+    assert.equal(await ask('云舟','嗨'),'云舟：嗨')
+    config.members[0].wakeAliases=['弟弟']
+    assert.match(await ask('弟弟，在吗？'),/多位伙伴/)
+    assert.match(await ask('@弟弟'),/多位伙伴/)
+    assert.equal(await ask('@小雨 你好','好呀'),'小雨：好呀')
+  })
   test('public room: broadcasts proceed in batches of eight on request, invalidated on edits, pauses or a new topic',async t=>{
     const {room,rooms,ask,incoming}=await fixture(t)
     const config=rooms.get(room.id)

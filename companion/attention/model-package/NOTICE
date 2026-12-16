@@ -1,0 +1,21 @@
+BGE small zh v1.5
+
+The BAAI model card identifies the MIT license and refers to the
+FlagEmbedding license reproduced in LICENSE.
+Copyright (c) 2022 staoxiao
+https://huggingface.co/BAAI/bge-small-zh-v1.5
+https://github.com/FlagOpen/FlagEmbedding/blob/master/LICENSE
+
+Xenova provides the ONNX conversion and tokenizer. The model is distributed
+as model.onnx instead of onnx/model_quantized.onnx. Both file contents are
+unchanged. See model-manifest.json for their SHA-256 digests.
+https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781
+
+Chinese BERT vocabulary
+
+The 21,128 WordPiece entries in tokenizer.json match the vocabulary of
+Google's Chinese BERT in token ID order. The vocabulary is represented as
+a JSON mapping in the upstream tokenizer. The Apache License, Version 2.0
+is reproduced in LICENSE-APACHE-2.0.
+https://huggingface.co/google-bert/bert-base-chinese
+https://github.com/google-research/bert/blob/master/LICENSE

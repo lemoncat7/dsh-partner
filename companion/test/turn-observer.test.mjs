@@ -69,7 +69,7 @@ test('the real DSH claim hook publishes input before first assembly, only admitt
   dispatch.emit('agent/inbox/claimed', { turn: 1, message })
   const snapshot = await ctx.systemPrompt.assemble(assembleContextFor(agent))
   assert.equal(snapshot.contexts.find(x => x.name === 'test-recall').text, '第一条输入')
-  send(session, message)
+  const accepted=send(session, message)
   assert.equal(inputs.get('alice'), '第一条输入')
   send(session, user('额外上下文', 'injection'))
   send(session, user('再补充一点'))
@@ -81,7 +81,7 @@ test('the real DSH claim hook publishes input before first assembly, only admitt
   assert.equal(turns.length, 0)
   await settle()
   assert.deepEqual(turns, [{
-    sessionId: 'alice', key: 'alice:' + done.seq, at: done.time,
+    sessionId: 'alice', key: 'alice:' + done.seq, at: done.time, receivedAt:accepted.time,
     prompt: '第一条输入\n再补充一点', reply: '最终\n回复',
   }])
   start(session, 2)

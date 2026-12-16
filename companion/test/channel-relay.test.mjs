@@ -28,11 +28,11 @@ async function wait(check){
 
 // Real protocol frames on a loopback WebSocket. All identities, credentials,
 // LLM, group memberships and QQ delivery confirmations are synthetic.
-async function fixture(t,connections,respond,onRecord,journal,native){
+async function fixture(t,connections,respond,onRecord,journal,native,nativeGroup,model){
   const server=new WebSocketServer({host:'127.0.0.1',port:0})
   await once(server,'listening')
   const clients=new Map(),sends=[],prompts=[],vault=new Map(),actions=[],records=[],directRecords=[],memberChecks=[]
-  let refused=false
+  let refused=false,stickerRefused=false
   server.on('connection',(socket,req)=>{
     const account=req.url.slice(1)
     clients.set(account,socket)
@@ -45,6 +45,9 @@ async function fixture(t,connections,respond,onRecord,journal,native){
         get_friend_list:[{user_id:+owner}],
         get_group_list:[{group_id:+group,group_name:'  周末远足  '},{group_id:+other,group_name:'不可信\n群名'}],
         get_group_member_info:{user_id:params.user_id,group_id:params.group_id},
+        fetch_custom_face_detail:[{emoji_id:'hidden-id',desc:''},{emoji_id:'private',desc:'专属昵称'},
+          {emoji_id:'pink',desc:'欢呼 鼓劲'},{emoji_id:'blue',desc:'捂眼',url:'https://invalid.example/pic'}],
+        send_custom_face:{message_id:stickerRefused?0:-(sends.length+1)},
         send_group_msg:{message_id:refused?0:sends.length+1},
         send_private_msg:{message_id:refused?0:sends.length+1},
       }
@@ -71,7 +74,7 @@ async function fixture(t,connections,respond,onRecord,journal,native){
   const channels=new Channels({get:k=>services[k]},roster,undefined,undefined,event=>{
     records.push(event)
     return onRecord?.(event)
-  },event=>{directRecords.push(event)},journal,native)
+  },event=>{directRecords.push(event)},journal,native,nativeGroup,undefined,model)
   t.after(()=>{
     channels.close()
     for(const client of server.clients)client.terminate()
@@ -111,7 +114,7 @@ async function fixture(t,connections,respond,onRecord,journal,native){
   const idle=()=>wait(()=>[...channels.live.values()].every(item=>!item.serving))
   const recent=(sender=owner,room=group)=>channels.recentGroup(sender,room)
   return {roster,configs,call,prompts,sends,emit,idle,direct,actions,records,directRecords,memberChecks,recent,
-    clients,vault,services,refuse:()=>{refused=true}}
+    clients,vault,services,refuseSticker:()=>{stickerRefused=true},refuse:()=>{refused=true}}
 }
 
 test('one real owner mention may hand off twice, requires confirmed OneBot sends and never learns from the next speaker',async t=>{
@@ -612,7 +615,9 @@ test('community QQ shares public multi-speaker context, silently declines a turn
   assert.equal(prompts.length,4)
   const request=currentRequest(prompts[2])
   assert.equal(request.群友当前发言,'那还要带什么？')
-  assert.deepEqual(request.本群短期上下文,['当前发言者：群友2','群友1：大家觉得周末去哪儿玩?',
+  const stamp=/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} /
+  assert.ok(request.本群短期上下文.slice(1).every(line=>stamp.test(line)))
+  assert.deepEqual(request.本群短期上下文.map(line=>line.replace(stamp,'')),['当前发言者：群友2','群友1：大家觉得周末去哪儿玩?',
     '伙伴回复群友1：先确定一下路线。','群友2：我也想去山里走走'])
   assert.ok(currentRequest(prompts[3]).本群短期上下文.some(line=>line.includes('再带件雨衣')))
   assert.doesNotMatch(JSON.stringify(prompts),/450002|230001|120001|340001|专属昵称|私人设定|一起长大的老友/)
@@ -621,6 +626,42 @@ test('community QQ shares public multi-speaker context, silently declines a turn
   assert.ok(memberChecks.some(p=>p.group_id===+group&&p.user_id===+guest))
   assert.deepEqual(records.map(r=>[r.senderId,!!r.member]),[[owner,false],[guest,true],[guest,true]])
   assert.deepEqual(recent().map(r=>r.prompt),['大家觉得周末去哪儿玩？'])
+})
+
+test('an acknowledged public question anchors one tool-free answer without becoming a shared identity fact',async t=>{
+  const frames=[]
+  const model={enable(){},close(){},status:()=>({phase:'ready'}),
+    decide:async input=>{
+      frames.push(input)
+      return input.dialogue.at(-1)?.speaker===0 ? {route:'gray',score:.73,linked:'self'} : {route:'skip',score:.1}
+    }}
+  const answer='在呀[QQ 表情 呲牙]，喊我有什么事？'
+  const {emit,idle,prompts,sends,recent,roster}=await fixture(t,[{...community,facesEnabled:true}],
+    (_,n)=>[answer,say('听到了。'),quiet][n-1],undefined,undefined,undefined,undefined,model)
+  roster.publicGuidance=async()=>'Public Brain style'
+  emit(0,2221,[bot(0)],'小伙伴在吗')
+  await wait(()=>sends.length===1)
+  await idle()
+  assert.deepEqual(recent(),[])
+  emit(0,2222,[],'就想听你说句话')
+  await wait(()=>sends.length===2)
+  await idle()
+  assert.deepEqual(frames[0].dialogue.map(row=>row.speaker),[1,0])
+  assert.equal(frames[0].dialogue[1].text,answer.normalize('NFKC'))
+  assert.equal(prompts.length,2)
+  const turn=prompts[1]
+  assert.match(turn.system,/Public Brain style/)
+  assert.match(turn.system,/上一句刚回复了当前发言者/)
+  assert.doesNotMatch(turn.system,/本轮群中没有人明确点你|明确 @ 你/)
+  assert.match(currentRequest(turn).本群短期上下文.at(-1),/伙伴回复群友1：.*喊我有什么事/)
+  assert.equal(currentRequest(turn).群友当前发言,'就想听你说句话')
+  assert.deepEqual(turn.tools,[])
+  assert.doesNotMatch(JSON.stringify(turn),/专属昵称|一起长大的老友|230001|120001/)
+  assert.deepEqual(sends[1].params.message,[at(owner),text(' '),text('听到了。')])
+  emit(0,2223,[],'今晚我还有别的事')
+  await wait(()=>prompts.length===3)
+  await idle()
+  assert.equal(sends.length,2)
 })
 
 test('community QQ checks quote recipients and cannot authorize private messages, other rooms or other targets',async t=>{
@@ -1138,6 +1179,7 @@ test('only confirmed owner turns enter the daily journal, mirrored DMs once and 
   assert.equal(journal.rows[0].prompt,'明天去海边吧')
   assert.equal(journal.rows[0].reply,'按时出发吧。')
   assert.equal(journal.rows[0].source,'direct')
+  assert.equal(journal.rows[0].channel,'qq')
   assert.equal(roster.channels.claimed(roster.channels.list()[0],journal.rows[0].key),true)
   assert.match(prompts[0].system,/私人的旅行计划/)
   emit(0,411,[bot(0)],'群友约了出游',guest)
@@ -1147,6 +1189,7 @@ test('only confirmed owner turns enter the daily journal, mirrored DMs once and 
   assert.equal(journal.reads.length,1)
   assert.deepEqual(journal.rows.map(({source,prompt,reply})=>[source,prompt,reply]),[
     ['direct','明天去海边吧','按时出发吧。'],['group','周末去散步','']])
+  assert.equal(journal.rows[1].channel,'qq')
   assert.doesNotMatch(JSON.stringify(prompts.slice(1)),/明天去海边|私人的旅行计划/)
   assert.doesNotMatch(JSON.stringify(journal.rows),/群友约了出游|重复来信/)
   direct(0,413,'这句话不要记录')
@@ -1304,4 +1347,342 @@ test('receipt ownership survives edits but never transfers to a different bound 
   const rebound={...changed,senderId:guest,version:changed.version+1}
   roster.channels.save(rebound)
   assert.equal(roster.channels.claimed(rebound,'receipt'),false)
+})
+
+test('QQ ordinary owner messages get one prepared public reply, no handoff, private settings or memory',async t=>{
+  const turns=[]
+  const nativeGroup=async turn=>{turns.push(turn); return {reply:turn.prepared,guard:turn.guard}}
+  const {emit,sends,prompts,idle,roster}=await fixture(t,[{allGroups:[group],facesEnabled:true},{}],
+    ()=>'刚好赶上了。[QQ 表情 微笑]',undefined,undefined,undefined,nativeGroup)
+  emit(0,91,[],'风好大','223344')
+  emit(0,92,[],'风好大',owner,other)
+  emit(0,93,[],'记住我喜欢下雨天')
+  await wait(()=>sends.length>0)
+  await idle()
+  assert.equal(sends.length,1)
+  assert.equal(prompts.length,1)
+  assert.equal(turns.length,1)
+  assert.equal(turns[0].prepared,'刚好赶上了。[QQ 表情 微笑]')
+  assert.equal(turns[0].input.peers,undefined)
+  assert.doesNotMatch(JSON.stringify(prompts),/一起长大的老友|专属昵称|私人设定|230001|120001/)
+  assert.deepEqual(sends[0].params.message.at(-1),{type:'face',data:{id:'14'}})
+  assert.equal(roster.mind(partner(0)).notes.length,0)
+})
+
+test('QQ sticker choice survives the group decision, stays out of history and never resends acknowledged text',async t=>{
+  const config={allowDirect:true,facesEnabled:true,mentionSender:false,attentionGroups:[group],communityGroups:[group],
+    groupStickersEnabled:true,autonomousActions:true,enabledActions:['fetch_custom_face_detail'],qzoneVisibility:4}
+  const answers=['{"speak":false,"sticker":2}','{"speak":true,"text":"哈哈[QQ表情 呲牙]","sticker":2}',
+    '{"text":"嗯，冲！","sticker":1}','私聊回答。','{"text":"回来啦！","sticker":2}']
+  const {emit,prompts,actions,sends,idle,direct,records,refuseSticker,call}=await fixture(t,[config],()=>answers.shift())
+  assert.deepEqual(await call(0,'sticker-count'),{count:2})
+  await assert.rejects(call(0,'sticker-count',{groupId:group}))
+  assert.equal(sends.length,0)
+  emit(0,1,[],'大家周末想去哪里玩？','420001')
+  await wait(()=>prompts.length===1)
+  await idle()
+  assert.equal(sends.length,0)
+  emit(0,2,[],'你们觉得爬山怎么样？','420001')
+  await wait(()=>sends.length>=2)
+  await idle()
+  assert.equal(prompts.length,2)
+  assert.deepEqual(sends[0].params.message,[text('哈哈'),{type:'face',data:{id:'13'}}])
+  assert.deepEqual(sends[1].params,{group_id:+group,emoji_id:'blue'})
+  emit(0,3,[bot(0)],'一起去吧','420002')
+  await wait(()=>sends.length>=4)
+  await idle()
+  assert.deepEqual(sends[3].params,{group_id:+group,emoji_id:'pink'})
+  assert.match(JSON.stringify(prompts[2].messages),/欢呼.*鼓劲.*捂眼/)
+  assert.doesNotMatch(JSON.stringify(prompts),/hidden-id|专属昵称|example\/pic|blue|pink/)
+  direct(0,4,'晚上好')
+  await wait(()=>sends.length>=5)
+  await idle()
+  assert.doesNotMatch(JSON.stringify(prompts[3]),/欢呼|捂眼|sticker/)
+  refuseSticker()
+  emit(0,5)
+  await wait(()=>sends.length>=7)
+  await idle()
+  assert.match((await call(0,'list')).channels[0].message,/文字已送达.*未确认/)
+  assert.equal(records.at(-1).reply,'回来啦！')
+  assert.doesNotMatch(JSON.stringify(records),/sticker|捂眼|欢呼|speak|pink|blue/)
+  assert.equal(sends.length,7)
+  assert.equal(actions.filter(a=>a==='fetch_custom_face_detail').length,1)
+  assert.equal(prompts.length,5)
+})
+
+test('shared QQ scorer drops passive turns before member lookup and never filters explicit calls',async t=>{
+  const requests=[],owners=new Set()
+  let retries=0
+  const model={
+    enable:(owner,on)=>on?owners.add(owner):owners.delete(owner),close:()=>owners.clear(),
+    status:()=>({phase:'ready',message:'ok'}),retry:()=>{retries++},
+    decide:async input=>{
+      requests.push(input)
+      return requests.length===1?{route:'skip',score:.01}:{route:'gray',score:.72}
+    },
+  }
+  const {call,emit,actions,prompts,memberChecks,sends,idle}=await fixture(t,[community],(_,i)=>i===1?quiet:'好呀',
+    undefined,undefined,undefined,undefined,model)
+  assert.equal(owners.size,1)
+  assert.equal((await call(0,'list')).attention.phase,'ready')
+  await assert.rejects(call(0,'retry-attention',{version:-1}))
+  await call(0,'retry-attention')
+  assert.equal(retries,1)
+  const start=actions.length, checks=memberChecks.length
+  emit(0,2101,[],'明天上午拿快递',guest)
+  await wait(()=>requests.length===1)
+  await delay(35)
+  assert.equal(prompts.length,0)
+  assert.equal(actions.length,start)
+  assert.equal(memberChecks.length,checks)
+  emit(0,2102,[],'有人懂这个吗',owner)
+  await wait(()=>prompts.length===1)
+  await idle()
+  assert.equal(sends.length,0)
+  assert.equal(requests[1].dialogue[0].speaker,2)
+  assert.match(JSON.stringify(prompts[0]),/明天上午拿快递/)
+  assert.doesNotMatch(JSON.stringify(requests),/450002|230001|120001|340001|专属昵称|私人设定|一起长大的老友/)
+  emit(0,2103,[guest],'明天几点出门')
+  emit(0,2104,[bot(0)],'收到',guest)
+  await wait(()=>sends.length===1)
+  await idle()
+  assert.equal(requests.length,2)
+  assert.equal(prompts.length,2)
+  await call(0,'disable')
+  assert.equal(owners.size,0)
+  await assert.rejects(call(0,'retry-attention'))
+  assert.equal(retries,1)
+})
+
+function setWakeAliases(roster,i,wakeAliases) {
+  const {entry,version}=roster.channelProfile(partner(i))
+  roster.change('save',{entry,version,identity:{wakeAliases}},'')
+}
+
+test('QQ exact calls bypass scoring, name plus speech uses the local model with context and Brain voice',async t=>{
+  const scored=[]
+  const model={enable(){},close(){},status:()=>({phase:'ready'}),
+    decide:async input=>{
+      scored.push(input.text)
+      if (input.callScore!==undefined) {
+        assert.deepEqual(input.profile,[])
+        assert.equal(input.name,'')
+        if(input.callScore>.8)return {route:'reply',score:.98}
+      }
+      return {route:'skip',score:0}
+    }}
+  const {roster,emit,idle,prompts,sends}=await fixture(t,[community],()=> '还玩那局吗？',
+    undefined,undefined,undefined,undefined,model)
+  roster.publicGuidance=async()=>'SDK natural reply style'
+  setWakeAliases(roster,0,['弟弟','小舒','Rin'])
+  emit(0,3300,[],'等下打巅峰赛',guest)
+  emit(0,3301,[],'我弟弟今天不在')
+  emit(0,3302,[],'弟弟的漫画还没画完')
+  emit(0,3303,[],'弟弟说他在家')
+  emit(0,3304,[guest],'弟弟')
+  emit(0,3305,[],'弟弟',owner,group,undefined,888880)
+  await wait(()=>scored.length===4)
+  assert.equal(prompts.length,0)
+  assert.deepEqual(scored,['等下打巅峰赛','我弟弟今天不在','的漫画还没画完','说他在家'])
+  for(const [i,word] of ['弟弟','弟弟，在吗？','弟弟你觉得呢','rIN','望舒'].entries()) {
+    emit(0,3310+i,[],word,i%2?guest:owner)
+    await wait(()=>sends.length===i+1)
+    await idle()
+    assert.equal(currentRequest(prompts[i]).群友当前发言,word)
+    assert.match(prompts[i].system,/SDK natural reply style/)
+    assert.match(prompts[i].system,/名字或外号/)
+    assert.match(prompts[i].system,/本条 QQ 消息时间/)
+    assert.doesNotMatch(prompts[i].system,/明确 @ 你|"speak"|小舒|专属昵称|一起长大的老友/)
+  }
+  assert.deepEqual(scored.slice(4),['在吗?','你觉得呢'])
+  assert.match(currentRequest(prompts[0]).本群短期上下文.join(' '),/\d\d:\d\d:\d\d.*等下打巅峰赛/)
+  assert.match(currentRequest(prompts[1]).本群短期上下文.join(' '),/对伙伴：弟弟.*还玩那局吗/)
+  memoryPolicy(roster,'paused')
+  emit(0,3320,[],'小舒',guest)
+  await wait(()=>sends.length===6)
+  await idle()
+  assert.deepEqual(currentRequest(prompts[5]).本群短期上下文,[])
+  memoryPolicy(roster,'review')
+  setWakeAliases(roster,0,[])
+  emit(0,3321,[],'弟弟')
+  await wait(()=>scored.length===7)
+  assert.equal(sends.length,6)
+})
+
+test('local fallback handles short availability greetings during model installation',async t=>{
+  const scored=[]
+  const model={enable(){},close(){},status:()=>({phase:'ready'}),
+    decide:input=>{scored.push(input.text);return input.callScore===undefined?Promise.resolve({route:'skip',score:0}):undefined}}
+  const {roster,emit,idle,prompts,sends}=await fixture(t,[community],()=> '在呢。',
+    undefined,undefined,undefined,undefined,model)
+  setWakeAliases(roster,0,['弟弟'])
+  const ambient=['弟弟在不同的城市','弟弟在不远处','弟弟在不在家我也不知道','我弟弟在不在？']
+  for(const [i,line] of ambient.entries())emit(0,3600+i,[],line)
+  emit(0,3605,[guest],'弟弟在不')
+  emit(0,3606,[],'弟弟在不',owner,group,undefined,998877)
+  const calls=['弟弟在不','弟弟在不？','弟弟在么','弟弟在嘛','弟弟还在不在呀','弟弟在不，来一局？','望舒在不']
+  for(const [i,line] of calls.entries()) {
+    emit(0,3610+i,[],line,i%2?guest:owner)
+    await wait(()=>sends.length>=i+1)
+    await idle()
+    assert.equal(currentRequest(prompts[i]).群友当前发言,line)
+    assert.match(prompts[i].system,/名字或外号/)
+    assert.match(prompts[i].system,/本条 QQ 消息时间/)
+    assert.doesNotMatch(prompts[i].system,/"speak"|明确 @ 你/)
+  }
+  assert.deepEqual(scored.slice(0,4),['在不同的城市','在不远处','在不在家我也不知道','我弟弟在不在?'])
+  assert.equal(scored.length,calls.length+ambient.length)
+  assert.match(currentRequest(prompts[0]).本群短期上下文.join(' '),/弟弟在不同的城市/)
+  assert.equal(sends.length,calls.length)
+  assert.equal(prompts.length,calls.length)
+})
+
+test('an uncertain name shares one public decision and answer, an explicit @ still wins',async t=>{
+  const scored=[]
+  const model={enable(){},close(){},status:()=>({phase:'ready'}),
+    decide:async input=>{
+      scored.push(input)
+      return input.callScore===undefined?{route:'skip',score:.1}:{route:'gray',score:.54}
+    }}
+  const {roster,emit,prompts,sends,idle}=await fixture(t,[community],(_,i)=>[quiet,say('我先来。'),'在呢。'][i-1],
+    undefined,undefined,undefined,undefined,model)
+  setWakeAliases(roster,0,['弟弟','小舒'])
+  emit(0,3700,[],'我家有两个小孩',guest)
+  emit(0,3701,[],'弟弟呢',owner)
+  await wait(()=>prompts.length===1)
+  await idle()
+  assert.equal(sends.length,0)
+  assert.match(prompts[0].system,/在叫你/)
+  assert.doesNotMatch(prompts[0].system,/没有人明确点你|小舒|专属昵称/)
+  assert.ok(scored[1].dialogue.some(line=>line.text.includes('两个小孩')))
+  emit(0,3702,[],'下一轮该谁了',guest)
+  emit(0,3703,[],'弟弟呢',owner)
+  await wait(()=>sends.length===1)
+  await idle()
+  assert.equal(prompts.length,2)
+  assert.match(JSON.stringify(prompts[1].messages),/下一轮该谁了/)
+  emit(0,3704,[bot(0)],'弟弟呢',guest)
+  await wait(()=>sends.length===2)
+  await idle()
+  assert.match(prompts[2].system,/QQ 明确 @ 你/)
+  assert.equal(scored.length,4)
+})
+
+test('shared aliases stay silent, a real name wins, and a native @ can select either peer',async t=>{
+  const {roster,emit,idle,prompts,sends}=await fixture(t,[community,community],()=> '可以。')
+  setWakeAliases(roster,0,['弟弟','清风'])
+  setWakeAliases(roster,1,['弟弟'])
+  for (const i of [0,1]) {
+    emit(i,3400,[],'弟弟',guest)
+    emit(i,3401,[],'清风',guest)
+  }
+  await wait(()=>sends.length>=1)
+  await idle()
+  emit(0,3402,[bot(0)],'弟弟',guest)
+  await wait(()=>sends.length>=2)
+  await idle()
+  assert.deepEqual(sends.map(s=>s.account),[bot(1),bot(0)])
+  assert.match(prompts[1].system,/QQ 明确 @ 你/)
+})
+
+test('an owner alias also works in name-only mode without widening permissions',async t=>{
+  const {roster,emit,idle,prompts,sends}=await fixture(t,[{respondGroups:[group]}],()=> '在呢。')
+  setWakeAliases(roster,0,['弟弟'])
+  emit(0,3500,[],'弟弟',guest)
+  emit(0,3501,[],'弟弟',owner,other)
+  emit(0,3502,[],'弟弟的朋友')
+  emit(0,3503,[],'弟弟在吗')
+  await wait(()=>sends.length===1)
+  await idle()
+  assert.equal(prompts[0].messages[0].content[0].text,'弟弟在吗')
+  assert.match(prompts[0].system,/名字或外号/)
+  assert.equal(prompts.length,1)
+})
+
+test('only eligible ambient QQ turns read public state, obey manual mood and stay silent on revocation',async t=>{
+  const decisions=[],reads=[],pending=Promise.withResolvers()
+  const model={enable(){},close(){},status:()=>({phase:'ready'}),decide:async input=>{
+    decisions.push(input)
+    return decisions.length===1 ? {route:'skip',score:.1} : {route:'reply',score:.9}
+  }}
+  const {emit,roster,prompts,sends,idle}=await fixture(t,[community],(_,n)=>n===2?'可以。':quiet,
+    undefined,undefined,undefined,undefined,model)
+  const id=partner(0)
+  roster.publicGuidance=async()=>'Public SDK'
+  roster.publicState=async key=>{
+    reads.push(key)
+    return reads.length===1?'energized':pending.promise
+  }
+  emit(0,3801,[],'我刚到家',guest)
+  await wait(()=>decisions.length===1)
+  await idle()
+  assert.deepEqual(reads,[])
+  assert.equal(prompts.length,0)
+  emit(0,3802,[],'大家觉得画哪种漫画好？',guest)
+  await wait(()=>prompts.length===1)
+  await idle()
+  assert.match(prompts[0].system,/Public SDK/)
+  assert.match(prompts[0].system,/精力充沛/)
+  assert.equal(sends.length,0)
+  emit(0,3803,[bot(0)],'一起画画吗？',guest)
+  await wait(()=>sends.length===1)
+  await idle()
+  assert.doesNotMatch(prompts[1].system,/精力充沛|自己想接哪一点/)
+  roster.change('mind',{id,version:roster.mindVersion(id),op:'mood',mood:'playful'},'')
+  emit(0,3804,[],'有人喜欢这张图吗？',guest)
+  await wait(()=>prompts.length===3)
+  await idle()
+  assert.equal(currentRequest(prompts[2]).语气参考,'playful')
+  assert.deepEqual(reads,[id])
+  const toggle=enabled=>roster.change('mind',{id,version:roster.mindVersion(id),op:'emotion',enabled},'')
+  toggle(false)
+  emit(0,3805,[],'大家晚上有空吗？',guest)
+  await wait(()=>prompts.length===4)
+  await idle()
+  assert.equal(currentRequest(prompts[3]).语气参考,undefined)
+  assert.deepEqual(reads,[id])
+  toggle(true)
+  roster.groupExpression=()=>({mood:'calm',manual:false})
+  emit(0,3806,[],'周末画展有人去吗？',guest)
+  await wait(()=>reads.length===2)
+  memoryPolicy(roster,'paused')
+  pending.resolve('energized')
+  await idle()
+  assert.equal(prompts.length,4)
+  assert.equal(sends.length,1)
+  assert.doesNotMatch(JSON.stringify(prompts),/私人设定|专属昵称|一起长大的老友|230001|450002/)
+})
+
+test('group Brain guidance is shared, a mood change preserves public turns and a quick memory pause clears them',async t=>{
+  const {call,emit,sends,prompts,idle,roster}=await fixture(t,[community],()=> '左边那个选项。')
+  const id=partner(0)
+  const {entry,version}=roster.channelProfile(id)
+  roster.change('save',{entry,version,identity:{
+    roleText:'望舒，九岁，专属昵称的数字弟弟。嘴快，好胜。喜欢漫画，最爱和专属昵称一起画画。',
+    instructions:'仅私下使用的其他要求',initialRelation:'从小一起长大',
+  }},'')
+  roster.publicGuidance=async()=>'SDK natural reply style'
+  emit(0,3101,[bot(0)],'你会玩这个吗？',guest)
+  await wait(()=>sends.length===1)
+  await idle()
+  assert.match(prompts[0].system,/SDK natural reply style/)
+  assert.match(prompts[0].system,/望舒，九岁。嘴快，好胜。喜欢漫画/)
+  assert.match(prompts[0].system,/本条 QQ 消息时间/)
+  assert.match(prompts[0].system,/QQ 明确 @ 你/)
+  roster.change('mind',{id,version:roster.mindVersion(id),op:'mood',mood:'playful'},'')
+  emit(0,3102,[bot(0)],'刚才说哪个选项？',guest)
+  await wait(()=>sends.length===2)
+  await idle()
+  const current=currentRequest(prompts[1])
+  assert.ok(current.本群短期上下文.some(line=>line.includes('你会玩这个吗')))
+  assert.ok(current.本群短期上下文.some(line=>line.includes('左边那个选项')))
+  assert.equal(current.语气参考,'playful')
+  memoryPolicy(roster,'paused')
+  memoryPolicy(roster,'review')
+  emit(0,3103,[bot(0)],'从头再来',guest)
+  await wait(()=>sends.length===3)
+  await idle()
+  assert.deepEqual(currentRequest(prompts[2]).本群短期上下文,['当前发言者：群友1'])
+  assert.doesNotMatch(JSON.stringify(prompts),/从小一起长大|专属昵称|数字弟弟|仅私下|聊起天气|一起画画|230001|120001|450002/)
+  await call(0,'disable')
 })

@@ -25,6 +25,81 @@ const {createUserMessage}=await host('dsh-llm')
 
 const owner='223301',group='365001',other='365002'
 const bots=['154001','154002'],partners=['new-first','new-second']
+test('real 0.3 AgentLoop makes a recovered QQ group visible without a model step',
+  {skip:!process.env.DSH_TEST_RUNTIME && 'Set DSH_TEST_RUNTIME to the 0.3 host',timeout:15000},async t=>{
+  const {Context}=await host('cordis')
+  const {LlmAdapter}=await host('dsh-llm')
+  const ctx=new Context(),cleanup=[],lifetime=new AbortController()
+  const workspace={id:'companions',sessionIds:[]}
+  const registry={get:id=>id===workspace.id?workspace:undefined,archivedSessionIds:[]}
+  ctx.provide('workspaceRegistry',registry)
+  ctx.provide('workingDirectory',{host:()=>undefined,get:()=>'/tmp',ensure:async()=>'/tmp',set:async()=>{}})
+  const roster=new Roster(':memory:')
+  const groups=new GroupSessions(ctx,workspace,roster.rooms,lifetime.signal)
+  t.after(async()=>{
+    lifetime.abort()
+    await Promise.allSettled(groups.pending())
+    for(const release of cleanup.reverse())await release()
+    roster.close()
+  })
+  let renames=0,modelCalls=0
+  ctx.provide('sessionController',{
+    async create({sessionId}){
+      const live=await ctx.agents.create({sessionId,agentOptions:{provider:'mock',model:'group'},meta:{cwd:'/tmp'}})
+      cleanup.push(()=>live.dispose())
+      workspace.sessionIds.push(sessionId)
+      return {sessionId}
+    },
+    async rename(){if(++renames===1)throw Error('模拟临时故障')},
+    async resolveAgent(id){return {agent:ctx.agents.get(id)}},
+  })
+  for(const name of ['dsh-llm','dsh-session-data-persisted','dsh-session-store','dsh-session-projection',
+    'dsh-system-prompt','dsh-tools','dsh-agent','dsh-agent-loop','dsh-user-approval','dsh-tool-registry-native']){
+    const plugin=await host(name)
+    const loaded=await ctx.plugin(plugin.default??plugin,{})
+    cleanup.push(()=>loaded.dispose())
+  }
+  class Local extends LlmAdapter {
+    async resolveModel(provider,model){return {id:model,name:model,provider}}
+    async *stream(){modelCalls++;throw Error('unexpected model')}
+  }
+  cleanup.push(ctx.llm.registerAdapter(['mock'],new Local()))
+  const origin={partner:partners[0],accountId:bots[0],senderId:owner,groupId:group,eventId:'event',name:'晴岚',prompt:'仅在群里出现'}
+  roster.change('save',{creating:true,entry:{id:origin.partner,name:origin.name,group:'male'},identity:{}},'')
+  const config={channel:'qq',partner:origin.partner,accountId:origin.accountId,senderId:owner,groups:[group],enabled:true}
+  roster.channels.save(config)
+  const links=roster.rooms.groups
+  const previous=links.reserve(origin)
+  links.finish(previous)
+  workspace.sessionIds.push(previous.session)
+  registry.archivedSessionIds.push(previous.session)
+  const reopen=()=>groups.reopenGroup(origin,groups.archivedGroup(group),()=>{})
+  await assert.rejects(reopen(),/模拟临时故障/)
+  const replacement=workspace.sessionIds[1]
+  assert.ok(replacement && replacement!==previous.session)
+  assert.equal(groups.archivedGroup(group),replacement)
+  const results=await Promise.all([reopen(),reopen(),reopen()])
+  assert.deepEqual(results,[true,false,false])
+  assert.equal(await groups.reopenGroup(origin,previous.session,()=>{}),false)
+  assert.deepEqual(workspace.sessionIds,[previous.session,replacement])
+  assert.deepEqual(registry.archivedSessionIds,[previous.session])
+  assert.equal(groups.archivedGroup(group),undefined)
+  const session=ctx.agents.get(replacement).session
+  const events=session.snapshotEvents()
+  assert.equal(ctx.agents.turnBoundaryOf(session).lastTurn,1)
+  assert.equal(events.filter(e=>e.type==='turn/start').length,1)
+  assert.equal(events.find(e=>e.type==='turn/end')?.data.reason.kind,'completed')
+  assert.ok(!events.some(e=>e.type==='step/start' || e.type==='assistant/message'))
+  assert.equal(modelCalls,0)
+  assert.equal(events.filter(e=>e.type==='user/message' && e.data.source.form==='notice').length,1)
+  assert.doesNotMatch(JSON.stringify(events),/仅在群里出现/)
+  registry.archivedSessionIds.push(replacement)
+  const revoked=reopen()
+  roster.channels.save({...config,enabled:false})
+  await assert.rejects(revoked,/授权已变更/)
+  assert.equal(workspace.sessionIds.length,2)
+})
+
 async function wait(check) {
   for(let i=0;i<400;i++){
     if(check())return
@@ -40,16 +115,17 @@ test('QQ uses one native DSH conversation per group, with local-only web turns a
   const server=new WebSocketServer({host:'127.0.0.1',port:0})
   await once(server,'listening')
   const clients=new Map(),sends=[],requests=[],local=[],vault=new Map()
-  let refuse=true
+  let refuse=true,denied='',lookups=0
   server.on('connection',(socket,request)=>{
     const bot=request.url.slice(1)
     clients.set(bot,socket)
     socket.on('message',frame=>{
       const {action,params,echo}=JSON.parse(frame.toString())
+      if(action==='get_group_member_info')lookups++
       const responses={
         get_login_info:{user_id:+bot},get_status:{online:true,good:true},
         get_group_list:[group,other].map(id=>({group_id:+id,group_name:'远足小队'})),
-        get_group_member_info:{user_id:params.user_id,group_id:params.group_id},
+        get_group_member_info:{user_id:String(params.user_id)===denied?0:params.user_id,group_id:params.group_id},
         send_group_msg:{message_id:refuse?0:sends.length+1},
       }
       assert.ok(Object.hasOwn(responses,action),action)
@@ -67,7 +143,7 @@ test('QQ uses one native DSH conversation per group, with local-only web turns a
     const web=JSON.stringify(options.messages).includes('本地讨论')
     if(web)local.push(options)
     else requests.push(options)
-    const text=web?'本地草稿。':'在东门集合。'
+    const text=web?'本地草稿。':options.system?.includes('只输出 JSON')?'{"speak":false}':'在东门集合。'
     yield {type:'block-start',index:0,blockType:'text'}
     yield {type:'text-delta',text,index:0}
     yield {type:'block-end',index:0,block:block(text)}
@@ -87,7 +163,7 @@ test('QQ uses one native DSH conversation per group, with local-only web turns a
         if(!input.signal.aborted)failures.push(error)
         throw error
       }
-    })
+    },groups)
   roster.rooms.groups.recent=(sender,room)=>channels.recentGroup(sender,room)
   t.after(async()=>{
     lifetime.abort()
@@ -260,4 +336,89 @@ test('QQ uses one native DSH conversation per group, with local-only web turns a
   assert.doesNotMatch(JSON.stringify(requests),/私下设定|专属昵称|撤权时仍在排队|历史中的本地草稿/)
   assert.doesNotMatch(JSON.stringify(sends),/本地草稿|本地讨论|重复投递|撤权时仍在排队|宿主指引|group-tool/)
   assert.equal(local.length,1)
+
+  // The sidebar only shows a non-current session after turn/start.
+  // Reproduce idle admission here; a separate test runs the real 0.3 loop.
+  ctx.provide('agents',{turnBoundaryOf:session=>({lastTurn:agents.get(session.id).turn})})
+  const create=ctx.sessionController.create
+  ctx.sessionController.create=async request=>{
+    const result=await create(request)
+    const agent=agents.get(request.sessionId)
+    agent.ctx=ctx
+    agent.followup=message=>{
+      agent.whenIdle=async()=>{
+        agent.whenIdle=async()=>{}
+        const turn=++agent.turn
+        agent.session.append('turn/start',{turn})
+        const decision=await ctx.waterfall('agent/pre-step',{agent,messages:[message]},async()=>assert.fail('unexpected model'))
+        assert.deepEqual(decision,{kind:'enter',messages:[]})
+        agent.session.append('turn/end',{turn,reason:{kind:'completed'}})
+      }
+    }
+    return result
+  }
+  const quiet=id=>{
+    const log=events(id)
+    assert.equal(log.filter(e=>e.type==='turn/start').length,1)
+    const notices=log.filter(e=>e.type==='user/message')
+    assert.equal(notices.length,1)
+    assert.equal(notices[0].data.source.form,'notice')
+    assert.match(notices[0].data.source.summary,/QQ 群有新消息/)
+    assert.equal(log.filter(e=>e.type==='assistant/message').length,0)
+    assert.doesNotMatch(JSON.stringify(log),/被拒绝|不应唤醒|不要记录|静默唤醒|有人知道|另一条|专属昵称|私下设定/)
+    assert.deepEqual(groups.mentions(id).members.map(m=>m.id),[partners[0]])
+  }
+  const old=events(replacement)
+  registry.archivedSessionIds.push(replacement)
+  const beforeQuiet=lookups
+  emit(0,12,'未授权群友不应唤醒',group,[],'256789')
+  emit(0,13,'不要记录这条消息',group,[])
+  denied=owner
+  emit(0,14,'成员核实被拒绝',group,[])
+  await wait(()=>lookups>beforeQuiet)
+  await delay(200)
+  assert.equal(workspace.sessionIds.length,3)
+  denied=''
+  emit(0,10,'归档前重复消息不应唤醒',group,[])
+  emit(0,15,'静默唤醒',group,[])
+  emit(0,16,'另一条',group,[])
+  await wait(()=>workspace.sessionIds.length===4 && !runtimes()[0].serving)
+  const silent=workspace.sessionIds[3]
+  quiet(silent)
+  assert.deepEqual(events(replacement),old)
+  assert.equal(groups.mentions(replacement).kind,null)
+  assert.equal(requests.length,9)
+  assert.equal(submitted.length,7)
+  assert.equal(sends.length,9)
+  const previous=lookups
+  for(let i=20;i<32;i++)emit(0,i,'活跃会话的闲聊',group,[])
+  await delay(330)
+  assert.equal(lookups,previous,'no group lookup for active conversations')
+  assert.equal(workspace.sessionIds.length,4)
+  quiet(silent)
+  emit(0,33,'显式提问继续正常接入')
+  await flush(10)
+  assert.equal(workspace.sessionIds.length,4)
+  assert.match(JSON.stringify(events(silent)),/显式提问继续正常接入/)
+  assert.equal(requests.length,10)
+  assert.equal(submitted.length,8)
+
+  // An authorized community member can wake the archived route even when
+  // the one existing, ordinary attention decision opts to stay silent.
+  registry.archivedSessionIds.push(second)
+  emit(0,34,'有人知道明天会下雨吗？',other,[],'256789')
+  await wait(()=>requests.length===11 && !runtimes()[0].serving)
+  assert.equal(workspace.sessionIds.length,5)
+  const guest=workspace.sessionIds[4]
+  quiet(guest)
+  assert.equal(sends.length,10)
+  assert.equal(submitted.length,8)
+  assert.match(runtimes()[0].state.message,/旁听/)
+  registry.archivedSessionIds.push(guest)
+  workspace.sessionIds.pop()
+  assert.equal(groups.archivedGroup(other),undefined,'moved sessions stay detached')
+  emit(0,35,'嗯',other,[],'256789')
+  await delay(250)
+  assert.equal(workspace.sessionIds.length,4)
+  assert.equal(sends.length,10)
 })

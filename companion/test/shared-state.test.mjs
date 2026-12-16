@@ -86,7 +86,7 @@ test('shared roster merges browser imports, commits images with edits, and prese
   assert.equal((await post('trial',{})).status,403)
   assert.equal((await post('continuity',{op:'list'})).status,403)
   admitted = undefined
-  for (const path of ['state', 'events', 'recent/new-first', 'history/new-first', 'images/upload-' + 'a'.repeat(32)]) {
+  for (const path of ['state', 'events', 'recent/new-first', 'history/new-first', 'session/new-first', 'images/upload-' + 'a'.repeat(32)]) {
     assert.equal((await fetch(url + path, { headers: { 'x-test-role': 'anonymous' } })).status, 401)
     assert.equal((await fetch(url + path, { headers: { 'x-test-role': 'grant' } })).status, 403)
   }
@@ -124,9 +124,9 @@ test('shared roster merges browser imports, commits images with edits, and prese
   assert.equal(saved.first, other.id)
   assert.equal(saved.preferences[entry.id].memoryMode, 'paused')
   assert.equal(saved.preferences[entry.id].mood, true)
-  await t.test('recent excerpts and history use only the linked workspace and bounded native reads', async () => {
+  await t.test('only the explicit current-session view reads DSH when Brain is unavailable', async () => {
     const id = calls[0].session
-    const urlFor = (who) => url + 'recent/' + who.id
+    const urlFor = (who) => url + 'session/' + who.id
     const getRecent = () => fetch(urlFor(entry)).then(r => r.json())
     assert.deepEqual(await fetch(urlFor(other)).then(r => r.json()), { turns: [] })
     const msg = (text) => [{ type: 'text', text }]
@@ -182,13 +182,14 @@ test('shared roster merges browser imports, commits images with edits, and prese
     assert.deepEqual(reads[1], [8840, 160])
     const timeline = url + 'history/' + entry.id
     assert.equal((await fetch(timeline, { headers: { 'x-test-role': 'share-viewer' } })).status, 403)
-    assert.deepEqual(await fetch(url + 'history/' + other.id).then(r => r.json()), { turns: [] })
+    const offline={available:false,turns:[]}
+    assert.deepEqual(await fetch(url + 'history/' + other.id).then(r => r.json()), offline)
+    assert.deepEqual(await fetch(url + 'recent/' + entry.id).then(r => r.json()), offline)
     for (const before of ['', '0', '-1', '1.5', '01', '9007199254740992'])
       assert.equal((await fetch(timeline + '?before=' + before)).status, 400, 'Invalid cursor ' + before)
     assert.equal(reads.length, 2, 'Denied, unlinked and invalid history requests must not read the log')
 
-    // Only the new completed pair qualifies for the timeline. Its evidence key
-    // is the end event, while a cursor at the start cuts the whole pair out.
+    // Even a completed host turn cannot stand in for an Anima grant.
     revision = 'r4'; count = 217
     log.push(line('turn/start', { turn: 3 }, 213), user('下次聊什么？', 214),
       line('assistant/message', { turn: 3, message: { content: msg('一起选本书吧。') } }, 215),
@@ -196,14 +197,12 @@ test('shared roster merges browser imports, commits images with edits, and prese
     const page = await fetch(timeline)
     assert.equal(page.status, 200)
     assert.match(page.headers.get('cache-control'), /no-store/)
-    assert.deepEqual(await page.json(), { turns: [
-      { seq: 216, at: 1214, prompt: '下次聊什么？', reply: '一起选本书吧。', repliedAt: 1215 },
-    ] })
-    assert.deepEqual(await fetch(timeline + '?before=213').then(r => r.json()), { turns: [] })
-    assert.deepEqual(reads.slice(2), [[200, 17], [200, 13]])
+    assert.deepEqual(await page.json(), offline)
+    assert.deepEqual(await fetch(timeline + '?before=213').then(r => r.json()), offline)
+    assert.equal(reads.length,2)
     workspace.sessionIds.splice(0, 1)
     assert.equal((await fetch(urlFor(entry))).status, 409)
-    assert.equal((await fetch(timeline)).status, 409)
+    assert.deepEqual(await fetch(timeline).then(r=>r.json()),offline)
     workspace.sessionIds.push(id)
     assert.deepEqual(await state(), saved)
   })
@@ -212,8 +211,9 @@ test('shared roster merges browser imports, commits images with edits, and prese
   assert.deepEqual(await state(), saved)
   assert.equal((await ok('chat', { id: entry.id })).session, calls[0].session)
   archivedSessionIds.push(calls[0].session)
-  assert.equal((await fetch(url + 'recent/' + entry.id)).status, 409)
-  assert.equal((await fetch(url + 'history/' + entry.id)).status, 409)
+  assert.equal((await fetch(url + 'session/' + entry.id)).status, 409)
+  for(const view of ['recent','history'])
+    assert.deepEqual(await fetch(url+view+'/'+entry.id).then(r=>r.json()),{available:false,turns:[]})
   assert.equal(workspace.sessionIds.length, 1, 'history lookups do not open a new chat')
   const opened = await Promise.all(Array.from({length:8}, () => ok('chat', { id: entry.id })))
   const next = opened[0].session

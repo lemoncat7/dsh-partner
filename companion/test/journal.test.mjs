@@ -59,7 +59,7 @@ async function fixture(t) {
     return journal
   }
   const policy=policy=>store.change('mind',{id,op:'policy',version:store.mindVersion(id),policy},'')
-  return {...api,restart,requests,warnings,state,policy}
+  return {...api,ctx,restart,requests,warnings,state,policy}
 }
 
 test('midnight and the single daily digest timer are tied to Beijing time',async t=>{
@@ -70,6 +70,65 @@ test('midnight and the single daily digest timer are tied to Beijing time',async
   assert.equal(nextDigest(tick-1),tick)
   assert.equal(nextDigest(tick),time(16,'00:10:00'))
   assert.equal(nextDigest(tick+1),time(16,'00:10:00'))
+})
+
+test('an explicit catch-up joins the startup scan through its final save',async t=>{
+  const {DailyJournal,ctx,requests}=await fixture(t)
+  const saved=Promise.withResolvers()
+  const operations=[],finished=[]
+  const store={automaticMemory:()=>true,journalIds:()=>[id]}
+  const engine={enabled:true,async journal(_,query){
+    operations.push(query.op)
+    if (query.op==='days') return {days:[{date:'2026-12-14',status:'pending',version:1,text:'',count:1}]}
+    if (query.op==='sources') return {version:2,items:[entry('a',14,'周六去看海吧')]}
+    return saved.promise
+  }}
+  const journal=new DailyJournal(ctx,store,engine,()=>time(15))
+  const startup=journal.catchUp().then(()=>finished.push('startup'))
+  const explicit=journal.catchUp(id).then(()=>finished.push('explicit'))
+  // All work except the pending save uses synchronous fixtures and microtasks.
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(operations,['days','sources','save'])
+  assert.deepEqual(finished,[])
+  saved.resolve()
+  await Promise.all([startup,explicit])
+  assert.deepEqual(finished.sort(),['explicit','startup'])
+  assert.deepEqual(operations,['days','sources','save'])
+  assert.equal(requests.length,1)
+})
+
+test('owner can page through Brain without a main session, including late and same-time deliveries',{skip},async t=>{
+  const {restart,requests,policy,state}=await fixture(t)
+  state.now=time(15)
+  const j=await restart()
+  const item=(i,changes={})=>({...entry('a',15,'海边散步 '+i),key:i.toString(16).padStart(64,'0'),channel:'qq',...changes})
+  for(let i=1;i<=38;i++) await j.record(id,item(i),()=>true)
+  await j.record(id,item(39,{source:'group',reply:'',at:time(15,'10:00:00')}),()=>true)
+  for (const [index,prompt] of ['这次不记录','不 保存今天的交流','this is off the record'].entries())
+    await j.record(id,item(40+index,{prompt}),()=>true)
+  const latest=await j.history(id,4)
+  assert.equal(latest.available,true)
+  const head=await j.history(id,32)
+  assert.equal(head.turns.length,32)
+  assert.deepEqual(latest.turns,head.turns.slice(0,4))
+  assert.equal(head.before,head.turns.at(-1).seq)
+  const tail=await j.history(id,32,head.before)
+  const rows=[...head.turns,...tail.turns]
+  assert.equal(tail.before,undefined)
+  assert.equal(rows.length,39)
+  assert.equal(new Set(rows.map(turn=>turn.seq)).size,39)
+  assert.equal(rows.at(-1).source,'group')
+  assert.equal(rows.at(-1).reply,'')
+  assert.ok(rows.every(row=>row.channel==='qq' && !('key' in row)))
+  policy('paused')
+  const reopened=await restart()
+  assert.deepEqual(await reopened.history(id,4),latest)
+  assert.deepEqual(await reopened.recall(id),{recent:[],summaries:[]})
+  const [day]=(await reopened.view(id)).days
+  await reopened.manage(id,{...day,op:'delete'},'')
+  assert.deepEqual(await reopened.history(id,32),{available:true,turns:[]})
+  await assert.rejects(reopened.history(id,32,head.before),{status:409})
+  assert.deepEqual(requests,[])
 })
 
 test('daily digests use confirmed events once across restart, with edit and removal fencing stale changes',{skip},async t=>{
@@ -95,7 +154,7 @@ test('daily digests use confirmed events once across restart, with edit and remo
   const input=requests[0].messages[0].content[0].text
   assert.match(input,/周六一起去海边吧/)
   assert.match(input,/我喜欢看海/)
-  assert.doesNotMatch(input,/刚过午夜|授权已撤回|不要记录|群友引用|aaaaaa/)
+  assert.doesNotMatch(input,/刚过午夜|授权已撤回|不要记录|群友引用|aaaaaa|好呀/)
   const j2=await restart()
   await j2.catchUp()
   assert.equal(requests.length,1)

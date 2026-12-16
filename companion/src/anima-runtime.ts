@@ -12,6 +12,8 @@ const commit = /^[0-9a-f]{40}$/
 type Version = { commit: string; version: string; summary: string; previous?: string }
 type Message = Record<string, unknown>
 type Reply = Message & { ok: boolean }
+export type PublicState = 'steady'|'energized'|'subdued'|'tense'
+type StateSample = {commit:string; value:Promise<PublicState|undefined>; until:number}
 type Pending = { resolve: (value: Reply) => void; reject: (e: Error) => void }
 
 // One pipe, one request at a time. Keep Python off the DSH event loop and
@@ -79,6 +81,8 @@ class WorkerPipe {
 export class AnimaRuntime {
   private active: Version | undefined
   private pipe: WorkerPipe | undefined
+  private guidance: {commit:string; value:Promise<string>; retryAt:number} | undefined
+  private readonly samples = new Map<string,StateSample>()
   private candidate: string | undefined
   private running = 0
   private readonly turns = new Map<string,string>()
@@ -99,6 +103,12 @@ export class AnimaRuntime {
     await rt.reload()
     return rt
   }
+  private resetWorker() {
+    this.guidance = undefined
+    this.samples.clear()
+    this.pipe?.close()
+    this.pipe = undefined
+  }
   private async reload() {
     let info: Version | undefined
     try {
@@ -109,8 +119,7 @@ export class AnimaRuntime {
     } catch {}
     if (info?.commit !== this.active?.commit && !this.running && !this.turns.size) {
       this.candidate = undefined
-      this.pipe?.close()
-      this.pipe = undefined
+      this.resetWorker()
       this.active = info
       this.problem = ''
     }
@@ -136,8 +145,7 @@ export class AnimaRuntime {
         if (!this.candidate || body.commit !== this.candidate || !commit.test(this.candidate)) throw httpError(409,'请重新检查更新并确认提交。')
         if (this.running || this.turns.size) throw httpError(409,'有伙伴会话进行中，请等回复完成后再更新。')
         this.installing = true
-        this.pipe?.close()
-        this.pipe = undefined
+        this.resetWorker()
       }
       const args = install ? ['install',this.candidate!] : ['check']
       this.candidate = undefined
@@ -156,13 +164,50 @@ export class AnimaRuntime {
       return {...this.status(),latest:{commit:item.commit,summary:item.summary}}
     } finally { this.busy = this.installing = false }
   }
-  private async send(id:string, data:Message) {
-    if (!this.enabled) throw Error('Anima Brain offline')
+  private async request(data:Message) {
     this.running++
     try {
       this.pipe ??= new WorkerPipe(()=>spawn(this.python,['-I','-B',script('worker'),'--serve',this.root,this.active!.commit],
         {env:childEnv(this.root),windowsHide:true,cwd:this.root,stdio:'pipe'}))
-      const answer=await this.pipe.send({...data,id,namespace:this.namespace})
+      return await this.pipe.send(data)
+    } finally { this.running-- }
+  }
+  publicGuidance():Promise<string> {
+    if (!this.enabled || !this.active) return Promise.resolve('')
+    const {commit} = this.active
+    if (this.guidance?.commit===commit && this.guidance.retryAt>Date.now()) return this.guidance.value
+    // Group messages share only SDK constants, never a prepared private turn.
+    const value = this.request({op:'public-guidance'}).then(answer =>
+      answer.ok && typeof answer.guidance==='string' && answer.guidance.trim() ? answer.guidance : ''
+    ).catch(()=>'').then(text=>{
+      if (this.guidance?.value!==value) return ''
+      if (!text) this.guidance.retryAt = Date.now()+60_000
+      return text
+    })
+    this.guidance = {commit,value,retryAt:Infinity}
+    return value
+  }
+  publicState(id:string):Promise<PublicState|undefined> {
+    if (!this.enabled || !this.active || this.retired.has(id)) return Promise.resolve(undefined)
+    const {commit}=this.active
+    const cached=this.samples.get(id)
+    if (cached?.commit===commit && cached.until>Date.now()) return cached.value
+    // Concurrent groups share the read, never a prepared context or a relationship note.
+    const value:Promise<PublicState|undefined>=this.request({op:'public-state',id,namespace:this.namespace})
+      .then(({ok,state})=>ok && (state==='steady' || state==='energized' || state==='subdued' || state==='tense')
+        ? state : undefined).catch(()=>undefined).then(state=>{
+        const current=this.samples.get(id)
+        if (current?.value!==value || this.active?.commit!==commit || !this.enabled) return
+        current.until=Date.now()+(state ? 180_000 : 60_000)
+        return state
+      })
+    this.samples.set(id,{commit,value,until:Infinity})
+    return value
+  }
+  private async send(id:string, data:Message) {
+    if (!this.enabled) throw Error('Anima Brain offline')
+    try {
+      const answer=await this.request({...data,id,namespace:this.namespace})
       if (!answer.ok && answer.error==='conflict') throw httpError(409,'记忆已更新，请重新打开后再试。')
       if (!answer.ok) throw Error('Anima Brain rejected request')
       this.problem = ''
@@ -171,22 +216,33 @@ export class AnimaRuntime {
       if ((error as {status?:number})?.status===409) throw error
       this.problem = '最近一次原版请求未完成，已保留本地资料。'
       throw error
-    } finally { this.running-- }
+    }
   }
-  async journal(id:string, data:Message & {op:'days'|'record'|'recall'|'sources'|'save'|'invalidate'}) {
+  async journal(id:string, data:Message & {op:'days'|'record'|'recall'|'history'|'sources'|'save'|'invalidate'}) {
     if (this.retired.has(id)) throw httpError(409,'这位伙伴已被移除。')
     return this.send(id,data)
   }
   async prepare(id:string, data:Message) {
     if (this.retired.has(id)) throw Error('Partner removed')
     const result = await this.send(id,{...data,op:'prepare'})
-    if (typeof result.turn!=='string' || !result.context || typeof result.context!=='object') throw Error('Invalid Anima Brain result')
+    // The SDK persists a changed character spec even if the turn is later aborted.
+    this.samples.delete(id)
+    if (typeof result.turn!=='string' || !result.context || typeof result.context!=='object' ||
+        typeof result.guidance!=='string') throw Error('Invalid Anima Brain result')
     this.turns.set(result.turn,id)
-    return {id,turn:result.turn,context:result.context as BrainContext}
+    return {id,turn:result.turn,context:result.context as BrainContext,guidance:result.guidance}
   }
   async finish({id,turn}:Prepared, data?:Message) {
     if (!this.turns.delete(turn)) return
-    try { return await this.send(id,data ? {...data,op:'commit',turn} : {op:'abort',turn}) }
+    try {
+      if (!data) {
+        await this.send(id,{op:'abort',turn})
+        return
+      }
+      const receipt=await this.send(id,{...data,op:'commit',turn})
+      this.samples.delete(id)
+      return receipt as Reply & {assessment:Assessment}
+    }
     catch (err) {
       if (data) {
         await this.send(id,{op:'abort',turn}).catch(()=>{})
@@ -207,6 +263,7 @@ export class AnimaRuntime {
     // Block new prepares before queueing deletion. Otherwise a prepare with a
     // pre-delete snapshot could recreate the SQLite file after the unlink.
     this.retired.add(id)
+    this.samples.delete(id)
     try {
       await this.send(id,{op:'delete'})
       for (const [turn,owner] of this.turns) if (owner===id) this.turns.delete(turn)
@@ -215,11 +272,17 @@ export class AnimaRuntime {
       throw httpError(503,'未能清除这位伙伴的原版记录，暂未删除伙伴。')
     }
   }
-  close() { this.closed = true; this.pipe?.close(); this.turns.clear() }
+  close() { this.closed = true; this.resetWorker(); this.turns.clear() }
 }
 export type BrainContext = {
+  current_date?:string
   current_facts?: Array<{id:string; key:string; revision:number; text:string; category:string}>
   reaction_feedback?: 'boundary' | 'rejected_strategy' | 'correction' | 'acceptance'
   response_style?: string[]
 }
-export type Prepared = {id:string;turn:string;context:BrainContext}
+export type Assessment = {
+  attuned:boolean
+  appraisal:'disabled'|'missing'|'neutral'|'applied'
+  replayed:boolean
+}
+export type Prepared = {id:string;turn:string;context:BrainContext;guidance?:string}

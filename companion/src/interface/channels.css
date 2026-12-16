@@ -7,7 +7,7 @@
 .channel-header{margin:0 0 5px}
 .channel-header strong{font-weight:500;color:#e6ded3;font-size:13px}
 .channel-header button{flex:none;margin-left:auto}
-.channel-tabs{display:grid;grid-template-columns:.8fr .8fr 1fr 1.5fr;gap:3px;padding:4px;background:#0a0c105c;border-radius:12px}
+.channel-tabs{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:3px;padding:4px;background:#0a0c105c;border-radius:12px}
 .channel-tabs .choice{padding:0 2px;min-height:38px}
 .channel-tabs+.channel-status{margin-top:12px}
 #inspect .channel-tabs+.subtle{margin:11px 0}
@@ -58,10 +58,30 @@
 .channel-native-confirm button{min-height:38px}
 .channel-continuity .text-action{margin-top:6px;font-size:13px;color:var(--gold)}
 #inspect .channel-fields textarea{resize:vertical;max-height:8em;min-height:66px}
+.channel-group-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:7px}
+.channel-group-heading label{margin:0}
+.channel-group-heading .text-action,.channel-joined .text-action{font-size:13px;color:var(--gold)}
+.channel-joined{padding:10px;margin:0 0 10px;background:#172e4463;border:1px solid var(--line);border-radius:13px}
+.channel-joined .subtle{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.channel-joined-list{max-height:min(26dvh,212px);overflow:auto;scrollbar-width:thin}
+.channel-joined-list label{
+ display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:9px;align-items:center;
+ margin:3px 0 0;padding:6px 8px;min-height:40px;border-radius:8px;cursor:pointer
+}
+.channel-joined-list label:hover{background:#c7dbff12}
+.channel-joined-list label:has(:checked){background:#ffd9991a;color:var(--gold)}
+.channel-joined-list label:has(:disabled){opacity:.55;cursor:default}
+.channel-joined-list input{width:17px;height:17px;accent-color:#f5d49a;margin:0;cursor:inherit}
+.channel-joined-list span{overflow-wrap:anywhere}
+.channel-joined-list small{font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.channel-joined-list .text-action{width:100%}
 .channel-relay{margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
 .channel-relay strong{font-weight:500;color:var(--gold)}
 .channel-group-row{display:grid;grid-template-columns:minmax(0,1fr) clamp(118px,33vw,175px) clamp(48px,14vw,76px);align-items:center;justify-items:center;gap:6px;color:#f1edf4;font-size:13px}
 .channel-group-row>:first-child{justify-self:start;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.channel-group-title{min-width:0;max-width:100%}
+.channel-group-title:has(b){font-size:11px;color:var(--muted)}
+.channel-group-title b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;color:var(--ink)}
 .channel-group-options{max-height:228px;overflow:auto;scrollbar-width:thin}
 .channel-group-options .channel-group-row{border-bottom:1px solid var(--line)}
 .channel-group-row label{display:grid;place-items:center;margin:0;width:100%;min-height:41px;cursor:pointer}
@@ -85,4 +105,125 @@
  .channel-tabs .choice{font-size:12px;min-height:40px}
  .channel-status{padding:10px}
  .channel-status .channel-actions button{min-height:41px}
+}
+
+/* QQ keeps a single draft while moving between its sections. */
+#inspect[data-sheet=channels]:has(.qq-fields){width:min(540px,calc(100vw - 28px))}
+.channel-header [data-op=qq-back]{display:inline-flex;gap:6px;align-items:center;margin:0;flex:none;padding-left:1px}
+.channel-header [data-op=qq-back] .key-arrow{transform:rotate(-135deg);width:7px;height:7px;margin-left:2px}
+.channel-header [data-op=qq-back]:not([hidden])+strong{font-size:15px;color:var(--ink)}
+.channel-header[data-draft] strong::after{content:'';display:inline-block;width:6px;height:6px;vertical-align:3px;margin-left:7px;border-radius:50%;background:var(--gold)}
+.channel-panel:has(.qq-fields) .channel-status{grid-template-columns:auto minmax(0,1fr) auto;gap:4px 11px;margin-top:12px}
+.channel-panel:has(.qq-fields) .channel-status .channel-actions:not(.channel-confirm){grid-column:3;grid-row:1;gap:4px;margin:0}
+.channel-panel:has(.qq-fields) .channel-status .channel-actions button{min-width:0;padding-inline:9px}
+.channel-panel:has(.qq-fields) .channel-status .channel-actions button.remove{padding-inline:5px}
+.qq-menu{display:grid}
+.qq-fields :is(.qq-menu,.qq-categories) h3{margin:13px 0 3px;font-size:13px;letter-spacing:.05em}
+.qq-destination{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;text-align:left;gap:14px;min-height:58px;padding:6px 8px;border-radius:0}
+.qq-destination+.qq-destination{border-top:1px solid #dfefff21}
+.qq-destination .mark{width:19px;color:#ffe0b1}
+.qq-destination span{font-weight:550;font-size:15px}
+.qq-destination small{display:block;font-weight:400;font-size:12px;line-height:1.6;margin-top:1px;color:#c9d9ea}
+.qq-destination .key-arrow{color:var(--muted)}
+.qq-destination:is(:hover,:focus-visible){background:#cfedff0a}
+.qq-destination:is(:hover,:focus-visible) span{color:var(--gold)}
+.qq-fields .channel-policy-actions .outline{margin-right:auto}
+.qq-fields .channel-policy-actions .channel-feedback{overflow-wrap:anywhere}
+.qq-page{padding-top:5px}
+.qq-page>.enable-role{padding:9px 0 3px;margin:4px 0 2px;min-height:40px}
+.qq-page+.qq-page{min-height:0}
+.qq-page .channel-direct-message{margin:9px 0}
+.qq-page .channel-warning{margin-top:7px}
+.qq-page .channel-group-heading{margin-top:10px}
+.qq-page .channel-group-heading+.channel-joined{margin-top:4px}
+.qq-page>.subtle:first-child{margin:10px 0}
+.qq-page .channel-group-heading .text-action:disabled{color:var(--muted)}
+.qq-page [aria-label="选择已读取的音色"]{margin-top:12px}
+.qq-attention{margin:12px 0 16px;padding:12px 14px;background:linear-gradient(115deg,#bddbff12,#14273921);
+ border:1px solid #dbefff2e;border-radius:13px;font-size:13px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.qq-model-title,.qq-model-current{display:flex;justify-content:space-between;align-items:center;gap:4px 8px;flex-wrap:wrap}
+.qq-model-title strong{font-size:14px;font-weight:600}
+.qq-attention small{color:var(--muted);font-size:12px}
+.qq-model-info{display:block;text-wrap:balance}
+.qq-model-current{min-height:32px}
+.qq-model-status::before{content:'';display:inline-block;vertical-align:2px;width:6px;height:6px;margin-right:7px;border-radius:50%;background:var(--muted)}
+.qq-attention[data-phase=ready] .qq-model-status::before{background:#9de1c5;box-shadow:0 0 7px #72d7bb78}
+.qq-attention[data-phase=error] .qq-model-status::before{background:#ffaea0}
+.qq-attention[data-working] .qq-model-status::before{background:#ffd8a6;box-shadow:none}
+.qq-model-current .text-action{min-height:34px;padding:0 2px;color:var(--gold);font-size:12px}
+.qq-model-notice{color:#b8f1d6;margin-top:4px;font-size:12px}
+.qq-model-notice[data-warning]{color:#ffe0af}
+.qq-model-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:10px}
+.qq-model-actions button{min-height:38px;padding:0 6px;border-radius:9px}
+.qq-model-actions [data-op=train-attention]{background:#c9e1ff1c;border-color:#c2dfff66}
+.qq-model-actions [data-op=train-attention]:hover:enabled{background:#d6e9ff2e}
+.qq-guide{margin-top:12px;font-size:13px;border-top:1px solid #dfefff23;padding:6px 0}
+.qq-guide summary{line-height:2.5;color:var(--gold)}
+.qq-guide summary:hover{color:var(--ink)}
+.qq-fields .channel-relay{margin-top:8px;padding-top:6px}
+.qq-fields .channel-relay>input{margin:5px 0 9px}
+.qq-fields .channel-group-options{scroll-padding-block:6px}
+@media(max-width:600px){
+ #inspect[data-sheet=channels]:has(.qq-fields){width:100%}
+ .qq-destination{padding-inline:4px;gap:12px}
+ .channel-panel:has(.qq-fields) .channel-status{gap:2px 9px}
+ .channel-panel:has(.qq-fields) .channel-status .channel-actions button{padding-inline:8px}
+ .channel-header [data-op=qq-back]:not([hidden])+strong{font-size:14px}
+}
+@media(max-width:365px){
+ .channel-panel:has(.qq-fields) .channel-status{grid-template-columns:auto minmax(0,1fr)}
+ .channel-panel:has(.qq-fields) .channel-status .channel-actions:not(.channel-confirm){grid-column:1/-1;grid-row:auto}
+ .channel-header [data-op=qq-back]:not([hidden])+strong{font-size:13px}
+ .channel-tabs .choice{font-size:11px}
+ .qq-destination{min-height:58px}
+ .qq-fields .channel-policy-actions .primary,.qq-fields .channel-policy-actions .outline{padding-inline:10px;min-width:0}
+}
+
+/* One compact index, one searchable list. Keep scope and status next to the
+   relevant controls, including when the host has a narrow side panel. */
+.qq-capability-panes>.enable-role{margin:9px 0 0;padding:0;line-height:1.5}
+.qq-capability-panes>.enable-role span{font-size:15px}
+.qq-capability-panes>.enable-role small{margin-top:3px}
+.qq-capability-hint{color:#c0e2ff}
+.qq-tools{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:7px;margin:12px 0}
+.qq-tools .text-action{padding-inline:5px;white-space:nowrap}
+.qq-tools button[aria-pressed=true]{background:#ffe0a619;box-shadow:inset 0 0 0 1px #ffe0a63d}
+#inspect #qq-action-search{padding:7px 10px;min-height:39px}
+.qq-purpose{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.qq-category:last-child:nth-child(odd){grid-column:1/-1}
+.qq-category{display:flex;align-items:center;justify-content:start;text-align:left;border:1px solid #d6e9ff2b;padding:8px 11px;gap:9px;min-height:43px;background:linear-gradient(130deg,#deefff10,#d0e9ff05)}
+.qq-category:hover,.qq-category:focus-visible{background:#eff8ff14}
+.qq-category .key-arrow{flex:none;width:5px;height:5px;margin-right:2px;color:var(--muted)}
+.qq-category small{font-size:12px;white-space:nowrap;margin-left:auto;color:var(--muted);font-variant-numeric:tabular-nums}
+.qq-category[data-selected]{border-color:#f2d49565;background:linear-gradient(125deg,#ffe8c717,#ede2cc0d)}
+.qq-category[data-selected] small{color:var(--gold)}
+.qq-section{justify-content:start;margin-bottom:0;gap:14px}
+.qq-section button{display:flex;align-items:center;gap:4px;margin:0}
+.qq-section .key-arrow{transform:rotate(-135deg);margin:0}
+.qq-section strong{font-size:15px;color:var(--ink)}
+.qq-section+.subtle{margin:1px 0 8px}
+.qq-scope{display:grid;align-items:center;gap:10px;grid-template-columns:minmax(0,1fr) minmax(110px,40%);margin:12px 0}
+.qq-scope label{margin:0}
+#inspect #channel-qzoneVisibility{padding:6px 9px;min-height:38px}
+.qq-capability-panes .channel-group-heading{margin-bottom:10px}
+.qq-capability-panes .channel-group-heading .text-action{white-space:nowrap}
+.qq-action-list,.qq-history{max-height:min(31dvh,300px);overflow:auto;scrollbar-width:thin;scroll-padding:8px}
+.qq-action-list .qq-action{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:12px;margin:0;padding:9px 2px;min-height:48px;border-top:1px solid #dfefff23;font-size:13px}
+.qq-action:hover{background:#edf8ff08}
+.qq-action small,.qq-history-item small{margin:0;padding:2px 7px;border-radius:6px;background:#b2e9ff17;color:#cdf4ff;font-size:11px;white-space:nowrap}
+.qq-action[data-effect=write] small,.qq-history-item[data-result=pending] small{background:#ffd6a71a;color:#ffe1a8}
+.qq-action[data-effect=destructive] small,.qq-history-item:is([data-result=unknown],[data-result=failed]) small{background:#ffb9ab18;color:#ffcac2}
+.qq-history-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 12px;padding:9px 0;border-bottom:1px solid #dfefff23;font-size:13px}
+.qq-history-item time{grid-column:1;font-size:12px;color:var(--muted)}
+.qq-history-item small{grid-column:2;grid-row:1/3;align-self:center}
+@media(max-width:440px){
+ .qq-category{padding:7px 9px;gap:6px;font-size:13px}
+ .qq-category .key-arrow{display:none}
+ .qq-tools{gap:5px}
+ #inspect #qq-action-search{padding-left:7px}
+}
+@media(max-width:365px){
+ .qq-category{padding-inline:6px;font-size:12px}
+ .qq-category small{font-size:11px}
+ .qq-tools .text-action{font-size:12px;padding-inline:4px}
 }

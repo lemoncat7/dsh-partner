@@ -1,7 +1,20 @@
 'use strict';
 
-const identityFields=['drive','roleText','instructions','initialRelation','address','voice','boundary','groupPersona','chatStyle'];
+const identityFields=['drive','roleText','instructions','initialRelation','address','voice','boundary','chatStyle'];
 const fieldFor=key=>key==='lore'?get('lore-hint'):get('partner-'+key);
+const wakeAliasInput=fieldFor('wakeAliases');
+wakeAliasInput.oninput=()=>{
+  if (!wakeAliasInput.hasAttribute('aria-invalid')) return;
+  wakeAliasInput.removeAttribute('aria-invalid');
+  get('editor-error').hidden=true;
+};
+const legacyToggle=get('role-legacy-toggle');
+function showLegacyRole(open) {
+  get('role-legacy').hidden=!open;
+  legacyToggle.setAttribute('aria-expanded',String(open));
+  legacyToggle.textContent=open?'收起旧群聊设定':'查看旧群聊设定';
+}
+legacyToggle.onclick=()=>showLegacyRole(get('role-legacy').hidden);
 const scroller=editor.querySelector('.edit-content');
 const profileFeedback=get('profile-feedback');
 let feedbackTimer;
@@ -21,20 +34,17 @@ function showFeedback(message,row) {
   }
   feedbackTimer=setTimeout(clearFeedback,2200);
 }
-function showSection(section) {
-  for (const item of scroller.children) item.hidden=item!==section;
-  get('editor-title').textContent=section.dataset.focused || section.dataset.title || (editTarget?'编辑资料':'创建伙伴');
-  scroller.scrollTop=0;
-}
 function focusField(key) {
   const field=fieldFor(key);
-  showSection(field.closest('section'));
+  const fold=field.closest('details');
+  if (fold) fold.open=true;
   field.focus({preventScroll:true});
-  if (field.getBoundingClientRect().bottom>scroller.getBoundingClientRect().bottom) {
+  const bounds=field.getBoundingClientRect(),viewport=scroller.getBoundingClientRect();
+  if (bounds.top<viewport.top || bounds.bottom>viewport.bottom) {
     field.scrollIntoView({block:'center'});
   }
 }
-function openEditor(partner,key='name',back,title) {
+function openEditor(partner,key='name',back) {
   clearFeedback();
   setSettingsBack(editor,back);
   editTarget=partner;
@@ -47,43 +57,43 @@ function openEditor(partner,key='name',back,title) {
   fieldFor('description').value=partner?.bio || '';
   fieldFor('group').value=partner?.group || 'female';
   const identity=identityFor(partner);
+  wakeAliasInput.removeAttribute('aria-invalid');
+  wakeAliasInput.value=(identity.wakeAliases||[]).join('，');
+  get('role-address-title').textContent=partner?'专属关系':'专属称呼与关系';
+  // Preserve the original group text as a read-only fallback. Only roleText is edited.
+  get('role-legacy-text').textContent=identity.groupPersona||'';
+  legacyToggle.hidden=!identity.groupPersona;
+  showLegacyRole(false);
   for (const field of identityFields) fieldFor(field).value=identity[field] || '';
   fieldFor('enabled').checked=identity.enabled!==false;
+  fieldFor('forceBackground').checked=identity.forceBackground!==false;
   for (const field of styleSwitches) fieldFor(field).checked=identity[field]??(field==='narration');
   fieldFor('length').value=identity.length || 'adaptive';
   get('legacy-style').hidden=!identity.voice&&!identity.chatStyle;
-  // The profile opens the full form. A directory shortcut edits just its own controls.
-  const persona=get('section-persona');
-  const selected=fieldFor(key);
-  const basic=get('section-basic');
-  const relation=get('section-address');
-  // Use the same fields on the creation form and in the relationship shortcut.
-  basic.after(relation);
-  const oneField=title && basic.contains(selected);
-  if (!title && key==='name') {
-    basic.append(relation);
-    relation.hidden=false;
+  // Creation reuses the same fields. Editing only exposes one section.
+  const section=fieldFor(key).closest('section');
+  for (const item of scroller.children) {
+    item.hidden=partner?item!==section:!['section-basic','section-role','section-address'].includes(item.id);
   }
-  const portraitFields=basic.querySelector('.appearance-fields');
-  portraitFields.hidden=oneField && key!=='name';
-  get('role-fields').hidden=oneField && key==='name';
-  get('legacy-role').hidden=!oneField || !fieldFor('role').value;
-  get('legacy-drive').hidden=!oneField || !identity.drive;
-  if (oneField) basic.dataset.focused=title;
-  else delete basic.dataset.focused;
-  persona.dataset.focused=title || '';
-  for (const item of persona.children) {
-    const existingBoundary=key==='instructions' && identity.boundary &&
-      (item.id==='partner-boundary'||item.htmlFor==='partner-boundary');
-    item.hidden=!existingBoundary && !item.contains(selected) && item.htmlFor!==selected.id;
+  get('editor-title').textContent=partner?section.dataset.title:'创建伙伴';
+  get('profile-extras').hidden=!partner;
+  get('legacy-role').hidden=!fieldFor('role').value;
+  get('legacy-drive').hidden=!identity.drive;
+  get('legacy-boundary').hidden=!identity.boundary;
+  get('address-fields').open=!!partner;
+  get('address-fields').querySelector('summary').hidden=!!partner;
+  for (const id of ['agreements','world-list']) {
+    get(id).hidden=!partner;
+    get(id).open=false;
   }
-  const section=selected.closest('section');
-  get('try-role').hidden=['enabled','description'].includes(key)||(key==='name'&&oneField);
-  showSection(section);
+  get('try-role').hidden=!!partner && ['section-basic','section-persona'].includes(section.id);
+  fieldFor('roleText').rows=partner?7:4;
+  updateAgreementState();
   loreArea.replaceChildren();
   if (!get('world-list').closest('[hidden]')) for(const item of identity.lore || []) loreEditor(item);
   countLore();
-  if (!portraitFields.closest('[hidden]')) picker.open(partner);
+  originalLore=draftValue(loreArea);
+  if (!get('section-basic').hidden) picker.open(partner);
   else {
     picker.reset();
     get('portrait-picker').hidden=true;
@@ -91,8 +101,9 @@ function openEditor(partner,key='name',back,title) {
   }
   get('editor-error').hidden=true;
   get('save').textContent=partner?'保存':'创建伙伴';
-  rememberDraft(editor,section);
+  rememberDraft(editor,partner?section:scroller);
   editor.showModal();
+  scroller.scrollTop=0;
   focusField(key);
 }
 
@@ -106,12 +117,13 @@ function finishEdit(message) {
     showFeedback(message);
   }
 }
-async function savePartner(partner,identity,creating=false,image) {
+async function savePartner(partner,identity,creating=false,image,ownerPhoto) {
   const result=await portraits.host('save-partner',{entry:serializePartner(partner),creating,
-    version:partner.version,identity,image});
+    version:partner.version,identity,image,ownerPhoto});
   localEpoch++;
   partner.version=result.version;
   (preferences[partner.id] ??= {}).identity={...identityFor(partner),...identity};
+  if (ownerPhoto!==undefined) preferences[partner.id].hasOwnerPhoto=!!ownerPhoto;
 }
 editForm.onsubmit=async event=>{
   event.preventDefault();
@@ -137,7 +149,7 @@ editForm.onsubmit=async event=>{
   picker.setSaving(true);
   editForm.inert=true;
   try {
-    await savePartner(partner,draft.changes,!editTarget,chosen.image);
+    await savePartner(partner,draft.changes,!editTarget,chosen.image,picker.ownerPhoto());
   } catch (error) {
     invalidateRoster();
     errorBox.textContent=error.message || '保存失败，请重试。';
@@ -167,9 +179,15 @@ editForm.onsubmit=async event=>{
 };
 
 const styleSwitches=['narration','segmentedReplies'];
+function updateAgreementState() {
+  const filled=fieldFor('instructions').value.trim() || fieldFor('boundary').value.trim();
+  get('agreement-state').textContent=filled?'已设置':'选填';
+}
+get('agreements').addEventListener('input',updateAgreementState);
 const loreArea=get('lore-items');
+let originalLore;
 function countLore() {
-  get('lore-count').textContent=String(loreArea.childElementCount);
+  get('lore-count').textContent=loreArea.childElementCount?loreArea.childElementCount+' 条':'选填';
   get('add-lore').disabled=loreArea.childElementCount>=40;
 }
 function loreEditor(item) {
@@ -179,6 +197,11 @@ function loreEditor(item) {
     const value=make(key==='content'?'textarea':'input');
     value.dataset.key=key;
     value.value=key==='keywords'?item?.keywords.join('，')||'':item?.[key]||'';
+    // Old imports may contain punctuation inside a single keyword.
+    if (key==='keywords' && item) {
+      value.defaultValue=value.value;
+      value.originalKeywords=item.keywords;
+    }
     value.maxLength=max;
     value.placeholder=prompt;
     value.setAttribute('aria-label',prompt);
@@ -204,10 +227,13 @@ function readLore() {
   for(const row of loreArea.children){
     const value=key=>row.querySelector('[data-key='+key+']').value.trim();
     const title=value('title'),content=value('content');
-    const keywords=[...new Set(value('keywords').split(/[,，、\n]/u).map(s=>s.trim()).filter(Boolean))];
+    const field=row.querySelector('[data-key=keywords]');
+    const keywords=field.originalKeywords && field.value===field.defaultValue
+      ? field.originalKeywords
+      : [...new Set(value('keywords').split(/[,，、\n]/u).map(s=>s.trim()).filter(Boolean))];
     if (!title&&!content&&!keywords.length) continue;
     if (!title||!content||!keywords.length||keywords.length>8||keywords.some(word=>word.length>80)){
-      showSection(get('section-persona'));
+      get('world-list').open=true;
       row.scrollIntoView({block:'center'});
       get('editor-error').textContent='请补全背景和标题，关键词为 1 至 8 个。';
       get('editor-error').hidden=false;
@@ -225,19 +251,32 @@ function editorDraft() {
   const prior=identityFor(editTarget);
   // Other sheets may carry older values. Submit only the open sheet's fields.
   const changes={};
+  if (!wakeAliasInput.closest('[hidden]') && wakeAliasInput.value!==(prior.wakeAliases||[]).join('，')) {
+    try {
+      changes.wakeAliases=wakeRules.normalizeWakeAliases(wakeAliasInput.value.split(/[,，、]/u).map(s=>s.trim()).filter(Boolean));
+    } catch (error) {
+      wakeAliasInput.setAttribute('aria-invalid','true');
+      get('editor-error').textContent=error.message;
+      get('editor-error').hidden=false;
+      focusField('wakeAliases');
+      return;
+    }
+  }
   for (const key of identityFields) {
     const field=fieldFor(key);
     if (field.closest('[hidden]')) continue;
     const value=field.value.trim();
-    if (value || prior[key]!==undefined || key==='roleText') changes[key]=value;
+    if (value!==(prior[key]||'').replace(/\r\n?/g,'\n') || (!editTarget && key==='roleText')) changes[key]=value;
   }
   if (!editTarget) changes.length='adaptive';
-  if (!get('world-list').closest('[hidden]')) {
+  if (!get('world-list').closest('[hidden]') && draftValue(loreArea)!==originalLore) {
     const lore=readLore();
     if (!lore) return;
     changes.lore=lore;
   }
   if (!fieldFor('enabled').closest('[hidden]')) changes.enabled=fieldFor('enabled').checked;
+  const background=fieldFor('forceBackground');
+  if (!background.closest('[hidden]') && background.checked!==(prior.forceBackground!==false)) changes.forceBackground=background.checked;
   if (!get('expression').closest('[hidden]')) {
     changes.length=fieldFor('length').value;
     for (const field of styleSwitches) changes[field]=fieldFor(field).checked;
@@ -247,6 +286,7 @@ function editorDraft() {
 
 const trial=get('trial');
 const trialInput=get('trial-input');
+const trialAudience=get('trial-audience');
 const trialResult=get('trial-result');
 const trialSubmit=get('trial-submit');
 let trialDraft;
@@ -258,6 +298,7 @@ function clearTrialResult() {
 }
 function trialBusy(busy) {
   trialInput.readOnly=busy;
+  trialAudience.inert=busy;
   get('trial-examples').inert=busy;
   trialSubmit.textContent=busy?'停止':'试一句';
 }
@@ -277,29 +318,38 @@ trial.addEventListener('close',()=>{
 });
 trialInput.oninput=clearTrialResult;
 get('try-role').prepend(mark('dialogue'));
-get('try-role').onclick=()=>{
+get('try-role').onclick=()=>openTrial('direct');
+function openTrial(audience) {
   const draft=editorDraft();
   if(!draft)return;
-  const group=!get('section-groupPersona').hidden;
   const name=fieldFor('name').value.trim() || '伙伴';
   trialDraft={name,group:fieldFor('group').value,identity:draft.identity,
-    role:fieldFor('role').value.trim(),bio:fieldFor('description').value.trim(),
-    audience:group?'group':'direct'};
+    role:fieldFor('role').value.trim(),bio:fieldFor('description').value.trim()};
+  trialInput.value='';
+  trialBusy(false);
+  chooseTrialAudience(audience);
+  trial.showModal();
+}
+for(const button of trialAudience.children)button.onclick=()=>chooseTrialAudience(button.dataset.audience);
+function chooseTrialAudience(audience) {
+  if(!trialDraft || runningTrial || trialDraft.audience===audience)return;
+  trialDraft.audience=audience;
+  const group=audience==='group';
+  for(const button of trialAudience.children)button.setAttribute('aria-pressed',String(button.dataset.audience===audience));
   get('trial-title').textContent=group?'群聊试答':'角色试聊';
-  get('trial-help').textContent=(group?'只用公开人设。':'使用当前草稿。')+
+  get('trial-help').textContent=(group?'使用同一份设定中可公开的内容，不带入专属称呼和关系。':'使用当前草稿。')+
     '每次调用一次 DSH 默认模型，不读写记忆，不创建会话，也不发送到渠道。';
   const samples=group?[['聊计划','周末有什么好玩的？'],['群里求助','有人可以帮我想想办法吗？']]:
     [['求安慰','今天有点累，只想让你陪我一会儿。'],['聊日常','刚到家，今天过得怎么样？'],['想办法','明天要上台了，我有点紧张，能给我个建议吗？']];
+  const preset=value=>{trialInput.value=trialInput.defaultValue=value};
   get('trial-examples').replaceChildren(...samples.map(([label,value])=>command(label,()=>{
-    trialInput.value=value;
+    preset(value);
     clearTrialResult();
     trialInput.focus();
   },'outline')));
-  trialInput.value=samples[0][1];
+  if(!trialInput.value || trialInput.value===trialInput.defaultValue)preset(samples[0][1]);
   clearTrialResult();
-  trialBusy(false);
-  trial.showModal();
-};
+}
 trialSubmit.onclick=async()=>{
   if(runningTrial)return stopTrial();
   const prompt=trialInput.value.trim();

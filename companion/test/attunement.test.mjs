@@ -22,9 +22,39 @@ function fixture(t, mood = 'playful') {
   minds.persist('x', minds.edit('x', { version: 1, op: 'mood', mood }, at))()
   return {
     context: input => minds.context('x', input, at + 1),
-    turn: (prompt, hint) => minds.turn('x', { key: 'test:1', prompt, at: at + 1 }, hint),
+    turn: (prompt, hint, receipt) => minds.turn('x', { key: 'test:1', prompt, at: at + 1 }, hint, receipt),
+    commit: state => minds.persist('x',state)(),
+    profile: () => minds.brainProfile('x',at+2),
   }
 }
+
+test('missing and neutral SDK appraisals cannot trigger local mood, points or automatic memory', t => {
+  const {turn,profile} = fixture(t)
+  for (const appraisal of ['missing','neutral','disabled']) {
+    const receipt = {facts:[],assessment:{attuned:true,appraisal,replayed:false}}
+    for (const input of ['累','我信任你','我喜欢草莓','记住我的猫叫小雨'])
+      assert.equal(turn(input,{quote:input,mood:'curious'},receipt),undefined)
+  }
+  assert.match(profile().mood,/俏皮/)
+  assert.deepEqual(profile().notes,[])
+})
+
+test('SDK owns role reaction, without automatic local bonuses or repeated application', t => {
+  const {turn,profile,commit} = fixture(t)
+  const receipt = {facts:[],assessment:{attuned:true,appraisal:'applied',replayed:false},
+    mood:'tender',axes:{trust:0.26,warmth:0.35,tension:0.02,familiarity:0.4}}
+  const input = '我信任你'
+  const hint = {quote:input,mood:'warm'}
+  assert.equal(turn(input,hint,{...receipt,assessment:{...receipt.assessment,replayed:true}}),undefined)
+  const next = turn(input,hint,receipt)
+  assert.equal(next.emotion.mood,'tender')
+  assert.equal(next.emotion.score,56)
+  assert.equal(next.emotion.trust,26)
+  assert.equal(next.emotion.engineAxes,true)
+  commit(next)
+  assert.match(profile().mood,/温柔/)
+  assert.equal(turn(input,hint,receipt),undefined)
+})
 
 test('explicit first-person needs after a complete report override a playful mood', t => {
   const { context, turn } = fixture(t)

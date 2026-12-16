@@ -3,9 +3,10 @@ import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
 import type { PrivateExchange } from './channel-types.js'
+import { taskState } from './task-state.js'
 import { httpError } from './http.js'
-import { canStoreExchange } from './memory.js'
-import { hostReminder } from './turn-observer.js'
+import { canStoreExchange as shareable } from './memory.js'
+import { channelLabel, hostReminder } from './turn-observer.js'
 import type { RecentTurn } from './shared-state.js'
 
 const tailSize = 160
@@ -114,10 +115,8 @@ function ownerPrompt(event: SessionEvent<'user/message'>): Pick<RecentTurn, 'pro
       ('principal' in source && source.principal?.kind !== 'owner')) return
   const prompt = visibleText(event.data.content, exchangeLimit)
   if (!shareable(prompt)) return
-  // Native RPC ids are a display hint only, never proof of identity or delivery.
-  const channel = 'rpcId' in source && typeof source.rpcId === 'string' &&
-    /^companions-(qq|wechat|matrix|mattermost)-[a-f0-9]{64}$/.exec(source.rpcId)?.[1]
-  return channel ? { prompt, channel: channel as NonNullable<RecentTurn['channel']> } : { prompt }
+  const channel = channelLabel(source)
+  return channel ? { prompt, channel } : { prompt }
 }
 
 // Undefined invalidates the exchange. A tool step is safe to skip but can
@@ -139,19 +138,31 @@ function recentTurns(events: readonly HistoryEvent[], floor: number): RecentTurn
   let accepted = legacy && events[0]?.seq === floor
   let number: number | undefined
   let current: RecentTurn | undefined
-  function finish() {
-    if (accepted && current && shareable(current.prompt)) {
-      current.prompt = excerpt(current.prompt)
-      turns.push(current)
-    }
+  // Only a completed, single-owner request in this same bounded window can
+  // be updated. Keep the real prompt and channel, never the synthetic notice.
+  const originals=new Map<string,RecentTurn>()
+  let origin:string|undefined
+  let delivery=false
+  function finish(closed=false) {
+    if (!accepted || !current || !shareable(current.prompt)) return
+    if (delivery) {
+      const prior=origin && originals.get(origin)
+      if (!closed || !prior || !current.reply || !current.repliedAt) return
+      turns.splice(turns.indexOf(prior),1)
+      originals.delete(origin!)
+    } else if (closed && origin && current.reply) originals.set(origin,current)
+    current.prompt = excerpt(current.prompt)
+    turns.push(current)
   }
   for (const event of events) {
     if (event.type === 'turn/start') {
       current = undefined
+      origin=undefined
+      delivery=false
       number = event.data.turn
       accepted = Number.isSafeInteger(number)
     } else if (event.type === 'turn/end') {
-      if (event.data.turn === number && (event.data.reason?.kind === 'completed' || (legacy && !event.data.reason))) finish()
+      if (event.data.turn === number && (event.data.reason?.kind === 'completed' || (legacy && !event.data.reason))) finish(true)
       current = undefined
       number = undefined
       accepted = legacy && event.data.turn === undefined
@@ -162,10 +173,29 @@ function recentTurns(events: readonly HistoryEvent[], floor: number): RecentTurn
     } else if (!accepted) continue
     else if (event.type === 'user/message') {
       if (hostReminder(event)) continue
+      const {source,content,id}=event.data
+      if (!legacy && !current && source?.kind==='plugin:@lemoncat7/dsh-companions' && source.form==='notice' &&
+          source.taskOrigin && !source.qqPrivate && !('principal' in source) && !('rpcId' in source) &&
+          event.surfaceOp==='append' && content.length===1 && content[0]?.type==='text' &&
+          taskState(source.summary,content[0].text,true)) {
+        origin=source.taskOrigin
+        const prior=originals.get(origin)
+        if (!prior) accepted=false
+        else {
+          current={...prior}
+          delete current.reply
+          delete current.repliedAt
+          delivery=true
+        }
+        continue
+      }
       const input = ownerPrompt(event)
-      if (!input) accepted = false
-      else if (!current) current = { seq: event.seq, at: event.time, ...input }
-      else {
+      if (!input || delivery) accepted = false
+      else if (!current) {
+        origin=id
+        current = { seq: event.seq, at: event.time, ...input }
+      } else {
+        origin=undefined
         current.prompt += '\n' + input.prompt
         delete current.channel
         accepted = current.prompt.length <= exchangeLimit
@@ -189,7 +219,7 @@ function recentTurns(events: readonly HistoryEvent[], floor: number): RecentTurn
     } else if (event.type === 'assistant/message') {
       if (legacy && (event.surfaceOp !== 'append' || event.data.interrupted)) continue
       const reply = assistantReply(event, number)
-      if (!current || reply === undefined) accepted = false
+      if (!current || reply === undefined || (delivery && (!reply || current.reply))) accepted = false
       else if (reply) {
         current.reply = excerpt(reply)
         current.repliedAt = event.time
@@ -253,10 +283,6 @@ const pageSize = 32
 const blockSize = 128
 const readLimit = 1024
 const exchangeLimit = 16_000 // canStoreExchange refuses longer inputs
-
-function shareable(text: string): boolean {
-  return canStoreExchange(text) && !/不\s*(?:记录|留档|保存|存档)|\boff the record\b/iu.test(text)
-}
 
 async function verifiedLog(ctx: Context, sessionId: SessionId, signal: AbortSignal) {
   signal.throwIfAborted()

@@ -1,0 +1,22 @@
+{
+  "repository": "Xenova/bge-small-zh-v1.5",
+  "revision": "75c43b069aac4d136ba6bc1122f995fedcfd2781",
+  "files": [
+    {
+      "path": "model.onnx",
+      "remotePath": "onnx/model_quantized.onnx",
+      "bytes": 24010842,
+      "sha256": "15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc"
+    },
+    {
+      "path": "tokenizer.json",
+      "remotePath": "tokenizer.json",
+      "bytes": 439125,
+      "sha256": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26"
+    }
+  ],
+  "npm": {
+    "name": "@lemoncat7/dsh-companions-bge-small-zh",
+    "version": "1.0.0"
+  }
+}

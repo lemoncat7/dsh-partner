@@ -3,9 +3,9 @@ import { QRCodeSVG } from 'qrcode.react'
 import documentTemplate from '../dist/interface.html'
 import { parseChatIdentity, type ChatIdentity } from './native-chat.js'
 import { readPortrait } from './portrait-store.js'
-import { clientId, encodeImage, readHistory, readMind, readRecent, readState, writeState } from './api-client.js'
+import { clientId, encodeImage, readHistory, readMind, readOwnerPhoto, readSession, readState, writeState } from './api-client.js'
 import { loadRoster } from './migrate-browser.js'
-import { apiPath } from './shared-state.js'
+import { apiPath, isPartnerId } from './shared-state.js'
 
 declare const DISPLAY_NAME: string
 type Loaded = Awaited<ReturnType<typeof loadRoster>>
@@ -139,10 +139,12 @@ export function CompanionsPanel({
         async function handle(): Promise<object> {
           if (m.action === 'get' && typeof m.id === 'string' && m.id.length <= 48)
             return { image: await readPortrait(m.id, signal, portraitRevision.current) }
+          if (m.action==='owner-photo' && isPartnerId(m.id))
+            return { image: await readOwnerPhoto(m.id, signal) }
           if (m.action === 'state') return { state: await readState(signal) }
-          if (m.action === 'recent' && typeof m.id === 'string') return readRecent(m.id, signal)
-          if (m.action === 'history' && typeof m.id === 'string' && (m.before === undefined || Number.isSafeInteger(m.before)))
-            return readHistory(m.id, m.before, signal)
+          if (m.action === 'session' && typeof m.id === 'string') return readSession(m.id, signal)
+          if ((m.action === 'recent' || m.action === 'history') && typeof m.id === 'string' && (m.before === undefined || Number.isSafeInteger(m.before)))
+            return readHistory(m.action, m.id, m.before, signal)
           if (m.action === 'mind' && typeof m.id === 'string') return readMind(m.id, signal, m.brief===true)
           if (m.action==='trial-stop') {
             trial?.abort()
@@ -170,13 +172,21 @@ export function CompanionsPanel({
             return writeState('legacy',{op,id,token,name,group,withMemory,confirm},signal)
           }
           if (m.action==='channels' && typeof m.id==='string') {
+            if (['qq-history','voices','sticker-count','retry-attention','download-attention','train-attention','reset-attention'].includes(m.op)) return writeState('channels',{
+              id:m.id,op:m.op,version:m.version,channel:m.channel,...(m.op==='voices' && {groupId:m.groupId}),
+            },signal)
             if (m.op==='native') return writeState('channels',{
               id:m.id,op:'native',version:m.version,channel:m.channel,nativeDirect:m.nativeDirect,
             },signal)
             const {id,op,version,channel,baseUrl,token,targetId,senderId,allowDirect,mirrorDirect,mentionSender,groupReplies,
               groups,relayGroups,followGroups,respondGroups,attentionGroups,communityGroups,shareDirect,loginId}=m
+            const qq=channel==='qq' && ['save','test','policy'].includes(op)?{
+              allGroups:m.allGroups,facesEnabled:m.facesEnabled,groupStickersEnabled:m.groupStickersEnabled,replyVoiceEnabled:m.replyVoiceEnabled,
+              replyVoiceGroupId:m.replyVoiceGroupId,voiceCharacter:m.voiceCharacter,
+              autonomousActions:m.autonomousActions,enabledActions:m.enabledActions,qzoneVisibility:m.qzoneVisibility,
+            }:{}
             if (op==='policy') return writeState('channels',{id,op,version,channel,allowDirect,mirrorDirect,mentionSender,groupReplies,
-              groups,relayGroups,followGroups,respondGroups,attentionGroups,communityGroups},signal)
+              groups,relayGroups,followGroups,respondGroups,attentionGroups,communityGroups,...qq,offline:m.offline},signal)
             let occupied:string[]|undefined
             if (op==='enable') {
               // The old plugin is optional. Only compare bot identifiers on
@@ -191,7 +201,7 @@ export function CompanionsPanel({
               } else if (!legacy.ok && legacy.status!==404) throw Error('暂时无法确认旧伙伴的渠道状态，请稍后重试。')
             }
             const result=await writeState('channels',{id,op,version,channel,baseUrl,token,targetId,senderId,allowDirect,mirrorDirect,mentionSender,groupReplies,
-              groups,relayGroups,followGroups,respondGroups,attentionGroups,communityGroups,shareDirect,loginId,occupied},signal)
+              groups,relayGroups,followGroups,respondGroups,attentionGroups,communityGroups,shareDirect,loginId,occupied,...qq},signal)
             if (op!=='qr' || typeof result.qrContent!=='string') return result
             const value=result.qrContent
             const qrImage=await new Promise<string>(done=>setQr({value,done}))
@@ -203,7 +213,8 @@ export function CompanionsPanel({
           }
           if (m.action === 'change-mind' && typeof m.id === 'string') {
             const {id, op, version, text, kind, noteId, mood, enabled, policy, replace, lifetime: noteLifetime, sleep, wake, zone, days, letter} = m
-            return writeState('mind', {id, op, version, text, kind, noteId, mood, enabled, policy, replace, lifetime: noteLifetime, sleep, wake, zone, days, letter, brief:m.brief===true}, signal)
+            return writeState('mind', {id, op, version, text, kind, noteId, mood, enabled, policy, replace, lifetime: noteLifetime, sleep, wake, zone, days, letter, brief:m.brief===true,
+              action:m.activityAction, activityVersion:m.activityVersion, minutes:m.minutes, watchId:m.watchId, subject:m.subject, modes:m.modes, qqGrant:m.qqGrant, toSession:m.toSession, interval:m.interval, notify:m.notify, pinned:m.pinned}, signal)
           }
           if (m.action === 'save-partner')
             return writeState(
@@ -215,6 +226,8 @@ export function CompanionsPanel({
                 version: m.version,
                 identity: m.identity,
                 ...(m.image instanceof Blob ? { image: await encodeImage(m.image) } : {}),
+                ...(m.ownerPhoto===null ? { ownerPhoto:null } :
+                  m.ownerPhoto instanceof Blob ? { ownerPhoto:await encodeImage(m.ownerPhoto) } : {}),
               },
               signal
             )

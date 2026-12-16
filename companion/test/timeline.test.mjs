@@ -4,14 +4,14 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 
 const source = await readFile(new URL('../src/interface/timeline.js', import.meta.url), 'utf8')
-const { timelineEntries, recurringTopics, timelineDigest, journalMatches } = runInNewContext(
-  source + '\n;({ timelineEntries, recurringTopics, timelineDigest, journalMatches })',
+const { timelineEntries, recurringTopics, timelineDigest, journalMatches, timelineState } = runInNewContext(
+  source + '\n;({ timelineEntries, recurringTopics, timelineDigest, journalMatches, timelineState })',
   { memoryLabels: { event: '共同经历', fact: '事实' }, noteKind: note => note.kind },
   { filename: 'timeline.js' },
 )
 
 const now = Date.UTC(2026, 11, 13, 4)
-const turn = (seq, prompt, reply = '') => ({ seq, prompt, reply, at: now - 100 + seq })
+const turn = (seq, prompt, reply = '', noteIds) => ({ seq, prompt, reply, at: now - 100 + seq, source:'main', noteIds })
 const note = (id, text, fields = {}) => ({
   id, text, kind: 'event', status: 'active', at: now - 10, ...fields,
 })
@@ -19,8 +19,8 @@ const entries = (notes, turns = []) =>
   timelineEntries({ notes, life: { items: [] }, history: [] }, turns, now)
 
 test('pending notes and their source prompts stay out of highlights and recurring topics', () => {
-  const pending = note('proposal', '准备去看展', { status: 'pending', turnSeq: 7 })
-  const items = entries([pending], [turn(7, '陶瓷 展览'), turn(3, '陶瓷')])
+  const pending = note('proposal', '准备去看展', { status: 'pending' })
+  const items = entries([pending], [turn(7, '陶瓷 展览', '', ['proposal']), turn(3, '陶瓷')])
   assert.equal(items.length, 2)
   assert.equal(items[0].pending, true)
   assert.equal(items[0].clue, true)
@@ -35,11 +35,11 @@ test('pending notes and their source prompts stay out of highlights and recurrin
 })
 
 test('expiry is inclusive and leaves the original conversation available', () => {
-  const original = turn(3, '河边散步')
+  const original = turn(3, '河边散步', '', ['due'])
   const valid = note('later', '约好下次见面', { expiresAt: now + 1 })
   const items = entries([
     note('past', '过期记录', { expiresAt: now - 1 }),
-    note('due', '刚到期的约定', { expiresAt: now, turnSeq: 3 }),
+    note('due', '刚到期的约定', { expiresAt: now }),
     valid,
   ], [original])
   assert.deepEqual(Array.from(items, item => item.title), [valid.text, original.prompt])
@@ -48,11 +48,11 @@ test('expiry is inclusive and leaves the original conversation available', () =>
   assert.equal(timelineDigest(items).confirmed, 1)
 })
 
-test('turnSeq joins evidence to each note and counts the linked turn only once', () => {
-  const linked = turn(3, '去海边', '记得带伞')
+test('Anima note IDs join each note to its evidence and count the linked turn only once', () => {
+  const linked = turn(3, '去海边', '记得带伞', ['trip', 'weather'])
   const other = turn(7, '去海边', '周末出发')
-  const first = note('trip', '看海', { turnSeq: 3, revised: now })
-  const second = note('weather', '天气有雨', { turnSeq: 3, kind: 'fact' })
+  const first = note('trip', '看海', { revised: now })
+  const second = note('weather', '天气有雨', { kind: 'fact' })
   const items = entries([second, first], [other, linked])
   assert.equal(items.length, 3)
   assert.equal(items[0].note, first)
@@ -69,6 +69,42 @@ test('turnSeq joins evidence to each note and counts the linked turn only once',
   assert.equal(digest.turns, 2)
   assert.equal(digest.confirmed, 2)
   assert.deepEqual(Array.from(digest.lines, line => line.text), [first.text, second.text, other.prompt])
+})
+
+test('reused DSH sequences cannot link new exchanges to archived notes, even before older excerpts load', () => {
+  const archived = note('old', '上次的约定', { turnSeq: 3 })
+  const unlinked = note('manual', '手动记忆', { turnSeq: 3 })
+  const current = turn(3, '新会话', '新回答')
+  const earlier = turn(1, '旧会话', '旧回答', ['old'])
+  const notes = [archived, unlinked]
+  const first = entries(notes, [current])
+  assert.equal(first.length, 3)
+  assert.ok(first.filter(i=>i.note).every(i=>!i.turn))
+  const more = entries(notes, [current, earlier, earlier])
+  assert.equal(more.length, 3)
+  assert.equal(more.find(i=>i.note===archived).turn, earlier)
+  assert.equal(more.find(i=>i.note===unlinked).turn, undefined)
+  assert.equal(more.find(i=>i.turn===current).note, undefined)
+})
+
+test('group excerpts only expose the owner prompt to search and highlights', () => {
+  const group = { ...turn(7, '群内本人发言', '群内其他内容'), source:'group', channel:'qq' }
+  const items = entries([], [group])
+  assert.equal(journalMatches(items,'群内其他内容').length, 0)
+  assert.equal(journalMatches(items,'群内本人发言').length, 1)
+  assert.deepEqual(Array.from(timelineDigest(items).lines,line=>line.text), ['群内本人发言'])
+})
+
+test('a fresh timeline drops prior excerpts and searches while preserving the return path', () => {
+  const state = timelineState()
+  state.query = state.topic = '需要遗忘'
+  state.turns.push(turn(9, state.query))
+  state.resume = {back:()=>{},backLabel:'返回记忆摘录'}
+  const fresh = timelineState(state.resume)
+  assert.equal(fresh.resume, state.resume)
+  assert.equal(fresh.turns.length, 0)
+  assert.equal(fresh.query, '')
+  assert.equal(fresh.topic, undefined)
 })
 
 test('replies, repeated words and duplicate rows for a single turn cannot establish a topic', () => {
@@ -93,11 +129,11 @@ test('a recurring topic reports only the distinct owner turns that mentioned it'
 test('selected topics use the same exact words and turns after paging, without matching unrelated clues', () => {
   const notes = [
     note('case', 'blueberry recipe'),
-    note('pending', 'unconfirmed', { status: 'pending', turnSeq: 9 }),
-    note('one', 'blue cup', { turnSeq: 12 }),
-    note('two', 'second detail', { turnSeq: 12 }),
+    note('pending', 'unconfirmed', { status: 'pending' }),
+    note('one', 'blue cup'),
+    note('two', 'second detail'),
   ]
-  const current = [turn(12, 'BLUE'), turn(10, 'blue!'), turn(9, 'blue'), turn(8, 'Blueberry')]
+  const current = [turn(12, 'BLUE', '', ['one','two']), turn(10, 'blue!'), turn(9, 'blue', '', ['pending']), turn(8, 'Blueberry')]
   const items = entries(notes, current)
   const [topic] = timelineDigest(items).topics
   assert.equal(topic.word, 'blue')

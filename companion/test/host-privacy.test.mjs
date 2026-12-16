@@ -91,6 +91,13 @@ test('DSH durable loop supplies the first owner turn privately and does not repl
     async *stream(options){
       requests.push(options)
       if(requests.length===1) {
+        const call={type:'tool-call',name:'companions_use_dsh',id:'route',arguments:'{}'}
+        yield {type:'block-start',index:0,blockType:'tool-call'}
+        yield {type:'block-end',index:0,block:call}
+        yield {type:'finish',reason:{kind:'tool-calls'}}
+        return
+      }
+      if(requests.length===2) {
         const call={type:'tool-call',name:'companions_reflect',id:'reflect',
           arguments:JSON.stringify({quote:'纸船在哪里',intent:'answer',cue:'纸船'})}
         yield {type:'block-start',index:0,blockType:'tool-call'}
@@ -121,13 +128,23 @@ test('DSH durable loop supplies the first owner turn privately and does not repl
     return requests.at(-1)
   }
   const second=await ask('纸船在哪里')
-  const first=requests[0]
+  const [chat,first]=requests
+  assert.deepEqual(chat.tools.map(t=>t.name),['companions_reply','companions_use_dsh'])
+  assert.match(chat.system,/私密的人物设定/)
+  assert.match(chat.system,/私密的角色背景/)
+  assert.match(chat.system,/仅在本人渠道出现的内容/)
+  assert.match(chat.system,/仅供本轮的记忆/)
+  assert.equal(first.messages.find(m=>m.source?.kind==='user').content[0].text,'纸船在哪里')
+  assert.doesNotMatch(JSON.stringify(first),/companions_use_dsh/)
   const reflected=req=>req.tools?.some(t=>t.name==='companions_reflect')??false
   assert.match(first.system,/私密的人物设定/)
   assert.match(first.system,/私密的角色背景/)
   assert.match(first.system,/仅在本人渠道出现的内容/)
   assert.match(first.system,/仅供本轮的记忆/)
-  assert.equal(second.system,first.system)
+  assert.match(first.system,/companions_reflect/)
+  assert.doesNotMatch(second.system,/companions_reflect/)
+  assert.match(second.system,/私密的人物设定/)
+  assert.match(second.system,/仅供本轮的记忆/)
   assert.deepEqual(prepared,['纸船在哪里'])
   assert.equal(finished.length,1)
   assert.equal(finished[0]?.reply,'你也好')
@@ -151,8 +168,8 @@ test('DSH durable loop supplies the first owner turn privately and does not repl
   assert.equal(exclusive.system,undefined)
   assert.deepEqual(window().history.map(row=>row.prompt),['再来一轮'])
   assert.deepEqual(prepared,['纸船在哪里','再来一轮'])
-  assert.equal(requests.length,5)
+  assert.equal(requests.length,6)
   assert.equal(observed.length,5)
-  assert.doesNotMatch(JSON.stringify([agent.session.snapshotEvents(),observed]),/私密的|仅在本人渠道|仅供本轮/)
+  assert.doesNotMatch(JSON.stringify([agent.session.snapshotEvents(),observed]),/私密的|仅在本人渠道|仅供本轮|companions_use_dsh|companions_reply/)
   assert.equal(ctx.tools.get('companions_reflect',agent),undefined)
 })

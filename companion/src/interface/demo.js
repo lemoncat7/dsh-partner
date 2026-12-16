@@ -24,7 +24,6 @@ const selectionStatus = get('selected');
 const editor = get('editor');
 const editForm = get('edit-form');
 const picker = makePortraitPicker();
-const recentChats = new Map();
 const inspector = get('inspect');
 const deleteDialog = get('delete-partner');
 const deleteConfirm = get('delete-confirm');
@@ -426,7 +425,6 @@ function removePartner(partner) {
   cardNodes.delete(partner);
   visibleSlots.delete(card);
   delete preferences[partner.id];
-  recentChats.delete(partner.id);
   delete saved.edits?.[partner.id];
   updateGalleryControls();
 
@@ -816,7 +814,6 @@ function applySnapshot(state) {
   for (const key of Object.keys(preferences)) delete preferences[key];
   Object.assign(preferences,state.preferences);
   nativeLinks.splice(0,nativeLinks.length,...state.links);
-  for (const id of recentChats.keys()) if (!nativeLinks.includes(id)) recentChats.delete(id);
   const ordered=[];
   const oldFirst=partners[0];
   for (const row of state.created) {

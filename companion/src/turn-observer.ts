@@ -1,17 +1,29 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Platform } from './channel-types.js'
+
+// A display label only. This marker never grants channel access or
+// permission to record a message, and the identifier itself stays local.
+export function channelLabel(source:SessionEvent<'user/message'>['data']['source']):Platform|undefined {
+  if (source.kind!=='user' || !('rpcId' in source) || typeof source.rpcId!=='string') return
+  return /^companions-(qq|wechat|matrix|mattermost)-[a-f0-9]{64}$/.exec(source.rpcId)?.[1] as Platform|undefined
+}
 
 export interface ObservedTurn {
+  channel?: Platform
   sessionId: string
   key: string
+  receivedAt?:number
   at: number
   prompt: string
   reply: string
 }
 
 interface PendingTurn {
+  channel?: Platform
   localOnly?: boolean
+  receivedAt?:number
   number: number
   input: string
   prompt: string
@@ -25,8 +37,10 @@ function textOf(parts: SessionEvent<'user/message'>['data']['content']): string 
 // Standard DSH presets append these even to the first ordinary text reply.
 // Only skip known, principal-free metadata. Never ingest its body as evidence.
 export function hostReminder(event: SessionEvent<'user/message'>) {
-  const source: {kind:string; form?:string} = event.data.source
-  return event.surfaceOp === 'append' && !!source && typeof source === 'object' && !('principal' in source) && (
+  return event.surfaceOp === 'append' && isHostReminder(event.data.source)
+}
+export function isHostReminder(source: {kind:string;form?:string}|undefined) {
+  return !!source && typeof source === 'object' && !('principal' in source) && (
     (source.form === 'snapshot' && (source.kind === 'runtime-context' || source.kind === 'time-context' || source.kind === 'latest-reminder')) ||
     (source.form === 'catalog' && source.kind === 'skill-catalog')
   )
@@ -106,6 +120,10 @@ export function registerTurnObserver<T = undefined>(
       if (!ownerInput(id, event.data.source) || event.surfaceOp !== 'append') return
       if (!isLinked(id)) return forget(id)
       const text = textOf(event.data.content)
+      const channel=channelLabel(event.data.source)
+      if (!pending.prompt && channel) pending.channel=channel
+      else delete pending.channel
+      if (text && !pending.prompt) pending.receivedAt=event.time
       if (text) pending.prompt += (pending.prompt ? '\n' : '') + text
       // A step can claim several messages before appending them individually.
       // Keep the prepared context until the full matching batch is admitted.
@@ -133,6 +151,8 @@ export function registerTurnObserver<T = undefined>(
     if (!done) return
     const turn = {
       sessionId: id, key: `${id}:${event.seq}`, at: event.time,
+      ...(pending.receivedAt && {receivedAt:pending.receivedAt}),
+      ...(pending.channel && {channel:pending.channel}),
       prompt: pending.prompt, reply: pending.reply,
     }
     // Keep downstream work and failures outside the synchronous append callback.

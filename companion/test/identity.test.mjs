@@ -149,6 +149,26 @@ test('DSH role settings are versioned, literal and limited to the linked primary
   await call('remove', { id: a.id })
   assert.equal(await assemble(first), 'host')
   assert.match(await assemble(second), /沿海旅行/)
+  await t.test('independent edits keep optional background, agreements and public persona separate', async () => {
+    const lore = [
+      { title: '出发', keywords: ['你好', '一，二'], content: '准备好小船', enabled: true },
+      { title: '旧资料', keywords: ['你好'], content: '准备好纸鸢', enabled: false },
+    ]
+    const extra = { lore, instructions: '注意天气', groupPersona: '只在群里讲冷笑话' }
+    const entry = { ...b, bio: '看海的人' }
+    await call('save', { entry: b, version: 1, identity: extra })
+    await call('save', { entry, version: 2, identity: {} })
+    await call('save', { entry, version: 3, identity: { roleText: '沿海探险' } })
+    assert.deepEqual((await call('state')).preferences[b.id].identity, { ...extra, roleText: '沿海探险' })
+    const text = await assemble(second)
+    for (const value of ['沿海探险', '注意天气', '准备好小船']) assert.ok(text.includes(value))
+    assert.doesNotMatch(text, /准备好纸鸢|只在群里讲冷笑话|看海的人/)
+    await call('save', { entry, version: 4, identity: { roleText: '', lore: [] } })
+    const fallback = await assemble(second)
+    assert.match(fallback, /看海的人/)
+    assert.match(fallback, /注意天气/)
+    assert.doesNotMatch(fallback, /沿海探险|准备好小船|只在群里讲冷笑话/)
+  })
   registry.get = () => undefined
   assert.equal(await assemble(second), 'host')
 })

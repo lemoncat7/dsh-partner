@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 process.chdir(fileURLToPath(new URL('../', import.meta.url)))
 
 const manifest = JSON.parse(await readFile('package.json','utf8'))
+const attention = JSON.parse(await readFile('attention/model-manifest.json','utf8'))
 const runtimes = JSON.parse(await readFile('anima/runtimes.json','utf8'))
 for (const [platform,pin] of Object.entries(runtimes)) {
   if (!/^[0-9a-f]{64}$/.test(pin.sha256) || !/^[0-9a-f]{40}$/.test(pin.commit) ||
@@ -57,6 +58,12 @@ for (const [,name] of source.matchAll(/<i data-art="([a-z-]+)"><\/i>/g)) {
 }
 const scripts = await Promise.all(['card-ranks','motion','portraits','demo','home','identity','mind','timeline','channels','directory'].map(name =>
   readFile(root + '/' + name + '.js','utf8')))
+// Share validation with the server without importing the host or its dependencies into the sandbox.
+const wakeRules = await build({
+  stdin:{ contents:"export { normalizeWakeAliases } from './src/room-mention.ts'", resolveDir:process.cwd() },
+  bundle:true, write:false, format:'iife', globalName:'wakeRules', target:'es2022', minify:true,
+})
+scripts.unshift(wakeRules.outputFiles[0].text)
 const stateScript = 'const initialState = "__PANEL_STATE__"; const nativeLinks = "__CHAT_LINKS__"; const portraitGroups = '+JSON.stringify(catalogue.groups)+'; const bundledImages = new Map(' + JSON.stringify([...images]) + ');'
 const csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: blob:; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
 const html = source.replace('<head>', '<head>\n' + csp)
@@ -70,7 +77,7 @@ try {
   if (!html.includes('const initialState') || !html.includes('<style>') || html.includes('script src=') || html.includes('data-art=') || css.includes('media/')) throw new Error('Incomplete interface document')
   await writeFile('dist/interface.html',html)
   await build({ entryPoints:['src/index.ts'], outfile:'dist/index.js', bundle:true, packages:'external', format:'esm', platform:'node', target:'node22',
-    define:{ ANIMA_RUNTIMES:JSON.stringify(runtimes),PORTRAIT_REVISION:JSON.stringify(catalogue.revision),PORTRAIT_HASHES:JSON.stringify(hashes) } })
+    define:{ BGE_MANIFEST:JSON.stringify(attention),ANIMA_RUNTIMES:JSON.stringify(runtimes),PORTRAIT_REVISION:JSON.stringify(catalogue.revision),PORTRAIT_HASHES:JSON.stringify(hashes) } })
   for (const [entry, chunk] of [['src/client.tsx','client.js'],['src/panel.tsx',panelChunk]]) {
     const chunkProperty = chunk === 'client.js' ? '' : ', chunk: ' + JSON.stringify(chunk)
     await build({

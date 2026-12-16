@@ -1,6 +1,6 @@
 {
   "name": "@lemoncat7/dsh-companions",
-  "version": "0.1.0-alpha.64",
+  "version": "0.1.0-alpha.88",
   "displayName": "同伴",
   "description": "Companion cards and profiles for DeepSeek Harness",
   "license": "MIT",
@@ -16,6 +16,11 @@
     "dist",
     "anima/worker.py",
     "anima/update.py",
+    "attention/worker.mjs",
+    "attention/trainer.mjs",
+    "attention/features.mjs",
+    "attention/heads/address.json",
+    "attention/heads/bge.json",
     "THIRD_PARTY_NOTICES.md",
     "cordis.patch.yml"
   ],

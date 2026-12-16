@@ -1,3 +1,4 @@
+import type { AttentionRuntime } from './attention-runtime.js'
 import type { AnimaRuntime } from './anima-runtime.js'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -10,40 +11,46 @@ import type { WebServer, Connection } from './http.js'
 import { httpError, readObject, sendError, sendJson } from './http.js'
 import { partnerId, Roster } from './roster.js'
 import { Channels } from './channels.js'
+import { registerActivity } from './activity-runtime.js'
 import { DailyJournal } from './journal.js'
 import { nativeDirect } from './native-direct.js'
 import { createTrial } from './trial.js'
 import { legacyImport } from './legacy-import.js'
-import { conversationHistory, recentConversation } from './recent-conversation.js'
+import { recentConversation } from './recent-conversation.js'
 import type { localPortraits } from './portrait-library.js'
 import { GroupSessions } from './group-sessions.js'
 import { apiPath, maxImageBytes, publicRoomId } from './shared-state.js'
 
 export function registerRoster(
   ctx: Context, web: WebServer, store: Roster, workspace: Workspace,
-  portraits: Awaited<ReturnType<typeof localPortraits>>, engine?: AnimaRuntime
-): () => void {
+  portraits: Awaited<ReturnType<typeof localPortraits>>, engine?: AnimaRuntime, attention?: AttentionRuntime
+) {
   const connection = ctx.get('connection') as Connection
   const lifetime = new AbortController()
   const groups = new GroupSessions(ctx,workspace,store.rooms,lifetime.signal)
   const journal = new DailyJournal(ctx,store,engine)
   const channels:Channels = new Channels(ctx,store,undefined,workspace.path,undefined,
     event=>groups.recordPrivate(event),engine?journal:undefined,nativeDirect(ctx,workspace,store,conversation),
-    input=>groups.nativeGroup(input))
+    input=>groups.nativeGroup(input),groups,attention)
   store.rooms.groups.recent=(owner,group)=>channels.recentGroup(owner,group)
-  const trial=createTrial(ctx)
+  if(engine) {
+    store.publicGuidance=()=>engine.publicGuidance()
+    store.publicState=id=>engine.publicState(id)
+  }
+  const trial=createTrial(ctx,store.publicGuidance)
   const recent = recentConversation(ctx)
-  const history = conversationHistory(ctx)
   const pending = new Map<string, Promise<{ session: SessionId }>>()
   const streams = new Set<ServerResponse>()
   let closed = false
 
   async function details(id:string,brief=false) {
-    if (brief) return store.mind(id)
+    const snapshot=()=>store.mind(id,session=>!ctx.workspaceRegistry.archivedSessionIds.includes(session as SessionId) &&
+      !!ctx.workspaceRegistry.get(workspace.id)?.sessionIds.includes(session as SessionId))
+    if (brief) return snapshot()
     store.channelProfile(id)
     const page=await journal.view(id)
     if (closed || channels.isRemoving(id)) throw httpError(409,'角色已发生变化，请重新打开。')
-    return {...store.mind(id),journal:page}
+    return {...snapshot(),journal:page}
   }
 
   async function groupConversation(id:string, version:unknown) {
@@ -124,17 +131,28 @@ export function registerRoster(
           if (action.startsWith('recent/') || action.startsWith('history/')) {
             const timeline = action.startsWith('history/')
             const id = partnerId(action.slice(timeline ? 8 : 7))
-            const cursor = timeline ? url.searchParams.get('before') : null
+            const cursor = url.searchParams.get('before')
             if (cursor !== null && (!/^[1-9]\d{0,15}$/.test(cursor) || !Number.isSafeInteger(Number(cursor))))
               throw httpError(400,'时间线位置无效。')
+            if (closed || channels.isRemoving(id)) throw httpError(409,'角色正在更新。')
+            // Never bind memories to the current DSH session. Its event
+            // numbers restart on archive and its log has different grants.
+            store.channelProfile(id)
+            const page=await journal.history(id,timeline?32:4,cursor===null?undefined:Number(cursor))
+            if (closed || peer.signal.aborted || channels.isRemoving(id))
+              throw httpError(409,'角色已发生变化，请重新打开。')
+            store.channelProfile(id)
+            return sendJson(res,200,page)
+          }
+          if (action.startsWith('session/')) {
+            const id=partnerId(action.slice(8))
             const sessionId = store.linkedSession(id) as SessionId | undefined
             if (!sessionId) return sendJson(res, 200, { turns: [] })
             const available = () => !ctx.workspaceRegistry.archivedSessionIds.includes(sessionId) &&
               ctx.workspaceRegistry.get(workspace.id)?.sessionIds.includes(sessionId)
             if (!available())
               throw httpError(409, '关联的会话已归档或移出同伴工作区。')
-            const page = timeline ? await history(sessionId,peer.signal,cursor === null ? undefined : Number(cursor))
-              : { turns: await recent(sessionId,peer.signal) }
+            const page = { turns: await recent(sessionId,peer.signal) }
             if (closed || peer.signal.aborted || !available() || store.linkedSession(id)!==sessionId)
               throw httpError(409,'关联的会话已变更，请重新打开。')
             return sendJson(res, 200, page)
@@ -162,8 +180,9 @@ export function registerRoster(
             if (String(store.revision) !== String(last)) notify(store.revision, '')
             return
           }
-          if (action.startsWith('images/') || action.startsWith('portraits/')) {
-            const uploaded = action.startsWith('images/') ? store.image(action.slice(7)) : undefined
+          if (action.startsWith('owner-photo/') || action.startsWith('images/') || action.startsWith('portraits/')) {
+            const uploaded = action.startsWith('owner-photo/') ? store.ownerPhoto(action.slice('owner-photo/'.length)) :
+              action.startsWith('images/') ? store.image(action.slice(7)) : undefined
             const bytes = uploaded?.bytes ?? await portraits?.read(action.slice(10), peer.signal)
             if (!bytes || peer.signal.aborted) throw httpError(404, '当前服务器没有这张卡面。')
             res.writeHead(200, {
@@ -171,6 +190,7 @@ export function registerRoster(
               'Content-Length': bytes.byteLength,
               'Cache-Control': uploaded ? 'private, no-store' : 'private, max-age=31536000, immutable',
               'X-Content-Type-Options': 'nosniff',
+              'Cross-Origin-Resource-Policy': 'same-origin',
             })
             res.end(bytes)
             return
@@ -179,7 +199,9 @@ export function registerRoster(
         if (req.method !== 'POST') throw httpError(404, '未知的同伴接口。')
         if (req.headers['x-dsh-companions-request'] !== '1') throw httpError(403, '请求来源无效。')
         const source = String(req.headers['x-companions-client'] ?? '').slice(0, 64)
-        const body = await readObject(req, ['channels','continuity','legacy','rooms','room-chat','journal'].includes(action)?32_768:Math.ceil(maxImageBytes / 3) * 4 + 512_000)
+        // A single atomic save may replace both the card and the owner's photo.
+        const imageBudget = Math.ceil(maxImageBytes / 3) * 4 * (action==='save'?2:1)
+        const body = await readObject(req, ['channels','continuity','legacy','rooms','room-chat','journal'].includes(action)?32_768:imageBudget + 512_000)
         if (peer.signal.aborted) throw httpError(401, 'DSH 登录已失效。')
         if (closed) throw httpError(503, '同伴正在更新，请稍后重试。')
         if (action==='journal' || action==='mind') {
@@ -248,8 +270,10 @@ export function registerRoster(
   })
   channels.start()
   journal.start()
-  return () => {
+  const stopActivity=registerActivity(ctx,store,journal,channels,workspace.id)
+  const close = () => {
     closed = true
+    stopActivity()
     journal.close()
     lifetime.abort()
     channels.close()
@@ -259,4 +283,5 @@ export function registerRoster(
     if (jobs.length) void Promise.allSettled(jobs).then(() => store.close())
     else store.close()
   }
+  return Object.assign(close,{channels})
 }

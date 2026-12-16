@@ -1,7 +1,13 @@
 'use strict';
 
-// All derivation is ephemeral. A native exchange is never promoted to a
+// All derivation is ephemeral. An excerpt is never promoted to a
 // confirmed memory just because the owner opened the timeline.
+function timelineLink(open,label='记忆时间线') {
+  const nav=mindButton(label,'timeline',open,'journal-link');
+  nav.prepend(mark('memory'));
+  nav.append(make('i','key-arrow'));
+  return nav;
+}
 const timelineDay=at=>{
   const d=new Date(at);
   return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
@@ -77,19 +83,20 @@ function renderJournal(view) {
     current.dataset.date=today;
     list.append(current);
   }
-  function showNoteManager() {
+  function openJournalPage(mode,op) {
     const top=get('inspect-body').scrollTop;
     const back=setSettingsBack(inspector,async()=>{
       setSettingsBack(inspector,back);
       await openMind('journal');
       if(inspector.dataset.sheet==='journal'){
         get('inspect-body').scrollTop=top;
-        inspector.querySelector('[data-op=notes]')?.focus({preventScroll:true});
+        inspector.querySelector('[data-op='+op+']')?.focus({preventScroll:true});
       }
     },'返回共同记忆');
-    void openMind('memory');
+    void openMind(mode);
   }
-  const notes=mindButton(m.pending?'管理记忆 · '+m.pending+' 条待确认':'管理记忆条目','notes',showNoteManager);
+  const timeline=timelineLink(()=>openJournalPage('timeline','timeline'));
+  const notes=mindButton(m.pending?'管理记忆 · '+m.pending+' 条待确认':'管理记忆条目','notes',()=>openJournalPage('memory','notes'));
   notes.append(make('i','key-arrow'));
   const footer=stack('journal-footer',notes);
   if(pending||!available)footer.append(mindButton('刷新','refresh',()=>openMind('journal')));
@@ -173,7 +180,7 @@ function renderJournal(view) {
     return item;
   }
   for(const day of days)list.append(row(day));
-  inspectDialog('journal',mindTitles.journal,[header,list,footer]);
+  inspectDialog('journal',mindTitles.journal,[header,timeline,list,footer]);
   if(available && running)watchRunningSummary(view);
   else view.cancel?.();
 }
@@ -182,14 +189,22 @@ function brief(text,limit=58) {
   const chars=Array.from(text.replace(/\s+/gu,' ').trim());
   return chars.length>limit?chars.slice(0,limit).join('')+'…':chars.join('');
 }
+function excerptReply(turn) {
+  return turn?.source==='group'?'':turn?.reply;
+}
 function timelineEntries(model,turns,now=Date.now()) {
   const all=[];
   const used=new Set();
   const bySeq=new Map(turns.map(t=>[t.seq,t]));
+  // A DSH sequence starts over after archiving. Only the engine's explicit
+  // note IDs can relate a memory to an excerpt across sessions.
+  const byNote=new Map();
+  for(const turn of bySeq.values())for(const id of turn.noteIds??[])
+    if(!byNote.has(id))byNote.set(id,turn);
   const cares=new Set(model.life.items.map(item=>item.id));
   for(const note of model.notes) {
     if(note.expiresAt && note.expiresAt<=now)continue;
-    const turn=bySeq.get(note.turnSeq);
+    const turn=byNote.get(note.id);
     const at=note.revised||note.at;
     if(turn)used.add(turn.seq);
     const pending=note.status==='pending',care=cares.has(note.id);
@@ -200,7 +215,8 @@ function timelineEntries(model,turns,now=Date.now()) {
     all.push({at:turn.at,turn,title:turn.prompt,category:'对话',clue:false});
   for(const item of model.history)all.push({at:item.at,mood:item,title:item.label+' · '+item.reason,category:'心情'});
   return all.sort((a,b)=>b.at-a.at).map(item=>({...item,day:timelineDay(item.at),
-    search:[item.title,item.category,item.note?.quote,item.turn?.prompt,item.turn?.reply].filter(Boolean).join('\n').toLowerCase()}));
+    search:[item.title,item.category,item.note?.quote,item.turn?.prompt,excerptReply(item.turn)]
+      .filter(Boolean).join('\n').toLowerCase()}));
 }
 // Repeated words are navigation aids, never a claim about this person's
 // preferences. Count each speaker turn once and omit the assistant's words.
@@ -294,10 +310,10 @@ function returnToTimeline() {
 function returnToMemories() {
   const view=currentSheet;
   if(!view?.memoryOrigin||!inSheet(view))return;
-  const {back,top,tab,search,focusId}=view.memoryOrigin;
+  const {back,backLabel,top,tab,search,focusId}=view.memoryOrigin;
   delete view.memoryOrigin;
   view.journal.repaint=undefined;
-  setSettingsBack(inspector,back);
+  setSettingsBack(inspector,back,backLabel);
   Object.assign(view,{mode:'memory',tab,search,focusId});
   fillSheet(view,view.model);
   const body=get('inspect-body');
@@ -316,14 +332,16 @@ function switchMemoryView(view,mode,note) {
       top:body.scrollTop,expanded:expandedRecords(body),
       record:active?.closest('.journal-row')?.dataset.record,
       highlight:[...body.querySelectorAll('.journal-highlight')].indexOf(active),
+      backLabel:get('inspect-back').getAttribute('aria-label'),
       back:setSettingsBack(inspector,returnToTimeline,'返回记忆时间线'),
     };
   } else if(view.journal?.resume) {
-    setSettingsBack(inspector,view.journal.resume.back,view.memoryOrigin?'返回共同记忆':undefined);
+    setSettingsBack(inspector,view.journal.resume.back,view.journal.resume.backLabel);
   } else {
     view.memoryOrigin={
       top:body.scrollTop,tab:view.tab,search:view.search,focusId:view.focusId,
-      back:setSettingsBack(inspector,returnToMemories,'返回共同记忆'),
+      backLabel:get('inspect-back').getAttribute('aria-label'),
+      back:setSettingsBack(inspector,returnToMemories,'返回记忆条目'),
     };
   }
   view.mode=mode;
@@ -334,8 +352,11 @@ function switchMemoryView(view,mode,note) {
   const target=body.querySelector('[data-focused]');
   if(target)target.scrollIntoView({block:'nearest'});
 }
+function timelineState(resume) {
+  return {turns:[],filter:'all',query:'',date:'',limit:12,resume};
+}
 function renderTimeline(view) {
-  const state=view.journal??={turns:[],filter:'all',query:'',date:'',limit:12};
+  const state=view.journal??=timelineState();
   const header=stack('journal-head');
   const tools=stack('journal-tools');
   const filter=make('input');
@@ -369,8 +390,8 @@ function renderTimeline(view) {
     row.dataset.record=row.dataset.entryType+'-'+(note?.id??turn?.seq??item.at);
     row.open=expanded.has(row.dataset.record);
     const title=make('summary');
-    const originLabel=privateChannelLabel(turn);
-    const type=item.pending?'待确认':item.care?'惦记':originLabel||item.category;
+    const originLabel=turnLabel(turn);
+    const type=item.pending?'待确认':item.care?'惦记':note?item.category:originLabel||item.category;
     const stamp=make('time','',clock.format(item.at));
     stamp.dateTime=new Date(item.at).toISOString();
     title.append(stamp,make('span','journal-type',type),make('span','journal-title',brief(state.topic?turn.prompt:item.title,88)),make('i','key-arrow'));
@@ -384,8 +405,8 @@ function renderTimeline(view) {
       if(note.quote && (!turn||!turn.prompt.includes(note.quote)))detail.append(make('blockquote','','依据 · '+note.quote));
     }
     if(turn) {
-      detail.append(make('small','subtle',(originLabel||'DSH 本人会话')+' · 摘录'),make('blockquote','','我  '+turn.prompt),
-        make('p','',view.partner.name+'  '+turn.reply));
+      detail.append(make('small','subtle',originLabel+' · Anima Brain 摘录'),make('blockquote','','我  '+turn.prompt));
+      if(excerptReply(turn))detail.append(make('p','',view.partner.name+'  '+turn.reply));
     }
     if(mood)detail.append(make('p','',mood.reason+(mood.delta?'  好感度 '+(mood.delta>0?'+':'')+mood.delta:'')));
     if(note)detail.append(mindButton(item.pending?'去确认或忽略':'查看与修改','inspect-note',()=>showNote(note)));
@@ -435,7 +456,7 @@ function renderTimeline(view) {
       summary.append(tags);
     }
     if(!digest.lines.length)summary.append(make('p','subtle',digest.pending?'有待确认的线索，确认后才会纳入总结。':
-      state.loading?'正在读取会话摘录…':query?'已加载的记录中没有匹配项。':state.date?'这天暂无记录。':'有了共同记忆或会话，就能在这里回顾。'));
+      state.loading?'正在读取记忆摘录…':state.error?'未能载入记忆摘录。':query?'已加载的记录中没有匹配项。':state.date?'这天暂无记录。':'还没有可回顾的记忆。'));
     const dates=stack('journal-dates');
     const jump=(last,day='')=>{state.end=last;state.date=day;paint(true);};
     const older=mindButton('‹','previous-days',()=>jump(shiftDay(start,-1)));
@@ -490,10 +511,10 @@ function renderTimeline(view) {
     footer.replaceChildren();
     if(shown.length>state.limit)
       footer.append(mindButton('再看 12 条','more-items',()=>{state.limit+=12;paint()},'outline'));
-    if(state.loading)footer.append(make('span','subtle','正在读取会话摘录…'));
+    if(state.loading)footer.append(make('span','subtle','正在读取记忆摘录…'));
     else if(state.error)footer.append(make('p','delete-status',state.error),mindButton('重新读取','retry-history',readPage,'outline'));
-    else if(state.before)footer.append(mindButton('读取更早的对话','older-turns',readPage,'outline'));
-    footer.append(make('p','subtle','总结只依据已加载的记录。会话摘录来自 DSH 原生历史，不会自动变成记忆。'));
+    else if(state.before)footer.append(mindButton('读取更早的摘录','older-turns',readPage,'outline'));
+    footer.append(make('p','subtle','总结只依据已加载的记录。摘录来自 Anima Brain，归档会话后仍可回顾。群聊只显示你的发言。'));
     if(resume) {
       delete state.resume;
       body.scrollTop=resume.top;
@@ -509,11 +530,23 @@ function renderTimeline(view) {
     paint();
     try {
       const result=await portraits.host('history',{id:view.partner.id,before:state.before});
-      if(currentSheet!==view)return;
+      if(currentSheet!==view || view.journal!==state)return;
+      if(!result.available) {
+        state.turns=[];
+        state.before=undefined;
+        state.error='Anima Brain 暂不可用，请检查引擎状态。';
+        return;
+      }
       state.turns.push(...result.turns);
       state.before=result.before;
       state.loaded=true;
-    } catch(error) {state.error=error.message||'会话暂时无法读取。';}
+    } catch(error) {
+      // Another client may have revoked the last row of the previous
+      // page. Do not keep showing stale excerpts or retry a dead cursor.
+      state.turns=[];
+      state.before=undefined;
+      state.error=error.message||'记忆摘录暂时无法读取。';
+    }
     finally {state.loading=false;state.repaint?.();}
   }
   state.repaint=paint;
@@ -523,6 +556,6 @@ function renderTimeline(view) {
     state.query=filter.value;
     paint(true);
   };
-  if(!state.loaded && !state.loading && !state.error && linked(view.partner))void readPage();
+  if(!state.loaded && !state.loading && !state.error)void readPage();
   else paint();
 }

@@ -437,3 +437,28 @@ test('JSONL history pins one controller cursor and respects inherited and newly 
   delete f.ctx.sessionController.events
   assert.deepEqual((await f.page()).turns,[])
 })
+
+test('a verified completed followup updates the original request once, even after a newer question',async()=>{
+  for (const mode of ['complete','partial','guest','unknown','cancelled','wrongBody','tool','mixed']) {
+    const f=fixture()
+    f.start(1)
+    f.line('user/message',{id:'job',role:'user',content:blocks('给我整理周报'),source:owner},'append')
+    f.answer(1,'我来整理。')
+    f.end(1)
+    f.exchange(2)
+    f.start(3)
+    const summary='已备好 1 份文档'
+    const source={kind:'plugin:@lemoncat7/dsh-companions',form:'notice',summary,taskOrigin:mode==='unknown'?'absent':'job',
+      ...(mode==='guest'&&{principal:guest.principal})}
+    f.line('user/message',{id:'delivery',role:'user',source,content:blocks(mode==='wrongBody'?'不可信内容':summary)},'append')
+    if(mode==='mixed') f.user('其他话题')
+    if(mode==='tool') f.answer(3,[tool])
+    f.answer(3,'这周交付了三项。')
+    if(mode!=='partial')f.end(3,mode==='cancelled'?'cancelled':'completed')
+    const recent=await preview(f.ctx)
+    assert.equal(recent.length,2,mode)
+    assert.equal(recent.find(t=>t.prompt==='给我整理周报').reply,mode==='complete'?'这周交付了三项。':'我来整理。',mode)
+    assert.equal(recent[0].prompt,mode==='complete'?'给我整理周报':'提问2',mode)
+    assert.ok(!JSON.stringify(recent).includes('已备好'))
+  }
+})
