@@ -205,6 +205,8 @@ test('only the first plain owner text is eligible for conversation',()=>{
     assert.ok(conversational(line),line)
   for(const line of ['画个图给我看看','画一张我们俩的合影','嗨，刚才的合影画好了没？','再发一次','/forecast','查一下天气','记一下我喜欢草莓','我家猫现在叫年糕','纠正，我家猫叫年糕','忘掉这件事','发给我文档','继续','https://example.org'])
     assert.equal(conversational(line),false,line)
+  for(const line of ['持续关注桂花花期','关注 example 在 GitHub 的 dsh 插件的新 Issue','跟进群公告','看看我的订阅'])
+    assert.equal(conversational(line),false,line)
 })
 
 test('chat keeps host instructions and actual pairs, omitting only attributed inactive executable documentation', async()=>{

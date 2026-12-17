@@ -4,8 +4,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { WebServer } from './http.js'
 import { AnimaRuntime } from './anima-runtime.js'
-import { registerWork } from './turn-work.js'
-import { registerIdentity } from './identity.js'
+import { registerCompanionSessions } from './tools/sessions.js'
+import { cleanupStack } from './cleanup.js'
 import { registerRooms } from './room-runtime.js'
 import { registerCare } from './care-runtime.js'
 import { localPortraits } from './portrait-library.js'
@@ -42,36 +42,27 @@ export function apply(ctx: Context, config: Config): void {
       await mkdir(dirname(statePath), { recursive: true, mode: 0o700 })
       const portraits = await localPortraits(workspacePath)
       const store = new Roster(statePath)
-      const engineRoot = config.animaRoot || (basename(workspacePath)==='dsh-companions' ? resolve(workspacePath,'../companions-anima') : undefined)
-      const engine = engineRoot ? await AnimaRuntime.load(resolve(engineRoot),store.database) : undefined
-      let detachWork: (() => void) | undefined
-      let detachIdentity: (() => void) | undefined
-      let detachRooms: (() => void) | undefined
-      let detachRoster: ReturnType<typeof registerRoster> | undefined
-      let detachCare: (() => void) | undefined
+      const standard=basename(workspacePath)==='dsh-companions'
+      const engineRoot=config.animaRoot || (standard?resolve(workspacePath,'../companions-anima'):undefined)
+      const attentionRoot=standard?resolve(workspacePath,'../companions-attention'):resolve(dirname(statePath),'attention')
+      // Once registered, the roster API closes the database only after
+      // pending conversation opens have finished. Clean up partial starts
+      // in the same order as a regular hot unload.
+      let closeRoster:()=>void=()=>store.close()
+      const cleanup=cleanupStack(message=>scoped.logger?.warn(message))
+      cleanup.add(()=>closeRoster())
       try {
-        detachRoster = registerRoster(scoped, scoped.get('webServer') as WebServer, store, registered, portraits, engine,
-          new AttentionRuntime(basename(workspacePath)==='dsh-companions' ? resolve(workspacePath,'../companions-attention') : resolve(dirname(statePath),'attention')))
-        detachWork = registerWork(scoped, registered.id, store, detachRoster.channels)
-        detachIdentity = registerIdentity(scoped, registered, store, engine)
-        detachRooms = registerRooms(scoped,registered,sid=>store.rooms.resolve(sid),store.publicGuidance)
-        detachCare = registerCare(scoped,store)
-        return () => {
-          detachCare?.()
-          detachRooms?.()
-          detachIdentity?.()
-          detachWork?.()
-          engine?.close()
-          detachRoster?.()
-        }
+        const engine=engineRoot?await AnimaRuntime.load(resolve(engineRoot),store.database):undefined
+        if (engine) cleanup.add(()=>engine.close())
+        const roster=registerRoster(scoped,scoped.get('webServer') as WebServer,store,registered,portraits,engine,
+          new AttentionRuntime(attentionRoot))
+        closeRoster=roster
+        cleanup.add(registerCompanionSessions(scoped,registered,store,roster.channels,engine,{bilibili:roster.bilibili}))
+        cleanup.add(registerRooms(scoped,registered,sid=>store.rooms.resolve(sid),store.publicGuidance))
+        cleanup.add(registerCare(scoped,store))
+        return cleanup.close
       } catch (error) {
-        detachCare?.()
-        detachRooms?.()
-        detachIdentity?.()
-        detachWork?.()
-        engine?.close()
-        if (detachRoster) detachRoster()
-        else store.close()
+        cleanup.close()
         throw error
       }
     })

@@ -14,7 +14,7 @@ const portraits = (() => {
       const timer = setTimeout(() => {
         pending.delete(request);
         reject(Error(action==='recent'||action==='history'?'读取记忆摘录超时，请重试。':'服务器响应超时，请重试。'));
-      },action==='trial'?65000:30000);
+      },action==='trial'?65000:action==='tts'&&data.op==='preview'?185000:action==='bilibili'?50000:30000);
       pending.set(request,message => {
         clearTimeout(timer);
         if (message.error) reject(Error(message.error));

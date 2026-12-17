@@ -8,28 +8,36 @@ import type { Roster } from './roster.js'
 import { hostLlm } from './host-llm.js'
 import { foregroundDelivery } from './foreground-delivery.js'
 import type { Channels } from './channels.js'
-import { registerConcernTool } from './concern-tool.js'
-import { registerQQTool, type QQWork } from './qq-tool.js'
-import { registerScopedTool } from './scoped-tool.js'
+import { expectsConcern, concernTool } from './concern-tool.js'
+import { qqTool, type QQWork } from './qq-tool.js'
+import type { Bilibili } from './bilibili/index.js'
+import { bilibiliTool, type BilibiliWork } from './bilibili/tool.js'
+import { voiceTool } from './voice/tool.js'
+import { SessionTools, type ToolAccess } from './scoped-tool.js'
+import { parentTools, toolNames } from './tools/names.js'
+import { backgroundTool } from './tools/background.js'
 import { createImagePolicy, imageFollowup } from './image-policy.js'
-import { canStoreExchange, groupCheck } from './memory.js'
+import { canStoreExchange, groupReplyCheck } from './memory.js'
 import { backgroundFailure, liveParent, startNativeBackground, type BackgroundTask, type BackgroundResult } from './native-background.js'
 import { attachmentReply, fileType, sensitive, taskReply, type TaskVoice } from './task-reply.js'
-import { channelLabel, isHostReminder } from './turn-observer.js'
+import { channelLabel, isHostReminder, requestPlatform } from './turn-observer.js'
 import { activityNotice, requestedType, resendRequest } from './conversation-input.js'
 import { confirmation } from './model-stream.js'
 import { TurnFiles } from './turn-files.js'
-import { observeBackground, turnOutputs, turnPersonas, workRoutes, type WorkRoute } from './work-route.js'
+import { checkBackground, mentionsBackground } from './background-request.js'
+import { backgroundActive, observeBackground, turnOutputs, turnPersonas, workRoutes, type WorkRoute } from './work-route.js'
 
 type Call=BackgroundTask['pending'][number]
 type Attempt=Call & {result:string;isError?:boolean}
-interface Work extends QQWork {
+export interface WorkServices {bilibili?:Bilibili|undefined}
+interface Work extends QQWork,BilibiliWork {
   agent:Agent
   turn:number
   claims:Set<string>
   admitted:boolean
   signed:boolean
   route:WorkRoute|undefined
+  ownerAccess?:()=>boolean
   partner:string
   prompt:string
   requestedAt?:number
@@ -73,6 +81,24 @@ function receipt(content:unknown) {
 const changed='原会话或伙伴设定已变更。'
 const queued='本次调用未在前台执行，等待交给同伴后台。'
 
+// The RPC label alone proves nothing. Keep a receipt for this exact private
+// binding only, and recheck it on execution (not on every SDK tool lookup).
+function directAccess(store:Roster,route:WorkRoute,platform:ReturnType<typeof channelLabel>) {
+  if (route.group || (platform!=='qq' && platform!=='wechat')) return
+  try {
+    const c=store.channels.get(route.partner,platform)
+    if (!c || c.partner!==route.partner || c.enabled!==true || c.nativeDirect!==true || c.allowDirect!==true || c.targetId ||
+        !c.accountId || !c.senderId || c.senderId===c.accountId) return
+    const digest=route.requestId.slice(-64)
+    const confirmed=()=>store.channels.claimed(c,digest)
+    if (confirmed()) return confirmed
+  } catch { /* Without the binding or receipt the tool stays unavailable. */ }
+}
+
+function channelMarker(source:object) {
+  return 'rpcId' in source && typeof source.rpcId==='string' && source.rpcId.startsWith('companions-')
+}
+
 // Read only the current, signed request projection. Ignore tools and host
 // reminders. A different speaker, platform or non-text input ends the chain.
 function previousPrompts(messages:GenerateOptions['messages'],id:string) {
@@ -113,7 +139,7 @@ export function taskUpdates(messages:GenerateOptions['messages'],origin:string,r
   for (let i=start+1;i<messages.length;i++) {
     const message=messages[i]!
     if (message.role==='assistant') {
-      if (replied && message.content.some(p=>p.type==='tool-call' && p.name!=='companions_reflect')) return []
+      if (replied && message.content.some(p=>p.type==='tool-call' && p.name!==toolNames.reflect)) return []
       if (!message.content.some(p=>p.type==='tool-call') &&
           message.content.some(p=>p.type==='text' && p.text.trim())) replied=true
       continue
@@ -176,9 +202,11 @@ export function previousWechat(messages:GenerateOptions['messages'],id:string) {
 
 // Scope work to the original turn. The parent signal ends at turn/end, so a
 // child owns a separate lifetime, revoked by shutdown, cancellation or unlink.
-export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roster,channels?:Pick<Channels,'snowluma'>) {
+export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roster,channels?:Pick<Channels,'snowluma'>,
+    shared?:SessionTools,services:WorkServices={}) {
+  const tools=shared??new SessionTools()
   const turns=new Map<SessionId,Work>()
-  const queuedQQ=new WeakMap<Agent,Work>()
+  const children=new WeakMap<Agent,{owner:Work;tools:Set<string>}>()
   const mixed=new WeakMap<Agent,number>()
   const lifetime=new AbortController()
   function current(agent?:Agent) {
@@ -216,6 +244,7 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
         return
       }
       prior.claims.add(message.id)
+      if (channelMarker(source)) delete prior.ownerAccess
       prior.admitted=false
       prior.prompt+='\n'+prompt
       void prior.images.dispose().catch(()=>{})
@@ -245,13 +274,21 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
     // Only a signed native group route has a generated first line. Keep
     // every subsequent line, including skills and literal @ text, intact.
     const text=route?.group?prompt.slice(prompt.indexOf('\n')+1):prompt
+    // A group receipt is bound to the exact agent by nativeGroupTurn. Its
+    // guard rechecks the live group, owner, partner and transport together.
+    // Neither a prompt heading nor an RPC prefix proves group ownership.
+    const verified=route?.group ? !!route.verifiedGroupOwner : !!route || !channelMarker(source)
+    const bilibili=verified?services.bilibili?.grant(partner):undefined
+    const ownerAccess=route?.group ? (verified?valid:undefined)
+      : route ? (bilibili || expectsConcern(text)) && valid()?directAccess(store,route,channelLabel(source)):undefined
+      : verified?()=>true:undefined
     const images=createImagePolicy(workspace.path,store,partner,text,!route?.group,signal,()=>recent)
     const outputs=route?.outputs??new TurnFiles(workspace.path,partner)
     turnOutputs.set(agent,outputs)
-    const qq=(!route || (!route.group && route.requestId.startsWith('companions-qq-'))) ?
+    const qq=verified && (!route || route.requestId.startsWith('companions-qq-')) ?
       channels?.snowluma(partner):undefined
-    turns.set(sid,{agent,turn,outputs,qq:route && !qq?.config.nativeDirect?undefined:qq,claims:new Set([message.id]),admitted:false,signed:false,partner,route,prompt:text,
-      recent,firstId:message.id,
+    turns.set(sid,{agent,turn,outputs,qq:route && !route.group && !qq?.config.nativeDirect?undefined:qq,claims:new Set([message.id]),admitted:false,signed:false,partner,route,prompt:text,
+      recent,firstId:message.id,bilibili,...(ownerAccess && {ownerAccess}),
       force:profile.identity.forceBackground!==false,valid,images,cancel,signal,
       running:new Map(),programs:new Map(),completed:[],pending:[]})
   })
@@ -262,6 +299,8 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
       const {source,id}=event.data
       if (source.kind==='user' && work.claims.delete(id) && event.surfaceOp==='append' &&
           !('principal' in source && source.principal?.kind!=='owner')) {
+        if (work.route ? !('rpcId' in source) || source.rpcId!==work.route.requestId : channelMarker(source))
+          delete work.ownerAccess
         work.admitted=work.claims.size===0
         work.requestedAt??=event.time
       }
@@ -288,7 +327,7 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
       prompt:work.prompt,image:work.pending.some(call=>call.name==='generate_image'),
       zone:profile.zone,...(work.requestedAt && {requestedAt:work.requestedAt}),
       target:group?'group':!route?'local':route.requestId.startsWith('companions-wechat-')?'wechat':'text',
-      allowed:group?groupCheck(profile.identity):()=>true,
+      allowed:group?groupReplyCheck(profile.identity):()=>true,
       // Do not re-open the most recent turn when another question arrives.
       // Revoke the old context if its memory has since been edited or cleared.
       persona:()=>group || store.channelProfile(partner).mind===profile.mind
@@ -306,7 +345,8 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
       if (work.route?.group) return []
       return taskUpdates(messages,firstId,work.route?.requestId,digests=>{
         try {
-          const connection=store.channels.list(work.partner).find(c=>work.route?.requestId.startsWith('companions-'+c.channel+'-'))
+          const platform=requestPlatform(work.route?.requestId)
+          const connection=platform && store.channels.get(work.partner,platform)
           return !!connection && store.channels.claimedBatch(connection,digests).size===digests.length
         } catch { return false }
       })
@@ -336,12 +376,18 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
     }
     const handle=await startNativeBackground(ctx,work.agent,{
       partner:work.partner,prompt,outputs:work.outputs,completed:work.completed,pending,signal:work.signal,valid:work.valid,
+      ...(work.route?.attachments && {attachments:work.route.attachments}),
       onChild(child){
-        // Only a queued QQ call from a signed owner turn may continue on
-        // its own host-created child, with the same version and receipt scope.
-        if (work.qq && pending.some(call=>call.name==='companions_qq')) {
-          queuedQQ.set(child,work)
-          child.ctx.effect(()=>()=>{queuedQQ.delete(child)})
+        // Carry only the queued operation's service, never all of the
+        // parent's grants. A background description alone grants nothing.
+        const granted=new Set<string>()
+        for (const {name} of pending) {
+          if ((name===toolNames.qq && work.qq) ||
+              (name===toolNames.bilibili && work.bilibili && work.ownerAccess)) granted.add(name)
+        }
+        if (granted.size) {
+          children.set(child,{owner:work,tools:granted})
+          child.ctx.effect(()=>()=>{children.delete(child)})
         }
         child.ctx.on('tools/pre-execute',async(exec,next)=>{
           if (exec.agent!==child || exec.name!=='generate_image') return next()
@@ -382,7 +428,7 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
     const route=work.route!
     const signal=parent?AbortSignal.any([work.signal,parent]):work.signal
     if (!work.valid()) throw Error(changed)
-    const connection=store.channels.list(work.partner).find(c=>c.channel==='wechat')
+    const connection=store.channels.get(work.partner,'wechat')
     const type=requestedType(work.prompt)
     const explicit=!!type || /附件|文件|attachment|file/iu.test(work.prompt)
     const previous=explicit?undefined:previousWechat(messages,work.firstId)
@@ -408,11 +454,33 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
     const session=options.sessionId
     const work=session && turns.get(session as SessionId)
     if (!work || !work.admitted || options.purpose!==undefined || !hostLlm()?.isAgentLoopRequest(options)) return next()
-    if (!work.signed && !work.route?.group && imageFollowup(work.prompt))
+    if (!work.signed && !work.route?.group && (imageFollowup(work.prompt) || expectsConcern(work.prompt)))
       work.recent.push(...previousPrompts(options.messages,work.firstId))
+    const first=!work.signed
     work.signed=true
+    const background=work.force && mentionsBackground(work.prompt)
+    const active=work.force && backgroundActive(work.agent)
+    if (work.route?.group) work.route.toolGuidance=[tools.guidance(work.agent),
+      work.route.verifiedGroupOwner && (active || background) && (active?
+        '本群当前发言者有尚未结束的后台任务，不能从中推断具体内容。':
+        '本群当前发言者没有可核实的运行中后台任务。')
+    ].filter(Boolean).join('\n')
+    // Project the confirmed words into the ordinary DSH conversation. No
+    // second model request, tool pass or channel text accompanies the audio.
+    const spoken=work.route?.voice?.transcript
+    if (spoken && work.valid()) return confirmation(Promise.resolve(spoken))
     const resendOnly=!work.acted && work.route?.requestId.startsWith('companions-wechat-') && resendRequest(work.prompt)
-    if (!work.pending.length && !work.task && !resendOnly) return next()
+    if (!work.pending.length && !work.task && !resendOnly) {
+      if(!first || !background || sensitive.test(work.prompt) ||
+         (work.route?.group && (!work.route.verifiedGroupOwner || !work.route.ownerThread)) ||
+         !tools.visible(work.agent,toolNames.background) || !work.valid())return next()
+      const live=options.signal?AbortSignal.any([work.signal,options.signal]):work.signal
+      return checkBackground(next(),this,options,{
+        prompt:work.prompt,recent:work.route?.ownerThread??previousPrompts(options.messages,work.firstId),
+        active,signal:live,valid:()=>current(work.agent)===work && work.valid(),
+        failed:()=>taskReply(front(this,work,options),live,{ok:false,text:'未能核实是否要交给后台，本轮没有启动任务。',files:[]}),
+      })
+    }
     let usage:TokenUsage|undefined
     if (!work.started) {
       const voice=front(this,work,options)
@@ -422,34 +490,46 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
     return confirmation(work.started,()=>usage)
   },{prepend:true})
 
-  const concerns=ctx.inject(['tools'],scope=>registerConcernTool(scope.tools,store,(agent,execute)=>{
-    const work=execute?current(agent):turns.get(agent.session.id)
-    if (!work || work.agent!==agent || work.route || work.signal.aborted || work.handed) return
-    return work
+  // Declaring a tool can precede the signed model call. Execution must
+  // resolve the exact same agent on a signed, admitted and live turn.
+  const parent:ToolAccess<Work>=(agent,phase)=>{
+    const work=phase==='execute'?current(agent):turns.get(agent.session.id)
+    if (work?.agent===agent && !work.signal.aborted && !work.route?.voice?.closed) return work
+  }
+  function inherited(agent:Agent,phase:Parameters<ToolAccess<Work>>[1],name:string) {
+    const child=children.get(agent)
+    return child ? child.tools.has(name)?child.owner:undefined : parent(agent,phase)
+  }
+  function authorized(work:Work,phase:Parameters<ToolAccess<Work>>[1]) {
+    if (!work.ownerAccess || work.signal.aborted) return false
+    try { return phase==='declare' || work.ownerAccess() } catch { return false }
+  }
+  tools.add(concernTool(store,(agent,phase)=>{
+    const work=parent(agent,phase)
+    if (work && !work.handed && workRoutes.get(agent)===work.route && expectsConcern(work.prompt) &&
+        authorized(work,phase)) return work
   }))
-  const qqTool=channels && ctx.inject(['tools'],scope=>registerQQTool(scope.tools,(agent,execute)=>{
-    const work=queuedQQ.get(agent) ?? (execute ? current(agent):turns.get(agent.session.id))
-    if (!work?.qq || work.signal.aborted || (work.agent!==agent && !queuedQQ.has(agent))) return
-    return work
+  if (channels) tools.add(qqTool((agent,phase)=>{
+    const work=inherited(agent,phase,toolNames.qq)
+    if (work?.qq && !work.signal.aborted) return work
   }))
-  const tool=ctx.inject(['tools'],scope=>registerScopedTool(scope.tools,{
-    name:'companions_background',
-    description:'预计长时间的工作（整理大量资料、编译、调查等）直接交后台，task 写本轮自包含任务。不传凭据，不复制聊天历史，不轮询。普通短查询无需委派。生图请直接调用 generate_image，由同伴自动交接。',
-    parameters:{type:'object',required:['task'],additionalProperties:false,properties:{task:{type:'string',minLength:1,maxLength:8000}}},
-    output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:String(value)}]},
-    presentCall:()=>({card:'generic',title:'转到后台处理'}),
-    async execute(args,exec){
-      const work=current(exec.agent)
-      const task=(args as {task?:unknown})?.task
-      if (!work?.force || !work.valid() || work.task || typeof task!=='string' || !task.trim() || task.length>8000)
-        throw Error('无法交接当前任务。')
-      work.task=task.trim()
-      return '已登记，等待后台接收。'
-    },
-  },agent=>{
-    const work=agent && turns.get(agent.session.id)
-    return !!work?.force && work.agent===agent && !work.signal.aborted
+  if (services.bilibili) tools.add(bilibiliTool((agent,phase)=>{
+    const work=inherited(agent,phase,toolNames.bilibili)
+    if (work?.bilibili && authorized(work,phase)) return work
   }))
+  tools.add(voiceTool((agent,phase)=>{
+    const work=parent(agent,phase),voice=work?.route?.voice
+    if (!work || !voice || work.started || work.task || work.pending.length || workRoutes.get(agent)!==work.route) return
+    return {voice,signal:work.signal,guard(){
+      if (current(agent)!==work || workRoutes.get(agent)!==work.route || !work.valid() ||
+          work.started || work.task || work.pending.length) throw Error(changed)
+    }}
+  }))
+  tools.add(backgroundTool((agent,phase)=>{
+    const work=parent(agent,phase)
+    if (work?.force) return work
+  }))
+  const detach=shared?undefined:tools.mount(ctx)
 
   // Reserve a slot synchronously, before awaiting another gate. A parallel
   // batch therefore cannot pass more than three actions. PTC run_code is the
@@ -457,13 +537,15 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
   const before=ctx.on('tools/pre-execute',async(exec,next)=>{
     const work=current(exec.agent)
     if (!work) return next()
+    if (work.route?.voice?.closed) return {kind:'deny',reason:'本轮语音回复已结束。'}
     // In-memory binding and signal checks for ordinary calls. Recheck the
     // durable transport before private media, handoff and each delivery.
     if (!work.valid(exec.name==='generate_image')) return {kind:'deny',reason:changed}
     const {name,arguments:args,token}=exec
     const parent:unknown=exec.parent
     if (parent) work.programs.delete(typeof parent==='object' && 'token' in parent?parent.token:parent)
-    if (name==='companions_reflect' || name==='companions_background') return next()
+    // A child never owns the signed owner's scope for these operations.
+    if (parentTools.has(name)) return next()
     if (work.force) {
       const call={name,args}
       if (work.task || work.pending.length || work.completed.length+work.programs.size>=3 || slow(call)) {
@@ -504,7 +586,7 @@ export function registerWork(ctx:Context,workspaceId:Workspace['id'],store:Roste
   })
   return ()=>{
     lifetime.abort()
-    claim();event();disposed();stream();before();after();tool?.dispose();qqTool?.dispose();concerns?.dispose()
+    claim();event();disposed();stream();before();after();detach?.()
     for (const sid of turns.keys()) finish(sid)
   }
 }

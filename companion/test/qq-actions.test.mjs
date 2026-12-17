@@ -208,6 +208,21 @@ test('voice files are single native record segments, AI uses the saved voice, bo
   await assert.rejects(send({user_id:peer}),/未确认/)
   assert.equal(f.names().filter(n=>n==='start').length,5)
 })
+test('excluded collection entries are omitted before paging and cannot leak via duplicate upload checks',async t=>{
+  const {workspace,image}=await files(t)
+  const md5=createHash('md5').update(image).digest('hex')
+  const hidden=createHash('sha256').update('excluded').digest('hex').slice(0,32)
+  const faces=[{emoji_id:'excluded',desc:'开心',md5},{emoji_id:'kept',desc:'开心'}]
+  const f=fixture({excludedStickerIds:[hidden]},{fetch_custom_face_detail:faces})
+  const page=await f.run('fetch_custom_face_detail',{},{limit:1})
+  assert.equal(page.total,1)
+  assert.equal(page.nextOffset,null)
+  assert.equal(page.items[0].emoji_id,'kept')
+  const duplicate=await f.run('add_custom_face',{file:'表情.png'},{workspace})
+  assert.deepEqual(duplicate,{alreadyCollected:true})
+  assert.deepEqual(f.names(),['fetch_custom_face_detail','fetch_custom_face_detail'])
+})
+
 test('stickers page using native IDs, reject invalid media, and never re-upload an existing collection item',async t=>{
   const {workspace,image}=await files(t)
   const md5=createHash('md5').update(image).digest('hex')

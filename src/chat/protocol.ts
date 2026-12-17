@@ -55,10 +55,18 @@ export function segmentIdleChatReply(reply: PartnerReply, enabled: boolean): Par
   return {...reply, chatParts: paragraphs.map(text => ({type:'text' as const, text}))}
 }
 
+// Inspect formatting without changing the original message. Inline examples
+// belong to their paragraph. A span crossing a newline must stay together.
+function structuredLine(line: string) {
+  if (/^(?:`{3,}|~{3,}|#{1,6}\s|[-*+]\s|\d+[.)、]\s|>)/.test(line)) return true
+  const layout = line.replace(/(`+)(?!`)(.*?)\1(?!`)/g, 'x')
+  return /`|<\/?[a-zA-Z][^>]*>|\s\|\s|\|.*\||\|\s*:?-{2,}|-{2,}:?\s*\|/.test(layout)
+}
+
 function shortChatLines(text: string): string[] | undefined {
-  if (text.length > 600 || /[`~<>|]/.test(text) || /^(?: {4}|\t|\s*(?:#{1,6}\s|[-*+]\s|\d+[.)、]\s|>))/m.test(text)) return
+  if (text.length > 600 || !text.includes('\n') || /^(?: {4}|\t)/m.test(text)) return
   const lines = text.trim().split(/\r?\n/).map(p => p.trim()).filter(Boolean)
-  if (lines.length < 2 || lines.length > 8 || lines.some(p => p.length > 200)) return
+  if (lines.length < 2 || lines.length > 8 || lines.some(p => p.length > 200 || structuredLine(p))) return
   return lines
 }
 

@@ -5,7 +5,8 @@ import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { safeMediaName } from '../../src/channel-message.js'
 import { stickerPageBounds } from '../../src/chat/sticker-context.js'
 import { stickerMediaType } from '../../src/chat/stickers.js'
-import { QQ_ACTION_MAP, type ApiSchema, type QqAction } from '../../src/channels/qq/action-catalog.js'
+import { validateActionParams as validateQqParams } from './action-params.js'
+import { QQ_ACTION_MAP, type QqAction } from '../../src/channels/qq/action-catalog.js'
 import { qqCustomCatalog } from '../../src/channels/qq/catalog.js'
 import { DEFAULT_QQ_SETTINGS, validQqId } from '../../src/channels/qq/settings.js'
 import type { Connection } from './channel-store.js'
@@ -17,32 +18,6 @@ type Input={
   config:Connection; action:QqAction; params:Fields; offset?:number; limit?:number
   workspace:string; signal:AbortSignal; guard:()=>void; start:()=>void
   call:(action:string,params:Fields,signal:AbortSignal,guard:()=>void)=>Promise<unknown>
-}
-
-// Adapt the legacy validateQqParams and qqLocalMedia rules here. Importing
-// actions.ts itself loads the old plugin's session and authorization stack.
-// No unrecognized schema or key can be passed through to the bridge.
-function validateQqParams(schema:ApiSchema,value:unknown) {
-  const types=Array.isArray(schema.type)?schema.type:[schema.type]
-  const valid=types.some(t=>t==='object'?object(value):t==='array'?Array.isArray(value):
-    t==='integer'?Number.isSafeInteger(value):t==='string'||t==='boolean'?typeof value===t:false)
-  if (!valid || schema.enum && !schema.enum.includes(value) || schema.not && value===schema.not.const)
-    throw Error('请检查 QQ 参数类型和允许值。')
-  if (typeof value==='number' && (value<(schema.minimum??-Infinity) || value>(schema.maximum??Infinity)))
-    throw Error('QQ 参数超出范围。')
-  if (typeof value==='string' && (value.length<(schema.minLength??0) || value.length>(schema.maxLength??12000)))
-    throw Error('QQ 参数长度无效。')
-  if (Array.isArray(value)) {
-    if (!schema.items || value.length>(schema.maxItems??100)) throw Error('QQ 参数数量无效。')
-    for (const item of value) validateQqParams(schema.items,item)
-  } else if (object(value)) {
-    const fields=schema.properties??{}
-    for (const key of schema.required??[]) if (!Object.hasOwn(value,key)) throw Error('请填写 '+key+'。')
-    for (const [key,item] of Object.entries(value)) {
-      if (!Object.hasOwn(fields,key)) throw Error('QQ 操作包含未支持的字段。')
-      validateQqParams(fields[key]!,item)
-    }
-  }
 }
 
 function parameters(c:Connection,action:QqAction,raw:Fields) {
@@ -153,13 +128,14 @@ const history=(op:string)=>op==='get_group_msg_history' || op==='get_friend_msg_
 function project(c:Connection,action:QqAction,p:Fields,value:unknown,page?:ReturnType<typeof stickerPageBounds>) {
   if (page) {
     if (!Array.isArray(value)) throw Error('QQ 收藏列表格式无效。')
-    const faces=qqCustomCatalog(value),end=page.offset+page.limit
+    const excluded=new Set(c.excludedStickerIds)
+    const faces=qqCustomCatalog(value).filter(face=>!excluded.has(face.id)),end=page.offset+page.limit
     return {items:faces.slice(page.offset,end).map(f=>({emoji_id:f.nativeId,stickerId:'qq-custom-'+f.id,tags:f.tags??[]})),
       total:faces.length,offset:page.offset,nextOffset:end<faces.length?end:null}
   }
   if (action.id==='add_custom_face') {
     const [face]=qqCustomCatalog([value])
-    return face?{emoji_id:face.nativeId,stickerId:'qq-custom-'+face.id}:null
+    return face && !c.excludedStickerIds?.includes(face.id)?{emoji_id:face.nativeId,stickerId:'qq-custom-'+face.id}:null
   }
   if (action.id==='get_group_list' || action.id==='get_friend_list') {
     if (!Array.isArray(value)) throw Error('QQ 目录格式无效。')
@@ -217,6 +193,7 @@ export async function runQQAction(input:Input):Promise<unknown> {
     if (duplicate) {
       const [face]=qqCustomCatalog([duplicate])
       if (!face) throw Error('此表情已在收藏中，未重复上传。')
+      if (c.excludedStickerIds?.includes(face.id)) return {alreadyCollected:true}
       return clean({alreadyCollected:true,emoji_id:face.nativeId,stickerId:'qq-custom-'+face.id})
     }
   }

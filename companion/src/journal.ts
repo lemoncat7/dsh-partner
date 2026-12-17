@@ -6,6 +6,7 @@ import type { JournalPage, JournalTurn } from './shared-state.js'
 import { canStoreExchange } from './memory.js'
 import { modelText } from './model-text.js'
 import { httpError } from './http.js'
+import { isPlatform } from './channel-adapters/definition.js'
 
 type Entry = Omit<JournalTurn,'seq'|'noteIds'> & {key?:string}
 type Summary = {date:string;text:string}
@@ -108,7 +109,7 @@ export class DailyJournal implements AccountJournal {
             entry.at>=253402272000000 || entry.prompt.length>1200 || entry.reply.length>1200) continue
         const {seq,at,source,prompt,reply,channel,noteIds}=entry
         const turn:JournalTurn={seq,at,source,prompt,reply}
-        if (channel && ['qq','wechat','matrix','mattermost'].includes(channel)) turn.channel=channel
+        if (isPlatform(channel)) turn.channel=channel
         if (limit===32 && Array.isArray(noteIds) && noteIds.length) {
           visible??=new Set(this.store.mind(id).notes.map(note=>note.id))
           const ids=noteIds.filter(key=>visible!.has(key))

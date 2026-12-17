@@ -1,7 +1,8 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
-import type { ChannelAnswer } from './channel-types.js'
+import type { ChannelAnswer, InboundBlock } from './channel-types.js'
 import type { TurnFiles } from './turn-files.js'
+import type { VoiceTurn } from './voice/turn.js'
 
 // Only runNativeTurn can install a return address. A user-provided string,
 // request id, or the last active transport never grants one.
@@ -9,11 +10,17 @@ export interface WorkRoute {
   requestId:string
   partner:string
   group:boolean
+  verifiedGroupOwner?:true
+  groupOwner?:string
+  ownerThread?:string[]
+  toolGuidance?:string
   publicPersona?:string
   qqStyle?:string
+  voice?:VoiceTurn
   signal:AbortSignal
   guard():void
   outputs:TurnFiles
+  attachments?:readonly InboundBlock[]
   resend?:{files:string[];hashes:string[]}
   completion?:Promise<ChannelAnswer>
 }
@@ -29,11 +36,14 @@ export const turnPersonas=new WeakMap<Context,(sid:string,signal:AbortSignal|und
 const running=new WeakMap<Agent,Set<()=>boolean>>()
 export function observeBackground(agent:Agent,valid:()=>boolean) {
   const route=workRoutes.get(agent)
-  if (route?.group) return ()=>{}
+  if (route?.group && (!route.verifiedGroupOwner || !route.groupOwner)) return ()=>{}
+  const groupOwner=route?.groupOwner, partner=route?.partner
   const channel=route?.requestId.split('-')[1]
   const active=running.get(agent)??new Set<()=>boolean>()
   const visible=()=>{
     const current=workRoutes.get(agent)
+    if(groupOwner)return !!current?.group && !!current.verifiedGroupOwner &&
+      current.partner===partner && current.groupOwner===groupOwner && valid()
     return !current?.group && current?.requestId.split('-')[1]===channel && valid()
   }
   active.add(visible)

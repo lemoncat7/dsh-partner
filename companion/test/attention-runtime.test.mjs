@@ -48,6 +48,11 @@ test('one background worker, bounded requests, crash/retry and release at last d
   assert.equal(attempts,2)
   assert.equal((await model.decide(sample)).route,'reply')
   assert.equal(await model.decide({...sample,text:'hang'}),undefined)
+  // Queuing delay is not a worker crash, even if a whole burst expires.
+  const late=await Promise.all(Array.from({length:8},()=>model.decide({...sample,text:'hang'})))
+  assert.ok(late.every(value=>value===undefined))
+  assert.equal(model.status().phase,'ready')
+  assert.equal((await model.decide(sample)).route,'reply')
   model.enable(a,false)
   assert.equal(model.status().phase,'ready')
   assert.equal(await model.decide({...sample,text:'crash'}),undefined)
@@ -116,14 +121,14 @@ test('a burst keeps explicit messages and one candidate per room, preserves pass
   assert.equal(calls[1].attention.addressed,false)
   assert.equal(calls[2].attention.addressed,true)
   assert.equal(calls[3].attention.trigger,'check-name')
-  const dialogue=await settleAttention([make(17,'continuation'),make(18,'reply'),make(19,'gray'),make(20,'name')])
-  assert.deepEqual(dialogue.map(m=>m.id),[17,20])
+  const dialogue=await settleAttention([make(17,'continuation'),make(18,'reply'),make(19,'gray'),make(20,'name'),make(21,'continuation')])
+  assert.deepEqual(dialogue.map(m=>m.id),[17,20,21])
   assert.equal(dialogue[0].attention.trigger,'continuation')
-  assert.equal(dialogue[0].attention.addressed,false)
+  assert.ok(dialogue.every(m=>m.attention.addressed))
 })
 
 const {DSH_TEST_BGE_MODEL_DIR:modelDir,DSH_TEST_BGE_PACKAGES:packages}=process.env
-test('BGE follows twelve QQ turns and a peer interruption without granting direct access',
+test('BGE carries twelve QQ turns and a peer interruption into the same conversation',
   {skip:!modelDir || !packages,timeout:15_000},async t=>{
     const assets=fileURLToPath(new URL('../attention/',import.meta.url))
     const model=new AttentionRuntime(assets,async()=>({modelDir,packages}),assets)
@@ -157,7 +162,7 @@ test('BGE follows twelve QQ turns and a peer interruption without granting direc
       const kept=await settleAttention([{groupId,attention:{...candidate,addressed:false,valid:()=>true}}])
       assert.equal(kept.length,1,text)
       assert.equal(kept[0].attention.trigger,'continuation',text)
-      assert.equal(kept[0].attention.addressed,false)
+      assert.equal(kept[0].attention.addressed,true)
       const marked=kept[0].attention.timeline.filter(line=>line.continuation)
       assert.equal(marked.length,1)
       assert.equal(marked[0].kind,'self')

@@ -171,6 +171,21 @@ export function CompanionsPanel({
             const {op,id,token,name,group,withMemory,confirm}=m
             return writeState('legacy',{op,id,token,name,group,withMemory,confirm},signal)
           }
+          if (m.action==='tts' && isPartnerId(m.id)) {
+            const {id,op,channel,profile,profileId,version,voice,enabled,text,legacyId,expectedUpdatedAt}=m
+            return writeState('tts',{id,op,channel,profile,profileId,version,voice,enabled,text,legacyId,expectedUpdatedAt},signal)
+          }
+          if (m.action==='bilibili' && isPartnerId(m.id)) {
+            const {id,op,revision,legacyId,enabled,privateActions,autonomousActions,enabledActions}=m
+            const result=await writeState('bilibili',{id,op,revision,legacyId,enabled,privateActions,autonomousActions,enabledActions},signal)
+            const account=result.account as {url?:string}|undefined
+            if (account?.url) {
+              const {url:value,...info}=account
+              const qrImage=await new Promise<string>(done=>setQr({value,done}))
+              return {...result,account:{...info,qrImage}}
+            }
+            return result
+          }
           if (m.action==='channels' && typeof m.id==='string') {
             if (['qq-history','voices','sticker-count','retry-attention','download-attention','train-attention','reset-attention'].includes(m.op)) return writeState('channels',{
               id:m.id,op:m.op,version:m.version,channel:m.channel,...(m.op==='voices' && {groupId:m.groupId}),
@@ -214,7 +229,8 @@ export function CompanionsPanel({
           if (m.action === 'change-mind' && typeof m.id === 'string') {
             const {id, op, version, text, kind, noteId, mood, enabled, policy, replace, lifetime: noteLifetime, sleep, wake, zone, days, letter} = m
             return writeState('mind', {id, op, version, text, kind, noteId, mood, enabled, policy, replace, lifetime: noteLifetime, sleep, wake, zone, days, letter, brief:m.brief===true,
-              action:m.activityAction, activityVersion:m.activityVersion, minutes:m.minutes, watchId:m.watchId, subject:m.subject, modes:m.modes, qqGrant:m.qqGrant, toSession:m.toSession, interval:m.interval, notify:m.notify, pinned:m.pinned}, signal)
+              action:m.activityAction, activityVersion:m.activityVersion, minutes:m.minutes, watchId:m.watchId, subject:m.subject, modes:m.modes, qqGrant:m.qqGrant, toSession:m.toSession,
+              mode:m.mode, targets:m.targets, interval:m.interval, auto:m.auto, notify:m.notify, pinned:m.pinned}, signal)
           }
           if (m.action === 'save-partner')
             return writeState(

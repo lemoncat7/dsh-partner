@@ -11,6 +11,9 @@ import type { WebServer, Connection } from './http.js'
 import { httpError, readObject, sendError, sendJson } from './http.js'
 import { partnerId, Roster } from './roster.js'
 import { Channels } from './channels.js'
+import { TtsService } from './tts/index.js'
+import { Bilibili } from './bilibili/index.js'
+import { cleanupStack } from './cleanup.js'
 import { registerActivity } from './activity-runtime.js'
 import { DailyJournal } from './journal.js'
 import { nativeDirect } from './native-direct.js'
@@ -29,9 +32,17 @@ export function registerRoster(
   const lifetime = new AbortController()
   const groups = new GroupSessions(ctx,workspace,store.rooms,lifetime.signal)
   const journal = new DailyJournal(ctx,store,engine)
-  const channels:Channels = new Channels(ctx,store,undefined,workspace.path,undefined,
-    event=>groups.recordPrivate(event),engine?journal:undefined,nativeDirect(ctx,workspace,store,conversation),
-    input=>groups.nativeGroup(input),groups,attention)
+  const tts:TtsService=new TtsService(ctx,store.tts,workspace.path,lifetime.signal,id=>channels.isRemoving(id))
+  const channels:Channels = new Channels(ctx,store,{
+    workspace:workspace.path, journal:engine?journal:undefined, model:attention, recovery:groups,tts,
+    directFeed:event=>groups.recordPrivate(event), native:nativeDirect(ctx,workspace,store,conversation),
+    nativeGroup:input=>groups.nativeGroup(input),
+  })
+  const activePartner=(id:string)=>{
+    if(channels.isRemoving(id)) throw httpError(409,'角色正在移除。')
+    store.channelProfile(id)
+  }
+  const bilibili=new Bilibili(ctx,store.bilibili,workspace.path,activePartner)
   store.rooms.groups.recent=(owner,group)=>channels.recentGroup(owner,group)
   if(engine) {
     store.publicGuidance=()=>engine.publicGuidance()
@@ -201,7 +212,8 @@ export function registerRoster(
         const source = String(req.headers['x-companions-client'] ?? '').slice(0, 64)
         // A single atomic save may replace both the card and the owner's photo.
         const imageBudget = Math.ceil(maxImageBytes / 3) * 4 * (action==='save'?2:1)
-        const body = await readObject(req, ['channels','continuity','legacy','rooms','room-chat','journal'].includes(action)?32_768:imageBudget + 512_000)
+        const body = await readObject(req, action==='tts'?131_072:
+          ['channels','bilibili','continuity','legacy','rooms','room-chat','journal'].includes(action)?32_768:imageBudget + 512_000)
         if (peer.signal.aborted) throw httpError(401, 'DSH 登录已失效。')
         if (closed) throw httpError(503, '同伴正在更新，请稍后重试。')
         if (action==='journal' || action==='mind') {
@@ -221,6 +233,11 @@ export function registerRoster(
         }
         if (action === 'continuity') return sendJson(res,200,store.privateWindows(body))
         if (action === 'channels') return sendJson(res,200,await channels.manage(body,peer.signal))
+        if (action==='tts' || action==='bilibili') {
+          activePartner(partnerId(body.id))
+          const service=action==='tts'?tts:bilibili
+          return sendJson(res,200,await service.manage(body,peer.signal))
+        }
         if (action === 'trial') {
           const controller=new AbortController()
           const stop=()=>controller.abort()
@@ -253,14 +270,15 @@ export function registerRoster(
         if (action === 'remove') {
           const id=partnerId(body.id)
           if (pending.has(id)) throw httpError(409, '这位伙伴的对话正在打开，请稍后重试。')
-          return sendJson(res,200,await channels.deleting(id,async()=>{
+          const remove=async()=>{
             journal.cancel(id)
             if (engine) {
               store.mind(id)
               await engine.remove(id)
             }
             return store.change(action,body,source)
-          }))
+          }
+          return sendJson(res,200,await channels.deleting(id,()=>bilibili.deleting(id,()=>tts.deleting(id,remove))))
         }
         sendJson(res, 200, store.change(action, body, source))
       } catch (error) {
@@ -268,20 +286,30 @@ export function registerRoster(
       }
     },
   })
-  channels.start()
-  journal.start()
-  const stopActivity=registerActivity(ctx,store,journal,channels,workspace.id)
+  const cleanup=cleanupStack(message=>ctx.logger?.warn(message))
+  cleanup.add(()=>{ for (const res of streams) res.end() })
+  cleanup.add(unregister)
+  cleanup.add(()=>channels.close())
+  cleanup.add(()=>bilibili.close())
+  cleanup.add(()=>lifetime.abort())
+  cleanup.add(()=>journal.close())
+  try {
+    channels.start()
+    journal.start()
+    cleanup.add(registerActivity(ctx,store,journal,channels,workspace.id,bilibili))
+  } catch (error) {
+    // The caller still owns the DB if registration hasn't returned yet.
+    closed=true
+    cleanup.close()
+    throw error
+  }
   const close = () => {
-    closed = true
-    stopActivity()
-    journal.close()
-    lifetime.abort()
-    channels.close()
-    unregister()
-    for (const res of streams) res.end()
+    if (closed) return
+    closed=true
+    cleanup.close()
     const jobs=[...pending.values(),...groups.pending()]
     if (jobs.length) void Promise.allSettled(jobs).then(() => store.close())
     else store.close()
   }
-  return Object.assign(close,{channels})
+  return Object.assign(close,{channels,bilibili})
 }

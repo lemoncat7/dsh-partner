@@ -28,7 +28,7 @@ const until=async check=>{
   assert.fail('worker timeout')
 }
 function fixture(store,model) {
-  const channels=new Channels(ctx,store,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,model)
+  const channels=new Channels(ctx,store,{model})
   const manage=(op,fields={})=>channels.manage({id,op,version:0,channel:'qq',...fields},new AbortController().signal)
   const status=async()=>(await manage('list')).attention
   return {channels,manage,status}

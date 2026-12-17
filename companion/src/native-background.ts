@@ -1,3 +1,4 @@
+import { parentTools } from './tools/names.js'
 import { randomUUID } from 'node:crypto'
 import { addAbortListener } from 'node:events'
 import { TurnFiles } from './turn-files.js'
@@ -5,11 +6,13 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { InboundBlock } from './channel-types.js'
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-tools'
 
 type Call = { name: string; args: unknown }
 export interface BackgroundTask {
+  attachments?:readonly InboundBlock[]
   partner?: string
   outputs?:TurnFiles
   prompt: string
@@ -55,7 +58,7 @@ export function backgroundFailure(error:unknown):string {
 
 const reserved = new Set([
   'subagent', 'subagent_fork', 'spawn_agent', 'fork_agent', 'send_message', 'interrupt_agent',
-  'companions_reflect', 'companions_background', 'companions_concerns', 'partner_background_task',
+  ...parentTools, 'partner_background_task',
 ])
 
 function assignment(task: BackgroundTask) {
@@ -97,7 +100,7 @@ export async function startNativeBackground(ctx:Context,parent:Agent,task:Backgr
   let outputs:TurnFiles|undefined
   let imageRequested=task.pending.some(call=>call.name==='generate_image')
   let approvalBlocked=false
-  const request={parent,maxDepth,prompt:[{type:'text' as const,text:assignment(task)}]}
+  const request={parent,maxDepth,prompt:[{type:'text' as const,text:assignment(task)},...task.attachments??[]]}
   let child:Agent|undefined
   const off=ctx.on('agent/created',async ({agent})=>{
     if (agent.id!==childId) return

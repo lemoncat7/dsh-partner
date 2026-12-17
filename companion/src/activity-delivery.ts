@@ -10,6 +10,11 @@ import { hostLlm } from './host-llm.js'
 const producer='plugin:@lemoncat7/dsh-companions'
 const prefix='companions-activity-'
 type Activity={id:string;at:number;text:string;kind?:string}
+export function safeActivity({at,id,text,kind}:Activity) {
+  return !!id && Number.isSafeInteger(at) && at>0 && typeof text==='string' && !!text.trim() &&
+    (kind==='update'?text.length<=512:safeLetter(text)) &&
+    !/[\x00-\x08\x0b-\x1f\p{Bidi_Control}]|ATTACHMENT:|!\[|\]\(|\[CQ:|https?:\/\/|<[^>]+>/iu.test(text)
+}
 type Log=Session & {readEvents?(start:number,end:number):Promise<readonly SessionEvent[]>}
 type Receipt={message:UserMessage;pending?:Promise<boolean>;dirty:boolean}
 type Receipts={through:number;items:Map<string,Receipt>}
@@ -70,9 +75,7 @@ function idle(ctx:Context,log:Session) {
 export async function deliverActivity(ctx:Context,session:string,entry:Activity,valid:()=>boolean,signal:AbortSignal):Promise<boolean> {
   const {id,at,text,kind}=entry
   const update=kind==='update'
-  if (!session || !id || !Number.isSafeInteger(at) || at<=0 || typeof text!=='string' || !text.trim() ||
-      (update ? text.length>512 : !safeLetter(text)) ||
-      /[\x00-\x08\x0b-\x1f\p{Bidi_Control}]|ATTACHMENT:|!\[|\]\(|\[CQ:|https?:\/\/|<[^>]+>/iu.test(text)) return false
+  if (!session || !safeActivity(entry)) return false
   try {
     const sid=session as SessionId
     const allowed=()=>!signal.aborted && !ctx.workspaceRegistry.archivedSessionIds.includes(sid) && valid()

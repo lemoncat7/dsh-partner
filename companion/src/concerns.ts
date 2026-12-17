@@ -1,12 +1,16 @@
 import { validWatchPath } from './activity-file.js'
+import { validIssueSubject, type IssueState } from './activity-github.js'
+import { validNpmSubject } from './activity-npm.js'
 import { randomUUID } from 'node:crypto'
 import type { qqSources } from './activity-qq.js'
 import { httpError } from './http.js'
 import { canStoreExchange } from './memory.js'
 
 export type Access={rolePaused:boolean; memory:boolean; qq:ReturnType<typeof qqSources>}
+export const watchSources={topic:'本人提及',github:'GitHub 正式版',issues:'GitHub Issue 和 PR',npm:'npm 下载量',notice:'群公告',qzone:'空间动态',file:'专属文件'}
 export type Watch = {
-  id:string; kind:'topic'|'github'|'notice'|'qzone'|'file'; subject:string; paused:boolean; since:number
+  id:string; kind:keyof typeof watchSources; subject:string; paused:boolean; since:number
+  github?:IssueState; auto?:boolean; plan?:string; lastSuccessAt?:number; unchanged?:number
   checkedAt?:number; nextAt?:number; result?:string; failures?:number; etag?:string; claim?:string; direct?:boolean
   interval?:number; scope?:string; fingerprint?:string; pinned?:boolean; resolved?:boolean; notify?:boolean
   history?:{at:number;action:string}[]
@@ -33,6 +37,10 @@ function validate(w:Watch,access:Access) {
   if (w.kind==='github') {
     if (w.subject.length>140 || !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?\/(?!\.{1,2}$)[a-z\d_.-]{1,100}$/i.test(w.subject))
       throw httpError(400,'请填写公开 GitHub 仓库，例如 owner/repo。')
+  } else if (w.kind==='issues') {
+    if (!validIssueSubject(w.subject)) throw httpError(400,'请填写公开 GitHub 仓库或前缀，例如 owner/repo 或 owner/dsh-*。')
+  } else if (w.kind==='npm') {
+    if (!validNpmSubject(w.subject)) throw httpError(400,'请填写公开 npm 包名、以逗号分隔的包名或 @scope/前缀*。')
   } else if (w.kind==='file') {
     if (!validWatchPath(w.subject) || !canStoreExchange(w.subject)) throw httpError(400,'请填写专属目录中的文件相对路径。')
   } else if (w.kind==='topic') {
@@ -64,10 +72,11 @@ export function changeWatch(list:Watch[],b:Record<string,unknown>,access:Access,
   if (action==='add' || action==='edit') {
     if (typeof subject!=='string' || !subject.trim() || /[\p{C}<>]/u.test(subject)) throw httpError(400,'请填写关注内容。')
     if (old && b.kind!==old.kind) throw httpError(400,'修改来源类型请新建关注。')
-    const text=subject.trim()
     const kind=b.kind as Watch['kind']
-    w={id:old?.id??randomUUID(),kind,subject:text,paused:old?.paused??false,since:now}
+    w={id:old?.id??randomUUID(),kind,subject:subject.trim(),paused:old?.paused??false,since:now}
     validate(w,access)
+    if (kind==='npm') w.subject=w.subject.split(',').map(s=>s.trim()).sort().join(',')
+    const text=w.subject
     if (list.some(other=>other!==old && other.kind===kind &&
       (kind==='topic'?same(other.subject,text):kind==='file'?other.subject===text:other.subject.toLowerCase()===text.toLowerCase())))
       throw httpError(409,'已有相同关注，请从原事项继续。')
@@ -83,12 +92,15 @@ export function changeWatch(list:Watch[],b:Record<string,unknown>,access:Access,
     }
     w.pinned=flag(b.pinned,old?.pinned)
     if (w.kind!=='topic') {
-      const interval=b.interval??old?.interval??6
+      const interval=b.interval??old?.interval??(kind==='npm'?24:6)
       if (typeof interval!=='number' || ![6,12,24,48].includes(interval)) throw httpError(400,'请选择检查间隔。')
       w.interval=interval
+      w.auto=flag(b.auto,old?.auto)
       w.notify=flag(b.notify,old?.notify)
+      if (!w.auto) delete w.plan
       if (!w.checkedAt) w.nextAt=now
-      else if (interval!==(old?.interval??6) || w.claim) w.nextAt=Math.max(now,w.checkedAt+period(w))
+      else if (w.auto && (!old?.auto || w.claim)) w.nextAt=Math.max(now,w.checkedAt+cooldown)
+      else if (!w.auto && (old?.auto || interval!==(old?.interval??6) || w.claim)) w.nextAt=Math.max(now,w.checkedAt+period(w))
     }
     delete w.claim
     w=record(w,action,now)

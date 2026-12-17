@@ -47,7 +47,7 @@ const imageURI = async file => {
   return 'data:' + mime + ';base64,' + (await media(file)).toString('base64')
 }
 const images = new Map([['unassigned',await imageURI('unassigned.webp')]])
-let css = (await Promise.all(['design','home','dialogs','motion','mind','timeline','channels','directory'].map(name =>
+let css = (await Promise.all(['design','home','dialogs','motion','mind','timeline','channels','directory','services'].map(name =>
   readFile(root + '/' + name + '.css','utf8')))).join('\n')
 for (const [,file] of css.matchAll(/url\("media\/([a-z-]+\.(?:webp|svg))"\)/g)) {
   css = css.replaceAll('media/' + file, await imageURI(file))
@@ -56,7 +56,7 @@ const art = new Map()
 for (const [,name] of source.matchAll(/<i data-art="([a-z-]+)"><\/i>/g)) {
   art.set(name,(await media(name+'.svg')).toString('utf8').trim())
 }
-const scripts = await Promise.all(['card-ranks','motion','portraits','demo','home','identity','mind','timeline','channels','directory'].map(name =>
+const scripts = await Promise.all(['card-ranks','motion','portraits','demo','home','identity','mind','timeline','channels','directory','services','bilibili','tts'].map(name =>
   readFile(root + '/' + name + '.js','utf8')))
 // Share validation with the server without importing the host or its dependencies into the sandbox.
 const wakeRules = await build({
@@ -65,7 +65,7 @@ const wakeRules = await build({
 })
 scripts.unshift(wakeRules.outputFiles[0].text)
 const stateScript = 'const initialState = "__PANEL_STATE__"; const nativeLinks = "__CHAT_LINKS__"; const portraitGroups = '+JSON.stringify(catalogue.groups)+'; const bundledImages = new Map(' + JSON.stringify([...images]) + ');'
-const csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: blob:; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
+const csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: blob:; media-src blob:; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
 const html = source.replace('<head>', '<head>\n' + csp)
   .replace(/<i data-art="([a-z-]+)"><\/i>/g, (_,name) => art.get(name))
   .replace('<title>伙伴</title>', '<title>' + displayName + '</title>')

@@ -93,6 +93,33 @@ test('includes labels beyond the first 200 entries, deduplicating across pages w
   assert.deepEqual(sends()[1].params,{group_id:group,emoji_id:'last'})
 })
 
+test('excluded QQ IDs stay out of counts and offers across pages, including renamed and same-tag items',async t=>{
+  const {api,incoming,options,send,reads,sends,responses}=await mockBot(t,{excludedStickerIds:[id]})
+  responses.fetch_custom_face_detail=[entry,{emoji_id:'allowed',desc:entry.desc},
+    ...Array(200).fill({emoji_id:'unlabelled'}),{...entry,desc:'renamed'}]
+  const event=await incoming()
+  assert.equal(await api.stickerCount(signal(),()=>true),1)
+  const choices=await options(event)
+  assert.equal(choices.length,1)
+  assert.notEqual(choices[0].id,id)
+  assert.deepEqual(choices[0].tags,['开心','得意'])
+  assert.equal(reads().length,1)
+  await send(event,choices[0])
+  assert.deepEqual(sends()[1].params,{group_id:group,emoji_id:'allowed'})
+})
+
+test('updating exclusions revokes a pending sticker and drops the old catalog without silencing text',async t=>{
+  const {api,incoming,options,send,reads,sends}=await mockBot(t)
+  const event=await incoming(),[old]=await options(event)
+  api.updatePolicy({...config,excludedStickerIds:[id]})
+  await send(event,old)
+  assert.deepEqual(sends().map(s=>s.action),['send_group_msg'])
+  assert.equal(await api.stickerCount(signal(),()=>true),0)
+  assert.equal(reads().length,2)
+  api.updatePolicy(config)
+  assert.equal(await api.stickerCount(signal(),()=>true),1)
+})
+
 test('no catalog without separate opt-in, QQ action grants and pinned account',async t=>{
   for (const change of [{groupStickersEnabled:false},{autonomousActions:false},{enabledActions:['add_custom_face']},{accountId:''}]) {
     await t.test(JSON.stringify(change),async t=>{

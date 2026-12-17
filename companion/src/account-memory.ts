@@ -1,10 +1,11 @@
 import { current, byPriority, groupCheck, type GroupIdentity, type Note, type Policy } from './memory.js'
+import { isPlatform, type Platform } from './channel-adapters/definition.js'
 
 // A DSH roster has one owner. A trusted channel binding aliases its verified
 // sender to that owner for ONE companion, independent of conversation id.
 // Neither binding nor delivery metadata may come from the panel or model.
 type Account = {
-  channel: 'qq' | 'wechat' | 'matrix' | 'mattermost'
+  channel: Platform
   connectionId: string
   senderId: string
 }
@@ -29,7 +30,7 @@ function identifier(value: unknown) {
 export function ownerAudience(database: string, partner: string, binding: OwnerBinding | undefined, event: ChannelDelivery): Audience | undefined {
   if (!binding || binding.enabled !== true || binding.database !== database || binding.partner !== partner ||
       !identifier(database) || !identifier(partner) || event.admitted !== true || event.authorVerified !== true ||
-      !['qq','wechat','matrix','mattermost'].includes(event.channel) || event.channel !== binding.channel ||
+      !isPlatform(event.channel) || event.channel !== binding.channel ||
       !identifier(event.connectionId) || event.connectionId !== binding.connectionId ||
       !identifier(event.senderId) || event.senderId !== binding.senderId) return
   if (event.kind === 'direct' && event.groupId === undefined && binding.allowDirect === true) return 'direct'

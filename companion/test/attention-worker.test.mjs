@@ -110,6 +110,7 @@ test('local CPU worker reports readiness, expiry and a bounded answer over IPC',
     }
     assert.deepEqual(await send({modelDir,packages,assets}),{ready:true})
     assert.deepEqual(await send({id:1,expiresAt:0,input:message}),{id:1,error:true})
+    assert.deepEqual(await send({id:41,expiresAt:Date.now()-100,input:message}),{id:41,expired:true})
     const result=await send({id:2,expiresAt:Date.now()+5000,input:{...message,text:'好'.repeat(1600)}})
     assert.equal(result.id,2)
     assert.deepEqual(Object.keys(result.result).sort(),['route','score'])
@@ -139,5 +140,29 @@ test('local CPU worker reports readiness, expiry and a bounded answer over IPC',
     for(const [id,text,index] of [[11,'那只会喷火的猫后来怎么了？',2],[12,'然后呢',2],[13,'今天天气不错'],[14,'我去吃饭'],[15,'明天有雨']]){
       const {result}=await send({id,expiresAt:Date.now()+5000,input:{...input,dialogue:busy,earlier,text}})
       assert.equal(result.earlierIndex,index,text)
+    }
+    const {result:another}=await send({id:42,expiresAt:Date.now()+5000,input:{
+      ...input,dialogue:busy,publicAnswer:'车票？你去哪里啊？',text:'什么车票？'}})
+    assert.equal(another.publicLink,true)
+    assert.equal(another.earlierIndex,undefined)
+    assert.equal(another.linked,undefined)
+    const activeDialogue=[{speaker:1,text:'你在吗'},{speaker:0,text:'在呀，想让我帮忙吗？'}]
+    for(const [id,text] of [[43,'没啥 就喊喊你'],[44,'说句语音'],[45,'你猜谁喊你']]){
+      const {result}=await send({id,expiresAt:Date.now()+5000,input:{
+        ...input,dialogue:activeDialogue,activeExchange:true,text}})
+      assert.notEqual(result.route,'skip')
+      assert.equal(result.linked,undefined)
+    }
+    // The listener has no attachment bytes at this point. The same hint
+    // can be irrelevant chatter or a requested follow-up to our last turn.
+    const exchange=[{speaker:1,text:'我新画了一个角色'},{speaker:0,text:'发来给我看看吧'}]
+    let id=16
+    for(const text of ['[图片]','[文件]','[视频]']) {
+      const sample={...message,name:'小雨',text,profile:['爱画漫画','喜欢摄影']}
+      const cold=await send({id:id++,expiresAt:Date.now()+5000,input:sample})
+      assert.equal(cold.result.route,'skip',text)
+      const follow=await send({id:id++,expiresAt:Date.now()+5000,input:{...sample,dialogue:exchange}})
+      assert.equal(follow.result.linked,'self',text)
+      assert.equal(follow.result.linkedIndex,1,text)
     }
   })

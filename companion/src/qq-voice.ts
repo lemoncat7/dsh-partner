@@ -18,6 +18,11 @@ export function requestsVoice(text:string) {
 }
 
 export const validVoiceId=(v:unknown):v is string=>typeof v==='string' && /^[\p{L}\p{N}_.:-]{1,200}$/u.test(v)
+// A generic OneBotApiError also represents an async acknowledgement
+// (retcode 1). Only explicit unsupported-operation codes allow a fallback.
+export function voiceUnsupported(error:unknown) {
+  return error instanceof OneBotApiError && [404,501,1404,10002,10003,-32601].includes(Number(error.retcode))
+}
 function choices(rows:unknown) {
   if (!Array.isArray(rows)) throw Error('QQ 未返回可用的音色列表。')
   const voices:{id:string;name:string}[]=[], seen=new Set<string>()
@@ -132,8 +137,7 @@ export class QQVoice {
       if (revoked) throw error
       // A missing receipt, disconnect or async OneBot response may already
       // have delivered the recording. Never turn it into a second message.
-      if (sending && !(error instanceof OneBotApiError &&
-          [404,501,1404,10002,10003,-32601].includes(Number(error.retcode))))
+      if (sending && !voiceUnsupported(error))
         throw Error('QQ 语音发送结果未确认，未自动重发。')
       guard()
       await recheck(signal)

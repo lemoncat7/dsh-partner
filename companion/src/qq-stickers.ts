@@ -9,8 +9,10 @@ const catalogLimit=10_000, pageSize=200
 type Row = QQSticker & {nativeId:string}
 type Cache = {valid:()=>boolean;until:number;rows:Promise<Row[]|undefined>}
 
-function catalog(data:unknown) {
-  const seen=new Set<string>(), rows:Row[]=[]
+function catalog(data:unknown,excluded?:string[]) {
+  // Exclude by stable ID before caching. Tags can change or be shared by
+  // several different stickers. Counts and offers use the same rows.
+  const seen=new Set(excluded), rows:Row[]=[]
   if (!Array.isArray(data)) throw Error('未获得 QQ 收藏表情列表。')
   for (let start=0;start<Math.min(data.length,catalogLimit);start+=pageSize) {
     for (const {id,nativeId,tags} of qqCustomCatalog(data.slice(start,start+pageSize))) {
@@ -49,7 +51,7 @@ export class QQStickers {
     // Share a bounded read across concurrent turns, never one caller's signal.
     const rows=this.connection.call('fetch_custom_face_detail',{count:catalogLimit},AbortSignal.timeout(2000),()=>{
       if (!valid()) throw Error('QQ 收藏表情授权已变化。')
-    }).then(catalog).catch(()=>{
+    }).then(data=>catalog(data,this.config.excludedStickerIds)).catch(()=>{
       if (this.cache?.rows===rows) this.cache.until=Date.now()+15_000
       return undefined
     })

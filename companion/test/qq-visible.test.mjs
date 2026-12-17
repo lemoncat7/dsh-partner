@@ -156,14 +156,14 @@ test('QQ uses one native DSH conversation per group, with local-only web turns a
     agentDefaultModel:ctx.agentDefaultModel,llm:ctx.llm,
   }
   const delivered=[],failures=[]
-  const channels=new Channels({get:key=>services[key]},roster,undefined,undefined,e=>{delivered.push(e)},
-    undefined,undefined,undefined,async input=>{
+  const channels=new Channels({get:key=>services[key]},roster,{feed:e=>{delivered.push(e)},
+    nativeGroup:async input=>{
       try{return await groups.nativeGroup(input)}
       catch(error){
         if(!input.signal.aborted)failures.push(error)
         throw error
       }
-    },groups)
+    },recovery:groups})
   roster.rooms.groups.recent=(sender,room)=>channels.recentGroup(sender,room)
   t.after(async()=>{
     lifetime.abort()
@@ -406,7 +406,8 @@ test('QQ uses one native DSH conversation per group, with local-only web turns a
   // An authorized community member can wake the archived route even when
   // the one existing, ordinary attention decision opts to stay silent.
   registry.archivedSessionIds.push(second)
-  emit(0,34,'有人知道明天会下雨吗？',other,[],'256789')
+  // A different speaker has no earlier bot reply to continue.
+  emit(0,34,'有人知道明天会下雨吗？',other,[],'256790')
   await wait(()=>requests.length===11 && !runtimes()[0].serving)
   assert.equal(workspace.sessionIds.length,5)
   const guest=workspace.sessionIds[4]

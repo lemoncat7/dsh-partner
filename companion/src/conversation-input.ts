@@ -1,3 +1,4 @@
+import { toolNames } from './tools/names.js'
 import { taskState } from './task-state.js'
 import type { GenerateOptions, LlmRuntime, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { moodLabels } from './emotion.js'
@@ -6,6 +7,7 @@ import { canStoreExchange } from './memory.js'
 import { ConversationFailure, modelText } from './model-text.js'
 import { combine, confirmation } from './model-stream.js'
 import { channelLabel, isHostReminder } from './turn-observer.js'
+import { expectsConcern } from './concern-tool.js'
 
 // Only an entire, standalone greeting qualifies. A greeting followed by a
 // question, an attachment or a command still uses the full conversation.
@@ -56,7 +58,7 @@ export function recentTask(messages:GenerateOptions['messages'],immediate=false)
   for (let i=messages.length-1;i>=0 && i>=messages.length-96;i--) {
     const message=messages[i]!
     if (message.role==='assistant' && !state) {
-      if (message.content.some(b=>b.type==='tool-call' && b.name!=='companions_reflect')) return
+      if (message.content.some(b=>b.type==='tool-call' && b.name!==toolNames.reflect)) return
       if (message.content.some(b=>b.type==='text' && b.text.trim())) answered=true
     }
     if (message.role!=='user') continue
@@ -106,7 +108,7 @@ export function spokenHistory(messages:GenerateOptions['messages'],input:string,
       const prior=messages[i-1]
       if (prior?.role!=='assistant' || prior.source?.kind!=='model')break
       const parts=prior.content.filter(b=>b.type!=='reasoning')
-      if (parts.length!==1 || parts[0]?.type!=='tool-call' || parts[0].name!=='companions_reflect' ||
+      if (parts.length!==1 || parts[0]?.type!=='tool-call' || parts[0].name!==toolNames.reflect ||
           !m.toolCallId || parts[0].id!==m.toolCallId)break
       i--
       continue
@@ -164,7 +166,7 @@ export function firstText(messages:Messages,input:string) {
 // Obvious tool requests go straight to DSH. An ambiguous message can still
 // be handed back by the model, without creating a second user turn.
 export function conversational(input:string) {
-  if (!input || input.length>160 || hidden.test(input) || memoryRequest(input) || resendRequest(input)) return false
+  if (!input || input.length>160 || hidden.test(input) || expectsConcern(input) || memoryRequest(input) || resendRequest(input)) return false
   const text=input.normalize('NFKC').replace(/[ \t]/gu,'')
   return !/[/@#`\\\n\r]|记住|记下|记忆|忘掉|撤回|帮我|查一下|查查|搜索|搜一下|天气|几点|闹钟|提醒|日程|定时|任务|工具|文件|附件|文档|代码|执行|运行|部署|生成|画[个一张幅完好下出]|给我画|图片|照片|合照|合影|自拍|视频|发给我|发我|重发|再发|继续|再来|再试|重试|下载|上传|链接|打开|关闭|删除|保存|上次那|刚才那|进度|做完|做好|完成了/u.test(text) &&
     !/\b(?:draw|generate|send|search|run|check|fetch|remind|schedule|remember|forget|retry|continue|deploy|create|file|image)\b/iu.test(input)
@@ -197,7 +199,8 @@ function conversationSystem(message:System) {
 type Reaction={emotion:boolean; valid?:()=>boolean; stage:(data:Record<string,unknown>)=>void}
 type Native=()=>AsyncIterable<StreamChunk>
 export async function* smallTalk(llm:LlmRuntime,options:GenerateOptions,persona:string,input:string,
-    state?:string,reaction?:Reaction,native?:Native,history=spokenHistory(options.messages,input).history):AsyncGenerator<StreamChunk> {
+    state?:string,reaction?:Reaction,native?:Native,history=spokenHistory(options.messages,input).history,
+    actions?:string):AsyncGenerator<StreamChunk> {
   const {provider,model,reasoningEffort,signal}=options
   const messages:Messages=[]
   const host=[options.system]
@@ -241,6 +244,7 @@ export async function* smallTalk(llm:LlmRuntime,options:GenerateOptions,persona:
     system:[...host,persona,state,
       '现在是日常交流。按你们的关系直接接眼前这句话。对方已经拒绝或转移话题时，放下之前的提议或玩笑。你自己说过的玩笑不构成新的性格设定。',
       native && '要采取行动、查证、更新资料或需要完整任务上下文时，只选 companions_use_dsh。这里不能执行操作或承诺已经执行。',
+      native && actions && '本轮可交给原会话检查和处理的请求包括'+actions+'。需要这些操作时选择 companions_use_dsh，单纯聊起相关话题仍直接接话。',
       reaction && '聊天用 companions_reply 一次返回。若不支持这种返回方式，只输出说给对方的话。'
     ].filter(Boolean).join('\n'),
   },signal!,2000,u=>{usage=u},forms).catch(error=>{

@@ -669,3 +669,276 @@ test('no fabricated activity on a lost receipt, prompt leak or made-up social ta
   assert.equal(calls.filter(c=>c.name==='comment_qzone').length,0)
   assert.deepEqual(a().items,[])
 })
+
+const qq={channel:'qq',binding:'a'.repeat(64)}
+const wechat={channel:'wechat',binding:'b'.repeat(64)}
+function privateChannels() {
+  const sent=[]
+  let options=[{...qq,ready:true,recent:true},{...wechat,ready:true}]
+  return {sent,notificationOptions:key=>key===id?options:[],update:next=>{options=next},
+    async notify(key,target,text,signal,valid) {
+      assert.equal(key,id)
+      signal.throwIfAborted()
+      assert.equal(valid(),true)
+      sent.push({target,text})
+      return 'sent'
+    }}
+}
+const selected={mode:'selected',targets:[qq],toSession:true}
+const letter={enabled:true,minutes:60,modes:['letter'],toSession:true}
+
+test('private channel selection is explicit, checks binding and revision, and leaves schedule and past letters alone',async t=>{
+  const {action,a,start,advance,replies}=fixture(t)
+  const channels=privateChannels()
+  start(channels)
+  assert.equal(a().notifications.mode,'session')
+  action('set',letter)
+  replies.push('{"kind":"letter","text":"你听见雨声了吗？"}')
+  action('run')
+  await eventually(()=>a().items.length)
+  const before=a()
+  assert.throws(()=>action('notifications',{mode:'selected',targets:[]}),{status:400})
+  assert.throws(()=>action('notifications',{mode:'recent',targets:[qq]}),{status:409})
+  assert.throws(()=>action('notifications',{mode:'selected',targets:[qq,qq]}),{status:409})
+  assert.throws(()=>action('notifications',{mode:'selected',targets:[{...qq,binding:wechat.binding}]}),{status:409})
+  action('notifications',selected)
+  assert.throws(()=>action('notifications',{...selected,activityVersion:before.version}),{status:409})
+  assert.equal(a().nextAt,before.nextAt)
+  assert.deepEqual(a().items,before.items)
+  assert.deepEqual(channels.sent,[])
+  replies.push('{"kind":"letter","text":"我画了一朵云，像不像棉花糖？"}')
+  advance(hour)
+  action('run')
+  await eventually(()=>a().items[0].notices?.[0]?.status==='sent')
+  assert.deepEqual(channels.sent,[{target:qq,text:a().items[0].text}])
+  assert.deepEqual(a().items[0].notices,[{channel:'qq',status:'sent'}])
+  assert.equal(a().items[0].delivery,'missed')
+  channels.update([{...qq,binding:'c'.repeat(64),ready:true,recent:true},{...wechat,ready:true}])
+  advance(hour)
+  replies.push('{"kind":"letter","text":"今天的云像只肥猫！"}')
+  action('run')
+  await eventually(()=>a().items[0].notices?.[0]?.status==='missed')
+  assert.equal(channels.sent.length,1)
+})
+
+test('recent private message never falls back to another recipient, optional session off, revoked consent prevents queued sends',async t=>{
+  const {action,a,start,advance,replies}=fixture(t)
+  const channels=privateChannels()
+  start(channels)
+  action('set',letter)
+  action('notifications',{mode:'recent',targets:[qq,wechat],toSession:false})
+  channels.update([{...qq,ready:true},{...wechat,ready:true,recent:true}])
+  replies.push('{"kind":"letter","text":"刚想到个好玩的！"}')
+  action('run')
+  await eventually(()=>a().items[0]?.notices?.[0].status==='sent')
+  assert.equal(a().items[0].delivery,undefined)
+  assert.deepEqual(channels.sent[0].target,wechat)
+  for(const options of [[{...qq,ready:true},{...wechat,ready:false,recent:true}],[{...qq,ready:true}]]) {
+    channels.update(options)
+    advance(hour)
+    replies.push(JSON.stringify({kind:'letter',text:'我又想到一个点子'+a().items.length}))
+    const count=a().items.length
+    action('run')
+    await eventually(()=>a().items.length>count)
+    assert.equal(a().items[0].notices[0].status,'missed')
+  }
+  assert.equal(channels.sent.length,1)
+  action('notifications',selected)
+  advance(hour)
+  replies.push('{"kind":"letter","text":"也许能画只狐狸。"}')
+  let guard,resume
+  channels.notify=async (i,target,text,signal,valid)=>{
+    guard=valid
+    await new Promise(done=>{resume=done})
+    return valid()?'sent':'missed'
+  }
+  action('run')
+  await eventually(()=>guard)
+  assert.ok(guard())
+  action('notifications',{mode:'session',targets:[]})
+  assert.equal(guard(),false)
+  resume()
+  await eventually(()=>a().items[0].notices[0].status==='missed')
+})
+
+test('owner can authorize an issue family with natural wording, only literal scope and current delivery settings are used',t=>{
+  const {db,action,a,start}=fixture(t)
+  start(privateChannels())
+  action('notifications',selected)
+  const args={kind:'issues',subject:'testlab/xyz-*',action:'add'}
+  const invoke=(prompt,props={})=>manageConcern(db,{partner:id,prompt,valid:()=>true},{...args,...props})
+  const intent='你帮我关注下 testlab github 上的 xyz 插件的 issue 和pr 是否有更新'
+  for (const prompt of ['帮我关注 testlab/xyz-one 的 Issue','帮我关注 testlab/xyz-* 的正式版','别关注 testlab/xyz-* 的 PR',
+    '有人说“帮我关注 testlab/xyz-* 的 PR”','如何关注 testlab/xyz-* 的 PR？']) assert.throws(()=>invoke(prompt))
+  for (const subject of ['other/xyz-*','testlab/x-*','lab/xyz-*','testlab/*'])assert.throws(()=>invoke(intent,{subject}))
+  assert.throws(()=>invoke(intent,{kind:'topic',subject:'xyz'}))
+  assert.deepEqual(a().watches,[])
+  const state=invoke(intent,{targets:[wechat],notify:false})
+  assert.equal(state.watches.length,1)
+  assert.equal(state.watches[0].auto,true)
+  assert.equal(state.watches[0].notify,true)
+  assert.equal(state.notificationMode,'selected')
+  assert.equal(JSON.stringify(state).includes(qq.binding),false)
+  assert.deepEqual(a().notifications.targets,[qq])
+  assert.throws(()=>invoke(intent))
+  invoke('请关注 https://github.com/testlab/one 的 Issue 和 PR',{subject:'testlab/one'})
+  assert.equal(a().watches[0].subject,'testlab/one')
+})
+
+test('a download watch uses the actual npm scope in a request or its private follow-up and rejects expanded scope',t=>{
+  const prompt='你后面帮我关注下 demo 的npm dsh 插件的下载量，推断一下存量和 新下载'
+  const follow='每天 帮我关注下 这些插件的下载量，我没更新插件的话这天的 下载量 大体上算新下载'
+  for(const retry of [false,true]) {
+    const {db,action,a,start}=fixture(t)
+    start(privateChannels())
+    action('notifications',selected)
+    const args={action:'add',kind:'npm',subject:'@demo/dsh-*'}
+    const invoke=(params={},earlier=prompt)=>manageConcern(db,{partner:id,valid:()=>true,
+      prompt:retry?follow:prompt,recent:retry?[earlier]:[]},{...args,...params})
+    for (const subject of ['@other/dsh-*','@demo/*','@demo','@demo/x-*','@demo/dsh-ssh','@demo/dsh-*,@other/a'])
+      assert.throws(()=>invoke({subject}))
+    if (retry) for(const bad of ['','不要关注 demo 的 npm dsh 插件下载量','帮我关注 @demo/dsh-ssh 的下载量']) assert.throws(()=>invoke({},bad))
+    assert.throws(()=>invoke({kind:'topic',subject:'demo 的 npm DSH 插件下载量（按发版拆分）'}),/kind=npm/)
+    assert.equal(a().watches.length,0)
+    const result=invoke().watches[0]
+    assert.equal(result.interval,24)
+    assert.equal(result.auto,false)
+    assert.equal(result.notify,true)
+    assert.equal(result.subject,'@demo/dsh-*')
+    assert.equal(result.nextAt,Date.now())
+    assert.throws(()=>invoke(),/已有相同关注/)
+  }
+})
+
+test('an explicit list of npm packages has one stable subscription across reordering',t=>{
+  const {action,a}=fixture(t)
+  action('add',{kind:'npm',subject:'@example/ssh, @example/partner'})
+  assert.equal(a().watches[0].subject,'@example/partner,@example/ssh')
+  assert.throws(()=>action('add',{kind:'npm',subject:'@example/partner,@example/ssh'}),/已有相同关注/)
+  assert.throws(()=>action('add',{kind:'npm',subject:'@example/ssh, https://example.org/'}),/公开 npm/)
+  assert.equal(a().watches.length,1)
+})
+
+test('a daily npm baseline stays quiet and a new UTC day sends one private update without extra model requests',async t=>{
+  const {db,action,a,start,prompts,advance}=fixture(t)
+  let day='2026-12-14',fail=false
+  const channels=privateChannels()
+  t.mock.method(globalThis,'fetch',async url=>{
+    if (fail) throw Error('temporarily unavailable')
+    const name='@demo/dsh-ssh'
+    if(url.includes('registry.npmjs.org'))return Response.json({name,time:{'1.0.0':'2026-12-01T10:00:00Z','1.1.0':'2026-12-15T05:00:00Z'}})
+    return Response.json({package:name,start:day,end:day,downloads:[{day,downloads:81}]})
+  })
+  start(channels,{},'no-session-workspace')
+  action('notifications',selected)
+  manageConcern(db,{partner:id,valid:()=>true,prompt:'请关注 @demo/dsh-ssh 的 npm 下载量'},{action:'add',kind:'npm',subject:'@demo/dsh-ssh'})
+  const watch=()=>a().watches[0]
+  await eventually(()=>watch().result)
+  assert.deepEqual(a().items,[])
+  assert.equal(db.nextActivity().at,Date.now()+24*hour)
+  const check=async()=>{
+    advance(24*hour)
+    action('check',{watchId:watch().id})
+    await eventually(()=>!watch().running && watch().checkedAt===Date.now())
+  }
+  await check()
+  assert.equal(channels.sent.length,0)
+  day='2026-12-15'
+  await check()
+  assert.equal(channels.sent.length,1)
+  assert.match(channels.sent[0].text,/2026-12-15.*UTC/)
+  assert.match(channels.sent[0].text,/发版日.*81/)
+  assert.deepEqual(a().items[0].notices,[{channel:'qq',status:'sent'}])
+  const prior=watch().result
+  fail=true
+  await check()
+  assert.ok(watch().failed)
+  assert.equal(watch().result,prior)
+  assert.equal(channels.sent.length,1)
+  assert.equal(prompts.length,0)
+})
+
+test('issue baseline, silent replan, verified changes, model outage, unchanged resume and cold DSH all share one durable watch',async t=>{
+  const path=await mkdtemp(join(tmpdir(),'companion-issue-'))
+  t.after(()=>rm(path,{recursive:true,force:true}))
+  const {db,action,a,start,advance,replies,prompts,reopen}=fixture(t,join(path,'test.db'))
+  let state='open',fail=false
+  const channels=privateChannels()
+  t.mock.method(globalThis,'fetch',async(url)=>{
+    if (fail) throw Error('unavailable')
+    if (url.includes('/users/'))return Response.json([{id:1,name:'xyz-abc',full_name:'lab/xyz-abc',private:false}])
+    return Response.json([{id:7,number:4,state,comments:0,created_at:'2026-12-01T00:00:00Z',
+      updated_at:state==='closed'?'2026-12-15T11:00:01Z':'2026-12-01T00:00:00Z',body:'never read this text'}])
+  })
+  start(channels,{},'no-session-workspace')
+  action('notifications',selected)
+  replies.push('{"nextCheckInMinutes":90,"plan":"刚建立基准。"}','{"nextCheckInMinutes":180,"plan":"暂无变化。"}','broken')
+  action('add',{kind:'issues',subject:'lab/xyz-*',auto:true,notify:true})
+  const watch=()=>a().watches[0]
+  await eventually(()=>watch().plan)
+  assert.equal(watch().nextAt,Date.now()+90*60_000)
+  assert.deepEqual(a().items,[])
+  const watchId=watch().id
+  const check=async (ms)=>{
+    advance(ms)
+    action('check',{watchId})
+    await eventually(()=>!watch().running && watch().checkedAt===Date.now())
+  }
+  await check(90*60000)
+  assert.equal(watch().nextAt,Date.now()+3*hour)
+  assert.equal(watch().plan,'暂无变化。')
+  assert.equal(channels.sent.length,0)
+  state='closed'
+  await check(3*hour)
+  assert.equal(channels.sent.length,1)
+  assert.equal(a().items.length,1)
+  assert.match(channels.sent[0].text,/xyz-abc Issue #4 已关闭/)
+  assert.equal(a().items[0].delivery,'missed')
+  assert.deepEqual(a().items[0].notices,[{channel:'qq',status:'sent'}])
+  assert.match(watch().plan,/备用/)
+  assert.equal(db.nextActivity().at,Date.now()+6*hour)
+  assert.equal(prompts.length,3)
+  assert.ok(prompts.every(p=>!p.tools.length))
+  assert.doesNotMatch(JSON.stringify(prompts),/xyz-abc|never read|lab.xyz|channel|binding/)
+  assert.doesNotMatch(JSON.stringify(watch()),/projects|github|never read/)
+  const known=watch().result
+  fail=true
+  await check(6*hour)
+  assert.equal(watch().failed,true)
+  assert.equal(watch().result,known)
+  assert.equal(prompts.length,3)
+  fail=false
+  reopen()
+  start(channels)
+  replies.push('{"nextCheckInMinutes":1}')
+  await check(6*hour)
+  assert.equal(watch().nextAt,Date.now()+30*60_000)
+  assert.equal(channels.sent.length,1)
+  assert.deepEqual(a().notifications.targets,[qq])
+  action('edit',{watchId,kind:'issues',subject:'lab/xyz-*',auto:false,interval:12})
+  assert.equal(watch().plan,undefined)
+  await check(12*hour)
+  assert.equal(prompts.length,4)
+  assert.equal(watch().nextAt,Date.now()+12*hour)
+})
+
+test('an interrupted private send is shown as unconfirmed after restart and never repeated',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'companion-missed-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const {a,action,start,reopen,replies}=fixture(t,join(dir,'test.db'))
+  const channels=privateChannels()
+  let attempts=0
+  channels.notify=async()=>{attempts++;await new Promise(()=>{})}
+  start(channels)
+  action('set',letter)
+  action('notifications',selected)
+  replies.push('{"kind":"letter","text":"今天想画个小怪兽。"}')
+  action('run')
+  await eventually(()=>attempts===1)
+  assert.equal(a().items[0].notices[0].status,'pending')
+  reopen()
+  start(channels)
+  await wait(40)
+  assert.deepEqual(a().items[0].notices,[{channel:'qq',status:'unknown'}])
+  assert.equal(attempts,1)
+})

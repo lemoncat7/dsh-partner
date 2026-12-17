@@ -110,7 +110,7 @@ function qqCapabilities({root,catalog,connection,writable,readHistory,voice,open
   const title=a=>titles[a.id]||a.title;
   const names=new Map(catalog.actions.map(a=>[a.id,title(a)]));
   const enabled=new Set(connection?.enabledActions||[]);
-  const master=directorySwitch('允许调用 QQ 能力','主会话与直连的本人私聊可调用已选操作，群友无权调用。自动发说说、点赞或评论还需在「主动活动」中开启。',!!connection?.autonomousActions);
+  const master=directorySwitch('允许调用 QQ 能力','主会话和本人在 QQ 直连私聊、群会话中的请求可使用已选操作。自动发说说、点赞或评论还需在「主动活动」中开启。',!!connection?.autonomousActions);
   master.input.id='channel-autonomousActions';
   master.input.disabled=!writable;
   const visibility=make('select');
@@ -377,7 +377,7 @@ function qqAttentionPanel({view,groups,refresh,state,readQQ}) {
 }
 
 function openChannels(channel,query='') {
-  if(!hasChannelTab(channel))channel='qq';
+  if(!serviceDirectory.some(([key])=>key===channel))channel='qq';
   let page=qqDestination(query);
   let initialCategory=/空间|说说/.test(query)?'space':/群公告/.test(query)?'notices':'';
   let state,connection,login;
@@ -456,7 +456,7 @@ function openChannels(channel,query='') {
   }
   function directOptions(target=root) {
     const enabled=!!connection?.nativeDirect;
-    const delivery=channel==='wechat'?'微信可收到本轮生成的图片和明确引用的新文件。':channel==='qq'?'表情和语音按 QQ 设置处理。':'此渠道仅回传最终文字。';
+    const delivery=channel==='wechat'?'微信私聊可直接发图片、视频和文件，也能收到本轮生成的图片和明确引用的新文件。':channel==='qq'?'QQ 私聊可直接发图片、视频和文件。表情和语音按 QQ 设置处理。':'此渠道仅回传最终文字。';
     const offline=!state.available || connection?.status!=='running' || !connection.allowDirect || !connection.senderId;
     function option(key,style,title,description) {
       const input=make('input');
@@ -522,12 +522,13 @@ function openChannels(channel,query='') {
   }
   function render(afterPolicy=false) {
     view.cancel?.();
+    view.cancel=undefined;
     const scrollTop=afterPolicy?get('inspect-body').scrollTop:0;
     const groupScroll=afterPolicy?root.querySelector('.channel-group-options')?.scrollTop:0;
     connection=state.channels.find(c=>c.channel===channel);
     drafts.delete(inspector);
     const tabs=stack('channel-tabs');
-    for(const [key,name] of channelDirectory) {
+    for(const [key,name] of serviceDirectory) {
       const tab=command(name,()=>{
         if(key!==channel)requestDismiss(inspector,()=>{
           login=undefined;
@@ -549,6 +550,11 @@ function openChannels(channel,query='') {
     const header=stack('channel-header',make('strong','',view.partner.name+' · 消息渠道'),refresh);
     const intro=make('p','subtle','每个平台只为这位伙伴接入一个专属机器人账号。旧版连接不会迁移，请先断开旧端，避免重复回复。');
     root.replaceChildren(header,tabs);
+    if(!hasChannelTab(channel)) {
+      get('inspect-body').scrollTop=0;
+      openService(view,root,channel,refresh);
+      return;
+    }
     if(channel!=='qq')root.append(intro);
     if(!state.available)root.append(make('p','channel-warning',channel==='qq' && connection && !connection.enabled?
       '宿主服务暂不可用，仍可离线保存 QQ 回复设置。':'宿主缺少凭据库或默认模型服务。当前只可查看、停用或移除连接。'));
@@ -791,11 +797,11 @@ function openChannels(channel,query='') {
     guide.append(make('summary','','各接话方式和群会话说明'),
       make('p','subtle','默认只回应你真实 @ 的消息。「本人每条」回应你的每条发言。'),
       make('p','subtle','支持喊名时，直接叫名字或外号都可以。在「人物设定」里设置唤醒外号。'),
-      make('p','subtle','「本人上下文」由模型判断是否接你的话。「全群参与」会参考群内公开文字，也能回复群友。'),
+      make('p','subtle','「本人上下文」能接着你上一句聊，不用反复 @。「全群参与」也能回复群友。群附件先按上下文判断，进入回复或主动接话时才接收。'),
       ...(state.attention?[make('p','subtle','这两种模式首次启用时会自动下载 BGE，在本地筛选群消息。模型不可用时沿用基础判断。'),
         make('p','subtle','一键训练用角色的公开兴趣和内置例句，学习识别称呼、接续对话、主动参与和旁听。完成后自动应用于这位同伴，BGE 原模型保持不变。')]:[]),
       make('p','subtle','「互相 @」允许伙伴点名，需双方在同一群开启并绑定同一个本人 QQ。'),
-      make('p','subtle','每群一条 [QQ] 会话。本人点名时可用 DSH 技能和工具，审批在 DSH 完成。群友只用公开资料。DSH 中的发言不转发到 QQ。'));
+      make('p','subtle','每群一条 [QQ] 会话。本人点名和连续对话都可使用已授权的技能和工具，审批在 DSH 完成。群友只用公开资料。DSH 中的发言不转发到 QQ。'));
     const rules=stack('channel-relay',search,
       stack('channel-group-row',make('strong','','群号'),make('span','','接话方式'),make('span','','互相 @')),permissions);
     groups.append(make('p','subtle',running?'新增群默认仅回应本人 @，保存后生效。':'可手动填写群号。连接正常后可从已加入的群选择。'),rules,guide);

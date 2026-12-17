@@ -32,9 +32,12 @@ export interface WeixinRawMessage {
 
 export interface WeixinRawItem {
   type?: number
+  is_completed?: boolean
   text_item?: { text?: string }
-  voice_item?: { text?: string }
+  voice_item?: { text?: string; encode_type?: number; media?: WeixinCdnMedia }
+  video_item?: { video_size?: number; media?: WeixinCdnMedia }
   image_item?: {
+    mid_size?: number
     filename?: string
     content_type?: string
     aeskey?: string

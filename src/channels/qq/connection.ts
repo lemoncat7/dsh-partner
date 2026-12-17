@@ -20,16 +20,26 @@ export class OneBotConnection {
   private opening: Promise<void> | undefined
   private readonly pending = new Map<string, { resolve(value: any): void; reject(error: Error): void }>()
   private events: unknown[] = []
-  private readonly messageAuthors=new Map<string,string>()
-  private rememberAuthor(groupId:unknown,messageId:unknown,userId:unknown):void {
-    if(![groupId,messageId,userId].every(value=>['string','number'].includes(typeof value)&&String(value).length<=128))return
+  private readonly messageAuthors=new Map<string,{author:string;account:string}|'self'>()
+  private rememberAuthor(groupId:unknown,messageId:unknown,from?:{user:unknown;account:unknown}):void {
+    const fields=from?[groupId,messageId,from.user,from.account]:[groupId,messageId]
+    if(!fields.every(value=>['string','number'].includes(typeof value)&&String(value).length<=128))return
     const key=String(groupId)+':'+String(messageId)
-    this.messageAuthors.delete(key);this.messageAuthors.set(key,String(userId))
+    this.messageAuthors.delete(key)
+    this.messageAuthors.set(key,from?{author:String(from.user),account:String(from.account)}:'self')
     if(this.messageAuthors.size>512)this.messageAuthors.delete(this.messageAuthors.keys().next().value!)
   }
+  // The sender comes only from a same-room event or our own acknowledged
+  // send. Neither the quoted text nor the reply segment can supply it.
+  quotedAuthor(groupId:string,messageId:string,accountId:string):string|undefined {
+    const row=this.messageAuthors.get(groupId+':'+messageId)
+    if (!row) return
+    if (row==='self') return accountId
+    return row.account===accountId ? row.author : undefined
+  }
   quotedTarget(groupId:string,messageId:string,accountId:string):'self'|'other'|undefined {
-    const author=this.messageAuthors.get(groupId+':'+messageId)
-    return author===undefined?undefined:author==='$self'||author===accountId?'self':'other'
+    const author=this.quotedAuthor(groupId,messageId,accountId)
+    return author===undefined?undefined:author===accountId?'self':'other'
   }
   private wake: (() => void) | undefined
   private fault: OneBotError | undefined
@@ -89,7 +99,9 @@ export class OneBotConnection {
               this.fault = new OneBotError('QQ 消息积压超过 500 条，请检查处理状态后重新启用渠道', false)
               socket.close(); this.wake?.(); return
             }
-            if(data.message_type==='group')this.rememberAuthor(data.group_id,data.message_id,data.user_id)
+            if(data.message_type==='group' && !data.anonymous && !data.anonymous_flag &&
+                (data.sender===undefined || String(data.sender?.user_id)===String(data.user_id)))
+              this.rememberAuthor(data.group_id,data.message_id,{user:data.user_id,account:data.self_id})
             this.events.push({...data, _partnerReceivedAt: Date.now()})
             this.wake?.()
           }
@@ -116,7 +128,7 @@ export class OneBotConnection {
         try { this.socket!.send(JSON.stringify({ action, params, echo })) }
         catch { this.pending.delete(echo); reject(new OneBotError('QQ 连接不可用，操作未确认')) }
       })
-      if(action==='send_group_msg'&&result?.message_id!==undefined)this.rememberAuthor(params.group_id,result.message_id,'$self')
+      if(action==='send_group_msg'&&result?.message_id!==undefined)this.rememberAuthor(params.group_id,result.message_id)
       return result
     } finally { lifetime.removeEventListener('abort', abort); this.pending.delete(echo) }
   }

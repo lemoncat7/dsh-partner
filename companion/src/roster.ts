@@ -1,15 +1,20 @@
 import { groupCharacter } from './group-character.js'
+import { platforms } from './channel-adapters/definition.js'
 import { AttentionProfiles } from './attention-profile.js'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { httpError } from './http.js'
 import { Activities, type ActivityJob, type ActivityResult } from './activity.js'
+import type { NotificationOption, NotificationTarget } from './channel-notify.js'
+import type { Receipt } from './activity-notifications.js'
 import { qqSources } from './activity-qq.js'
 import { whenAwake } from './life.js'
 import { Minds, type BrainResult, type Reflection } from './mind.js'
 import type { ObservedTurn } from './turn-observer.js'
 import { identityFields, roleDescription, type Lore } from './identity.js'
 import { ChannelStore, type Connection } from './channel-store.js'
+import { TtsStore } from './tts/store.js'
+import { BilibiliStore } from './bilibili/store.js'
 import { PrivateContinuity } from './private-continuity.js'
 import { Rooms } from './rooms.js'
 import type { CareLetter } from './life.js'
@@ -107,7 +112,7 @@ function settings(value: unknown): Preferences {
   if (raw.channels) {
     const channels = record(raw.channels)
     result.channels = Object.fromEntries(
-      ['qq', 'wechat', 'matrix', 'mattermost']
+      platforms
         .filter((k) => channels[k])
         .map((k) => {
           const channel = record(channels[k])
@@ -146,6 +151,7 @@ export class Roster {
   private identities: Map<string, Omit<Binding,'zone'> | null>
   private readonly minds: Minds
   private readonly activities: Activities
+  notificationOptions?:(id:string)=>NotificationOption[]
   private readonly sources=new Map<string,ReturnType<typeof qqSources>>()
   private idleChanged: (()=>void) | undefined
   private readonly channelProfiles = new Map<string,{ entry:Entry; identity:ReturnType<typeof identityFields>; version:number }>()
@@ -154,6 +160,8 @@ export class Roster {
   private readonly continuity: PrivateContinuity
   private readonly windows=new WeakMap<()=>boolean,Connection>()
   readonly channels: ChannelStore
+  readonly tts: TtsStore
+  readonly bilibili: BilibiliStore
   readonly attention: AttentionProfiles
   readonly rooms: Rooms
   readonly database: string
@@ -183,6 +191,7 @@ export class Roster {
     // owner preview or generation request may read the photo itself.
     this.ownerPhotos = new Set(this.db.prepare('SELECT partner FROM companion_owner_photos').all().map(row=>String(row.partner)))
     this.channels = new ChannelStore(this.db,(id,channel,c)=>{
+      this.tts.channelChanged(id,channel,c)
       this.continuity.connection(id,channel,c)
       this.rooms.groups.connection(id,channel,c)
       if (channel==='qq') {
@@ -190,6 +199,8 @@ export class Roster {
         this.idleChanged?.()
       }
     })
+    this.tts=new TtsStore(this.db,this.channels)
+    this.bilibili=new BilibiliStore(this.db)
     const connections=this.channels.list()
     this.continuity = new PrivateContinuity(this.db,connections)
     this.database = String(meta!.id)
@@ -199,7 +210,7 @@ export class Roster {
       rolePaused:this.profileFor(id)?.identity.enabled===false,
       memory:this.capabilities(id).memory,
       qq:this.sources.get(id)??qqSources(undefined),
-    }))
+    }),id=>this.notificationOptions?.(id)??[])
     const shared = new WeakMap<object,ReturnType<Minds['roomNotes']> & { mind:number; persona:string }>()
     this.rooms = new Rooms(this.db, member => {
       const profile=this.profileFor(member.id)
@@ -414,7 +425,7 @@ export class Roster {
     if (!item || whenAwake(this.minds.routine(id),now)!==now) return
     const profile=this.profileFor(id)
     if (!profile || profile.identity.enabled===false) return
-    return {...item,...profile,mind:this.minds.version(id)}
+    return {...item,...profile,mind:this.minds.version(id),zone:this.minds.zone(id)}
   }
   finishActivity(job:ActivityJob,token:string,result:ActivityResult,now=Date.now()) {
     const before=this.activities.latest(job.id)
@@ -423,16 +434,20 @@ export class Roster {
       if (saved) this.publish.push(saved)
     })
     const after=this.activities.latest(job.id)
-    if (after && after!==before) return this.activities.delivery(job.id,after)
+    if (after && after!==before) return this.activities.outbound(job.id,after)
   }
   canDeliver(id:string,entry:string,session:string) {
     const now=Date.now()
     return this.binding(session)?.id===id && !!this.activities.delivery(id,entry) &&
       whenAwake(this.minds.routine(id),now)===now
   }
-  delivered(id:string,entry:string) {
+  canNotify(id:string,entry:string,target:NotificationTarget) {
+    const now=Date.now()
+    return this.activities.canNotify(id,entry,target) && whenAwake(this.minds.routine(id),now)===now
+  }
+  delivered(id:string,entry:string,sent=true,receipts:Receipt[]=[]) {
     this.transaction('activity',()=>{
-      const saved=this.activities.delivered(id,entry)
+      const saved=this.activities.delivered(id,entry,sent,receipts)
       if (saved) this.publish.push(saved)
     })
   }
@@ -675,7 +690,7 @@ export class Roster {
           this.db.prepare('DELETE FROM companion_owner_photos WHERE partner=?').run(id)
           this.publish.push(()=>{this.ownerPhotos.delete(id);this.attention.forget(id)})
           this.continuity.clear(id,true)
-          this.publish.push(this.minds.persist(id, undefined),this.activities.remove(id))
+          this.publish.push(this.minds.persist(id, undefined),this.activities.remove(id),this.bilibili.remove(id))
         }
       } else if (action === 'preferences') {
         const row = this.require(id)

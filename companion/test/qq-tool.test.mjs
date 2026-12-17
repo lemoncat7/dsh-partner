@@ -38,7 +38,7 @@ async function fixture(t) {
       socket.send(JSON.stringify({status:fail?'failed':'ok',retcode:fail?403:0,data:results[action],echo}))
     })
   })
-  const channels=new Channels({get:k=>k==='credentials'?creds:{}},roster,undefined,root)
+  const channels=new Channels({get:k=>k==='credentials'?creds:{}},roster,{workspace:root})
   t.after(async()=>{
     channels.close()
     for(const client of server.clients)client.terminate()

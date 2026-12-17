@@ -35,7 +35,7 @@ test('QQ routes mentions, name calls and confirmed replies without cooldown or m
   assert.ok(ask('是谁？',b,'mention'))
   assert.ok(ask('今天好累啊，终于下班了',b))
   assert.ok(ask('有人懂摄影吗？',a))
-  assert.ok(ask('群里讨论的话题是'+'摄影'.repeat(150)+'，该怎么入门？',c))
+  assert.ok(ask('明天想去试拍，大家有什么建议？'+'风'.repeat(230),c))
   assert.ok(ask('大家有什么意见？',a))
   assert.ok(ask('大家还有什么建议吗？',b))
 })
@@ -52,13 +52,13 @@ test('QQ keeps messages directed elsewhere as background without responding to t
   assert.ok(context.some(line=>line.includes('引用未确认')))
 })
 
-test('QQ uses public persona, personal news, emotion and topic cues without sending profile data',t=>{
+test('offline character classification considers everyday news without exporting profile data',t=>{
   const {ask}=setup(t)
   assert.ok(ask('听说周六有个摄影展',b))
   assert.ok(ask('我也想去看看',a))
   assert.ok(ask('我今天终于毕业了！',c))
   assert.ok(ask('今天好累啊，终于下班了'))
-  assert.equal(ask('天气尚可',a,undefined,'other'),undefined)
+  assert.equal(ask('收到了',a,undefined,'other'),undefined)
   assert.doesNotMatch(ask('天文摄影适合新手吗？').context.join(''),/爱好天文和摄影/)
 })
 
@@ -67,7 +67,7 @@ test('QQ delivery preserves intervening speakers and does not duplicate material
   ask('准备搭帐篷',a,'mention')
   ask('我先去找地钉',b)
   attention.delivered('room','准备搭帐篷','记得先检查防风绳',a)
-  assert.deepEqual(ask('防风绳还没买',b).context,[
+  assert.deepEqual(ask('防风绳还没买',b,'mention').context,[
     '当前发言者：群友2','群友1对伙伴：准备搭帐篷','群友2：我先去找地钉','伙伴回复群友1：记得先检查防风绳'])
   attention.delivered('new','周末怎么过','睡个好觉',b)
   assert.equal(ask('睡个好觉啊',b,undefined,'new').context.length,3)
@@ -123,11 +123,11 @@ test('QQ timeline aligns original send times, anonymous targets and confirmed de
     '群友3引用未确认消息：在哪个山头','伙伴回复群友1：可以等天黑再去','群友1对伙伴：得几点出发',
   ])
   assert.deepEqual(timeline,[
-    {at:41_000,kind:'member',target:'mention'},
-    {at:40_000,kind:'member',target:'other'},
-    {at:48_000,kind:'member',target:'unknown'},
-    {at:53_000,kind:'self'},
-    {at:54_000,kind:'member',target:'self'},
+    {at:41_000,kind:'member',actor:'群友1',target:'mention'},
+    {at:40_000,kind:'member',actor:'群友2',target:'other'},
+    {at:48_000,kind:'member',actor:'群友3',target:'unknown'},
+    {at:53_000,kind:'self',actor:'群友1',replyTo:1},
+    {at:54_000,kind:'member',actor:'群友1',target:'self'},
   ])
   assert.deepEqual(ask('验证码',b,'mention').timeline,[])
 })
@@ -151,7 +151,7 @@ test('a legacy link without an index requires the same speaker and the immediate
   assert.equal(await turn(a,12_000,false,{...model,decide:async()=>({route:'skip',score:.1})}),'skip')
   assert.equal(await turn(a,12_000,false,{...model,decide:async()=>({route:'gray',linked:'other',score:.71})}),'gray')
   assert.equal(await turn(a,12_000,false,{...model,decide:async()=>undefined}),'continuation')
-  for(const [text,target] of [['不用再回复了'],['在吗','unknown'],['在吗','other']]){
+  for(const [text,target] of [['在吗','unknown'],['在吗','other']]){
     attention.delivered('room','谁有空','叫我呀？',a)
     assert.equal(attention.consider('room',text,profile,a,target,model),undefined)
   }
@@ -253,7 +253,7 @@ test('a short reaction still follows the resumed exchange after dozens of unrela
   for(let i=1;i<=50;i++)ask('路过'+i,b,'other')
   after(15_000)
   const model={profile:[],decide:async input=>({score:.2,route:'skip',
-    ...(input.earlier?{earlierIndex:0}:{parents:input.dialogue.map(()=>0)})})}
+    ...(input.earlier?{earlierIndex:0}:{parents:input.dialogue.map(line=>line.speaker===0 ? .1 : .06)})})}
   const follow=attention.consider('room','猜猜看',profile,a,undefined,model)
   assert.equal(await follow.decision,'continuation')
   attention.delivered('room','猜猜看','我已经知道了',a)
@@ -324,7 +324,7 @@ test('multi-turn evidence belongs to one live pair and stops at a change of reci
   assert.deepEqual(await run({extra:['路口修好了',b],parents:[0,.22,0,.18,.55],score:.55}),skip)
   assert.deepEqual(await run({extra:['你怎么看',a,'other'],parents:[0,.42,0,.26,0]}),skip)
   assert.deepEqual(await run({extra:['聊到这吧',a,'unknown'],parents:[0,.42,0,.26,0]}),skip)
-  assert.deepEqual(await run({extra:['先不聊了',a],parents:[0,.42,0,.26,0]}),skip)
+  assert.deepEqual(await run({extra:['先不聊了',a],redirected:true,parents:[0,.42,0,.26,0]}),skip)
   assert.deepEqual(await run({interrupt:true,parents:[0,.34,.03,.25,0,.37]}),skip)
   for(const options of [{first:b},{second:b},{sender:c},{redirected:true},{linked:'other'},
     {age:168_000},{age:180_000},{sentAt:76_000},{parents:[]},{parents:[0,.9,0,NaN]}])
@@ -332,7 +332,7 @@ test('multi-turn evidence belongs to one live pair and stops at a change of reci
 })
 
 test('a low-scoring reaction follows a genuine exchange but not a change of speaker or a missing delivery',async t=>{
-  async function replay({speaker=a,deliver=true,other=false,age=7000,redirected=false}={}) {
+  async function replay({speaker=a,deliver=true,other=false,age=7000,redirected=false,receipt=.1,otherScore=0}={}) {
     const {attention,ask,after}=setup(t)
     after(123_000)
     attention.delivered('room','有空吗','怎么啦？',a)
@@ -343,11 +343,12 @@ test('a low-scoring reaction follows a genuine exchange but not a change of spea
     if(deliver)attention.delivered('room','你猜','我才不猜呢',a)
     if(other)ask('想喝什么？',b,'other')
     after(age)
-    const local={profile:[],decide:async input=>({route:'skip',score:.1,redirected,parents:input.dialogue.map(()=>0)})}
+    const local={profile:[],decide:async input=>({route:'skip',score:.1,redirected,
+      parents:input.dialogue.map((_,i)=>i===input.dialogue.length-1?receipt:otherScore)})}
     return await attention.consider('room','还挺聪明',profile,speaker,undefined,local).decision
   }
   assert.equal(await replay(),'continuation')
-  for(const opt of [{deliver:false},{speaker:b},{other:true},{age:180000},{redirected:true}])
+  for(const opt of [{receipt:0},{otherScore:.2},{deliver:false},{speaker:b},{other:true},{age:180000},{redirected:true}])
     assert.equal(await replay(opt),'skip')
 })
 
@@ -371,7 +372,7 @@ test('QQ uses arrival for expiry and falls back to arrival for invalid message t
   const result=ask('前面聊什么呢',c,'mention')
   assert.deepEqual(result.timeline.map(line=>line.at),[10_000,...Array(6).fill(1_000_000)])
   after(1)
-  assert.deepEqual(ask('再说说吧',a,'mention').timeline,[{at:1_599_999,kind:'member',target:'mention'}])
+  assert.deepEqual(ask('再说说吧',a,'mention').timeline,[{at:1_599_999,kind:'member',actor:'群友1',target:'mention'}])
 })
 
 test('QQ clips context and its timestamp list together and excludes the current speaker header',t=>{
@@ -387,7 +388,7 @@ test('QQ clips context and its timestamp list together and excludes the current 
   for(const [i,line] of context.slice(1).entries()) {
     const index=21-timeline.length+i
     assert.ok(line.includes('第'+index+'条'))
-    assert.deepEqual(timeline[i],{at:index*100,kind:'member',target:'other'})
+    assert.deepEqual(timeline[i],{at:index*100,kind:'member',actor:'群友1',target:'other'})
   }
   attention.interrupt('room')
   assert.deepEqual(ask('消息还在吗',a,'mention').timeline,[])
@@ -400,4 +401,129 @@ test('local attention prefers unified role, keeps private details out and only f
   assert.deepEqual(localInterests({...identity,roleText:'专属昵称。'}),[])
   assert.deepEqual(localInterests({groupPersona:'喜欢篮球。手机号。'}),['喜欢篮球'])
   assert.deepEqual(localInterests({...identity,roleText:'   '}),['喜欢篮球'])
+})
+
+test('the same anonymous actors identify speakers, quote targets and delivered recipients across a busy room',t=>{
+  const {attention,ask}=setup(t)
+  const post=(text,sender,to,address)=>attention.consider('room',text,profile,sender,to,undefined,undefined,address)
+  assert.equal(post('你去哪里玩？',a,'other',{target:b,messageId:'-887711'}),undefined)
+  assert.equal(post('明天去看球赛',b,'other',{target:a,quoted:true,quotedId:'-887711',messageId:'-887712'}),undefined)
+  const mention=post('看球赛带什么？',c,'mention',{target:b,quoted:true,quotedId:'-887712',messageId:'-887713'})
+  assert.deepEqual(mention.context,[
+    '当前发言者：群友3','群友1对群友2：你去哪里玩?','〔本次引用〕群友2引用群友1：明天去看球赛',
+  ])
+  assert.equal(mention.peer,'群友3')
+  assert.match(mention.relation,/群友3引用了群友2/)
+  attention.delivered('room','看球赛带什么？','记得带上球票。',c)
+  const quoted=post('还有呢？',a,'self',{quoted:true,quotedId:'-887714'})
+  assert.equal(quoted.peer,'群友1')
+  assert.match(quoted.relation,/群友1引用了你/)
+  assert.equal(quoted.context.at(-1),'伙伴回复群友3：记得带上球票。')
+  assert.deepEqual(quoted.timeline.map(line=>[line.kind,line.actor]),
+    [['member','群友1'],['member','群友2'],['member','群友3'],['self','群友3']])
+  const ordinary=ask('还缺什么',b,'mention')
+  assert.equal(ordinary.context.at(-1),'群友1引用伙伴：还有呢?')
+  assert.doesNotMatch(JSON.stringify([mention,quoted,ordinary]),/10000001|20000002|30000003|88771|本次引用.*本次引用/)
+  assert.ok(!ordinary.context.join().includes('本次引用'))
+})
+
+test('a switch by the current speaker blocks an old BGE parent even if both turns arrived in the same second',async t=>{
+  const {attention,ask}=setup(t)
+  const local=(index,linked='self')=>({profile:[],decide:async()=>({linked,linkedIndex:index,route:'reply',score:.95})})
+  const consider=(text,sender,model)=>attention.consider('room',text,profile,sender,undefined,model)
+  const open=()=>{
+    attention.interrupt('room')
+    attention.delivered('room','弟弟在不','在的，咋啦？',a)
+  }
+  for(const [to,text] of [['other','有空吗？'],['unknown','大家好']]) {
+    open()
+    ask(text,a,to)
+    const blocked=consider('在哪里？',a,local(1))
+    assert.equal(await blocked.decision,'skip')
+    assert.ok(blocked.timeline.every(line=>!line.continuation))
+  }
+  open()
+  ask('周末去哪',b,'other')
+  const continuation=consider('没啥 就喊喊你',a,local(1))
+  assert.equal(await continuation.decision,'continuation')
+  assert.equal(continuation.timeline[1].actor,continuation.peer)
+  assert.equal(continuation.timeline[1].continuation,true)
+  open()
+  ask('周末去哪',a,'other')
+  assert.equal(ask('弟弟再问你一下',a,'mention').reason,'明确 @ 伙伴')
+  attention.delivered('room','弟弟再问你一下','你说。',a)
+  const fresh=consider('早上几点',a,local(4))
+  assert.equal(await fresh.decision,'continuation')
+  assert.equal(fresh.timeline[4].continuation,true)
+  assert.ok(!fresh.timeline[1].continuation)
+})
+
+test('a verified peer exchange wins over local interest, while an open invitation stays ambient',async t=>{
+  const {attention}=setup(t)
+  const trial=(text,decision)=>{
+    attention.interrupt('room')
+    attention.delivered('room','弟弟在不','在的在的，咋啦喊我干啥？',a)
+    const post=(text,sender,target)=>attention.consider('room',text,profile,sender,'other',undefined,undefined,{target})
+    post('你刚准备干什么？',a,b)
+    post('我打算明天去看球赛',b,a)
+    return attention.consider('room',text,profile,a,undefined,decision && {profile:[],decide:async()=>decision})
+  }
+  const peer={linked:'other',linkedIndex:3,route:'reply',score:.885}
+  const own={linked:'self',linkedIndex:1,route:'reply',score:.904}
+  assert.equal(await trial('你们是看什么比赛？',peer).decision,'skip')
+  assert.equal(await trial('在哪里',own).decision,'skip')
+  assert.equal(trial('在哪里'),undefined)
+  const open=trial('大家觉得周末去哪儿玩？',{route:'reply',score:.93})
+  assert.equal(await open.decision,'gray')
+  assert.ok(open.timeline.every(line=>!line.continuation))
+  const ambiguous=trial('好玩吗？',{route:'reply',score:.9})
+  assert.equal(await ambiguous.decision,'gray')
+  assert.equal(ambiguous.relation,undefined)
+})
+
+test('a probabilistic link uses anonymous snapshot aliases and never grants direct address to another recipient',async t=>{
+  const {attention,ask}=setup(t)
+  ask('这周我去看比赛',b)
+  const delayed=Promise.withResolvers()
+  const turn=attention.consider('room','比赛怎么样',profile,a,undefined,{profile:[],decide:()=>delayed.promise})
+  for(let i=0;i<135;i++)ask('另一轮群聊'+i,c,'other')
+  delayed.resolve({linked:'other',linkedIndex:0,route:'reply',score:.95})
+  assert.equal(await turn.decision,'gray')
+  assert.equal(turn.peer,'群友2')
+  assert.equal(turn.relation,undefined)
+  assert.doesNotMatch(JSON.stringify(turn),/另一轮|10000001|20000002|30000003/)
+  attention.interrupt('room')
+  attention.delivered('room','周末去哪？','去看比赛吧。',b)
+  const model={profile:[],decide:async()=>({linked:'self',linkedIndex:1,route:'reply',score:.97})}
+  const observer=attention.consider('room','什么比赛？',profile,a,undefined,model)
+  assert.equal(await observer.decision,'gray')
+  assert.equal(observer.relation,undefined)
+  assert.ok(observer.timeline.every(line=>!line.continuation))
+})
+
+test('ordinary words neither preempt the local classifier nor bypass its silence decision',async t=>{
+  for(const text of ['先不聊了','不用再回复了','私下的兴趣是摄影','哈哈','小王，你明天来吗','我今天终于下班了','大家觉得周末去哪儿玩？']){
+    const {attention}=setup(t)
+    const seen=[]
+    const local={profile:[],decide:async input=>{seen.push(input.text);return {route:'skip',score:.1}}}
+    const candidate=attention.consider('room',text,profile,a,undefined,local)
+    assert.equal(await candidate.decision,'skip')
+    assert.deepEqual(seen,[text.normalize('NFKC')])
+  }
+})
+
+test('duplicate OneBot events stay out of both inference and the public timeline, distinct IDs retain equal words',async t=>{
+  const {attention}=setup(t)
+  let calls=0
+  const post=(sender,id)=>attention.consider('room','哪一条',profile,sender,undefined,
+    {profile:[],decide:async()=>{calls++;return {route:'reply',score:.93}}},undefined,{messageId:id})
+  assert.ok(post(a,'101'))
+  assert.equal(post(a,'101'),undefined)
+  attention.delivered('room','哪一条','第一条',a,'qq:room:101')
+  assert.ok(post(a,'102'))
+  const next=post(b,'103')
+  assert.equal(calls,3)
+  assert.equal(next.timeline.length,3)
+  assert.equal(next.timeline[1].replyTo,1)
+  assert.equal(next.context.filter(s=>s.includes('哪一条')).length,2)
 })

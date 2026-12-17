@@ -10,6 +10,7 @@ import { httpError } from './http.js'
 import { identityFields } from './identity.js'
 import { canStoreExchange, importedNotes, maxNotes, type Kind } from './memory.js'
 import type { Roster } from './roster.js'
+import { isPlatform } from './channel-adapters/definition.js'
 
 type Fields = Record<string,unknown>
 type Source = { person:Companion; sessions:ChannelSession[]; directory:string }
@@ -46,7 +47,7 @@ async function document(path:string, expected?:string) {
   } finally { await file.close() }
 }
 type LegacyState={companions:Companion[];sessions?:ChannelSession[];channels?:unknown}
-async function visitLegacy(workspace:string,selected:string|undefined,signal:AbortSignal,
+export async function visitLegacy(workspace:string,selected:string|undefined,signal:AbortSignal,
   visit:(data:LegacyState,root:string,id?:string)=>void,optional=false) {
   if (basename(workspace)!=='dsh-companions') throw httpError(409,'仅支持从同一 DSH 的默认伙伴目录迁入。')
   const base=join(dirname(resolve(workspace)),'partner')
@@ -118,9 +119,9 @@ export async function legacyOccupancy(workspace:string|undefined,signal:AbortSig
       if (!Array.isArray(channels)) throw invalid()
       for (const entry of channels) {
         if (typeof entry?.enabled!=='boolean') throw invalid()
-        if (!entry.enabled || entry.platform==='bilibili') continue
+        if (!entry.enabled) continue
         const channel=entry.platform==null || entry.platform==='weixin'?'wechat':entry.platform
-        if (!['qq','wechat','matrix','mattermost'].includes(channel)) continue
+        if (!isPlatform(channel)) continue
         if (typeof entry.accountId!=='string' || !entry.accountId.trim()) throw invalid()
         occupied.add(digest(channel,entry.accountId.trim()))
       }

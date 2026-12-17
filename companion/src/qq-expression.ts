@@ -29,7 +29,7 @@ export function groupAnswer(raw:string,automatic:boolean,menu?:StickerMenu) {
   if(menu)delete menu.selected
   const value=raw.trim()
   const fenced=value.startsWith('```json') || value.startsWith('```\n{')
-  if(!automatic && (!menu || !fenced && !value.startsWith('{')))return raw
+  if(!automatic && !fenced && !value.startsWith('{'))return raw
   let data
   try {
     data=JSON.parse(fenced && value.endsWith('```') ? value.slice(value.indexOf('\n')+1,-3) : value)
@@ -48,8 +48,8 @@ export function groupAnswer(raw:string,automatic:boolean,menu?:StickerMenu) {
 // The owner's DSH agent can use tools across several steps. Decode a
 // structured final text before the host records it, leaving other blocks
 // (including approvals, reasoning and usage) to the original agent.
-export async function* stickerStream(source:AsyncIterable<StreamChunk>,menu:StickerMenu):AsyncGenerator<StreamChunk> {
-  delete menu.selected
+export async function* stickerStream(source:AsyncIterable<StreamChunk>,menu?:StickerMenu):AsyncGenerator<StreamChunk> {
+  if(menu)delete menu.selected
   const pending=new Map<number,string>()
   for await(const chunk of source) {
     if(chunk.type==='block-start' && chunk.blockType==='text')pending.set(chunk.index,'')
@@ -70,7 +70,7 @@ export async function* stickerStream(source:AsyncIterable<StreamChunk>,menu:Stic
       yield {...chunk,block:{...chunk.block,text}}
       continue
     }
-    if(chunk.type==='finish' && chunk.reason.kind!=='stop')delete menu.selected
+    if(menu && chunk.type==='finish' && chunk.reason.kind!=='stop')delete menu.selected
     yield chunk
   }
 }

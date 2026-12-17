@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { ChannelConfig, Platform } from './channel-types.js'
+import { platforms, supportsNotifications } from './channel-adapters/definition.js'
 import { httpError } from './http.js'
 import { isPartnerId } from './shared-state.js'
 
@@ -13,6 +14,9 @@ export type Connection = ChannelConfig & {
 }
 
 type StoredFile={path:string;hash:string}
+const bindingFields="'$.key','$.baseUrl','$.accountId','$.senderId','$.targetId'"
+const recipients=platforms.filter(supportsNotifications)
+const notificationFilter=recipients.map(()=>'?').join(',')
 const sha256=(value:unknown):value is string=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)
 
 // A receipt can only remember the paths that the delivery layer verified.
@@ -48,6 +52,7 @@ const fileScope=`
 export class ChannelStore {
   private initialized: boolean
   private filesReady=false
+  private contactReady=false
   constructor(private readonly db: DatabaseSync, private readonly changed?:(id:string,channel:Platform,c?:Connection)=>void) {
     this.initialized=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='companion_channels'").get()
   }
@@ -57,13 +62,21 @@ export class ChannelStore {
       : this.db.prepare('SELECT config FROM companion_channels').all()
     return rows.map(r=>JSON.parse(String(r.config)))
   }
+  get(id:string,channel:Platform):Connection|undefined {
+    if (!this.initialized) return
+    const row=this.db.prepare('SELECT config FROM companion_channels WHERE partner=? AND platform=?').get(id,channel)
+    if (row) return JSON.parse(String(row.config)) as Connection
+  }
   save(value:Connection) {
     if (!this.initialized) {
       this.db.exec(`CREATE TABLE companion_channels (partner TEXT NOT NULL, platform TEXT NOT NULL, config TEXT NOT NULL,
         receipts TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(partner,platform))`)
       this.initialized=true
     }
-    const others=this.list().filter(r=>r.partner!==value.partner && r.channel===value.channel)
+    const others=this.db.prepare(`SELECT json_extract(config,'$.accountId') AS accountId,
+      json_extract(config,'$.senderId') AS senderId,json_extract(config,'$.enabled') AS enabled
+      FROM companion_channels WHERE platform=? AND partner<>?`)
+      .all(value.channel,value.partner)
     if (others.some(r=>r.accountId===value.accountId))
       throw httpError(409,'这个渠道账号已绑定另一位伙伴。请先解除原绑定。')
     if (value.enabled && value.channel==='qq' &&
@@ -73,21 +86,56 @@ export class ChannelStore {
     // binding. Changing a peer or endpoint must not transfer that proof.
     this.db.prepare(`INSERT INTO companion_channels(partner,platform,config) VALUES(?,?,?)
       ON CONFLICT(partner,platform) DO UPDATE SET config=excluded.config, receipts=CASE
-        WHEN json_extract(config,'$.key','$.baseUrl','$.accountId','$.senderId','$.targetId')
-             =json_extract(excluded.config,'$.key','$.baseUrl','$.accountId','$.senderId','$.targetId')
+        WHEN json_extract(config,${bindingFields})=json_extract(excluded.config,${bindingFields})
         THEN receipts ELSE '[]' END`)
       .run(value.partner,value.channel,JSON.stringify(value))
     this.changed?.(value.partner,value.channel,value)
   }
-  // The only per-message write is a bounded ring of receipt hashes. The cursor
-  // is never flushed on idle polls. Claim before using the model or sending.
-  claim(c:Connection, digest:string):boolean {
+  // Migrate on the first accepted private delivery. A removed or rebound
+  // contact invalidates earlier candidates, including after a restart.
+  private contactColumn(create=false) {
+    if(this.contactReady)return true
+    if(!this.db.prepare("SELECT 1 FROM pragma_table_info('companion_channels') WHERE name='direct_at'").get()) {
+      if(!create)return false
+      const clearOlder=`UPDATE companion_channels SET direct_at=NULL
+        WHERE partner=OLD.partner AND direct_at<=OLD.direct_at;`
+      this.db.exec('SAVEPOINT companion_contact')
+      try {
+        this.db.exec(`ALTER TABLE companion_channels ADD COLUMN direct_at INTEGER;
+          CREATE TRIGGER companion_contact_removed AFTER DELETE ON companion_channels
+            WHEN OLD.direct_at IS NOT NULL BEGIN ${clearOlder} END;
+          CREATE TRIGGER companion_contact_rebound AFTER UPDATE OF config ON companion_channels
+            WHEN OLD.direct_at IS NOT NULL AND json_extract(OLD.config,${bindingFields})<>json_extract(NEW.config,${bindingFields})
+            BEGIN ${clearOlder} END;`)
+      } catch(error) {
+        this.db.exec('ROLLBACK TO companion_contact')
+        throw error
+      } finally {this.db.exec('RELEASE companion_contact')}
+    }
+    this.contactReady=true
+    return true
+  }
+  notificationRows(id:string):{config:Connection;lastInboundAt?:number}[] {
+    if(!this.initialized)return []
+    const at=this.contactColumn()?'direct_at':'NULL'
+    return this.db.prepare(`SELECT config,${at} AS at FROM companion_channels
+      WHERE partner=? AND platform IN (${notificationFilter})`).all(id,...recipients).map(row=>({
+      config:JSON.parse(String(row.config)),
+      ...(typeof row.at==='number' && Number.isSafeInteger(row.at) && row.at>0 && {lastInboundAt:row.at}),
+    }))
+  }
+  // The only per-message write combines the receipt claim and (for owner
+  // DMs) the inbound timestamp. No body, WeChat context or idle poll writes.
+  claim(c:Connection, digest:string, directAt?:number):boolean {
     if (!this.initialized || !c.enabled) return false
+    const record=directAt!==undefined && Number.isSafeInteger(directAt) && directAt>0 && c.allowDirect &&
+      supportsNotifications(c.channel) && this.contactColumn(true)
     const result=this.db.prepare(`UPDATE companion_channels SET receipts=json_insert(
         CASE WHEN json_array_length(receipts)>=256 THEN json_remove(receipts,'$[0]') ELSE receipts END,'$[#]',?)
+        ${record?', direct_at=MAX(COALESCE(direct_at,0),?)':''}
       WHERE partner=? AND platform=? AND config=?
         AND NOT EXISTS (SELECT 1 FROM json_each(receipts) WHERE value=?)`)
-      .run(digest,c.partner,c.channel,JSON.stringify(c),digest)
+      .run(digest,...(record?[directAt]:[]),c.partner,c.channel,JSON.stringify(c),digest)
     return result.changes===1
   }
   claimed(c:Connection,digest:string) {

@@ -9,10 +9,12 @@ export type LocalInput={
   text:string;name:string;profile:string[];excluded:string[];callScore?:number
   dialogue:{speaker:number;text:string}[]
   earlier?:string[]
+  publicAnswer?:string
+  activeExchange?:true
 }
 // Each index addresses its original, immutable request. Only the QQ room
 // knows which members received the earlier public replies.
-export type Decision={score:number;route:'skip'|'gray'|'reply';linked?:'self'|'other';linkedIndex?:number;earlierIndex?:number;parents?:number[];redirected?:true}
+export type Decision={score:number;route:'skip'|'gray'|'reply';linked?:'self'|'other';linkedIndex?:number;earlierIndex?:number;publicLink?:true;parents?:number[];redirected?:true}
 export type Decide=(input:LocalInput,trained?:Trained)=>Promise<Decision|undefined>|undefined
 const messages={
   idle:'按需启用',preparing:'正在准备本地模型',starting:'正在启动本地识别',
@@ -154,7 +156,7 @@ export class AttentionRuntime {
       const timer=setTimeout(failed,20_000).unref()
       signal.addEventListener('abort',()=>clearTimeout(timer),{once:true})
       worker.once('exit',failed).once('disconnect',failed).on('error',failed)
-      worker.on('message',(msg:{id:number;ready?:boolean;result?:Decision})=>{
+      worker.on('message',(msg:{id:number;ready?:boolean;expired?:boolean;result?:Decision})=>{
         if(signal.aborted)return
         if(msg?.ready===true && this.phase==='starting') {
           clearTimeout(timer)
@@ -163,18 +165,19 @@ export class AttentionRuntime {
         }
         const result=msg?.result
         this.finish(msg?.id,result && ['skip','gray','reply'].includes(result.route) &&
-          Number.isFinite(result.score)?result:undefined)
+          Number.isFinite(result.score)?result:undefined,msg?.expired)
       })
       worker.send({...paths,assets:join(assets,'heads')},e=>{if(e)failed()})
     }).catch(failed)
   }
 
-  private finish(id:number,result?:Decision) {
+  private finish(id:number,result?:Decision,expired=false) {
     const pending=this.pending.get(id)
     if(!pending)return
     this.pending.delete(id)
     clearTimeout(pending.timer)
     pending.finish(result)
+    if(expired)return
     if(result)this.failures=0
     else if(++this.failures>=4 && !this.pending.size)this.reset('error')
   }
@@ -183,7 +186,7 @@ export class AttentionRuntime {
     if(this.phase!=='ready' || !worker?.connected || this.pending.size>=16)return
     const id=++this.seq, budget=240
     return new Promise<Decision|undefined>(finish=>{
-      const timer=setTimeout(()=>this.finish(id),budget).unref()
+      const timer=setTimeout(()=>this.finish(id,undefined,true),budget).unref()
       this.pending.set(id,{finish,timer})
       try {
         // The IPC channel is ordered. Send weights only when changing

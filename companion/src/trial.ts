@@ -33,7 +33,7 @@ export function createTrial(ctx:Context,guidance?:()=>Promise<string>) {
       const brainGuidance=audience==='group' && guidance?await guidance():''
       const named=audience==='group' && resolveCall(input.prompt,[entry],e=>
         identity.wakeAliases?{name:e.name,wakeAliases:identity.wakeAliases}:e)
-      const reply=await channelReply(ctx,{...input,audience,...(brainGuidance&&{brainGuidance}),
+      const reply=await channelReply(ctx,{...input,trial:true,audience,...(brainGuidance&&{brainGuidance}),
         ...(named && {group:{trigger:'name' as const}})},deadline)
       deadline.throwIfAborted()
       return {reply}

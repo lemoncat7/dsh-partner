@@ -1,11 +1,10 @@
 import {sessionHost} from './session-host.mjs'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
-import { pathToFileURL } from 'node:url'
-import { transform } from 'esbuild'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
 
 // Set DSH_TEST_RUNTIME to a second DSH installation root for compatibility testing.
 const resolve = createRequire(process.env.DSH_TEST_RUNTIME
@@ -15,9 +14,9 @@ const { Context } = await host('cordis')
 const { agentEvents, assembleContextFor } = await host('dsh-agent')
 const { SystemPrompt } = await host('dsh-system-prompt')
 const { createUserMessage, createAssistantMessage } = await host('dsh-llm')
-const source = await readFile(new URL('../src/turn-observer.ts', import.meta.url), 'utf8')
-const { code } = await transform(source, { loader: 'ts', format: 'esm' })
-const { registerTurnObserver } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'))
+const { outputFiles } = await build({entryPoints:[fileURLToPath(new URL('../src/turn-observer.ts',import.meta.url))],
+  bundle:true,platform:'node',format:'esm',packages:'external',write:false})
+const { registerTurnObserver } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'))
 
 const text = text => ({ type: 'text', text })
 const user = (value, kind = 'user') => createUserMessage({ source: { kind }, content: [text(value)] })

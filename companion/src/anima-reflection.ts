@@ -1,3 +1,4 @@
+import { toolNames } from './tools/names.js'
 import type { Prepared } from './anima-runtime.js'
 import type { Roster } from './roster.js'
 import type { Reflection } from './mind.js'
@@ -85,7 +86,7 @@ export function nativeContext({context,profile,guidance}:NativeTurn, input:strin
     view.response_style?.length && 'response_style 是确认过的表达偏好，当前明确要求和更正优先。',
     profile.life,
     currentCue(input).guidance || profile.mood,
-    reflect && '回复前用 companions_reflect 一次，提交 intent 和本轮本人原话 quote。没有合适引文就跳过，不写推理过程。' +
+    reflect && '回复前用 '+toolNames.reflect+' 一次，提交 intent 和本轮本人原话 quote。没有合适引文就跳过，不写推理过程。' +
       (profile.emotion ? 'mood 是自己的反应，强度可为零，不因玩笑、问句或纠正推断关系变化。' : '不提交情绪或关系变化。') +
       (profile.policy==='review' ? '记忆只能提议确认。' : memoryRequest(input) ?
         '仅在明确要求记住或更新时提交 kind、原文 fact、稳定 key。更新沿用 current_facts 的 key、id（memoryId）、revision，状态变化用 superseded，纠错用 corrected。' : ''),

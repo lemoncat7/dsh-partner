@@ -34,7 +34,7 @@ async function fixture(t,listGroups){
       async poll(_,signal){started++;await once(signal,'abort');throw Error('aborted')},
     }},
   }
-  const create=()=>new Channels(ctx,roster,adapters)
+  const create=()=>new Channels(ctx,roster,{services:adapters})
   const service=create()
   t.after(async()=>{service.close();roster.close();await rm(dir,{recursive:true,force:true})})
   const call=(op,version=0)=>service.manage({...config,op,version},new AbortController().signal)
@@ -115,7 +115,7 @@ test('a local legacy bot is not started again on reload or a direct enable reque
   await writeFile(join(dir,'state.json'),JSON.stringify({schemaVersion:14,companions:[],channels:[{enabled:true,platform:'qq',accountId:'333333'}]}))
   let reads=0
   const ctx={get:key=>key==='credentials'?{readRecord(){reads++}}:{}}
-  const reboot=new Channels(ctx,roster,undefined,join(file,'..','dsh-companions'))
+  const reboot=new Channels(ctx,roster,{workspace:join(file,'..','dsh-companions')})
   t.after(()=>reboot.close())
   reboot.start()
   const call=async(op,version)=>reboot.manage({id,channel:'qq',op,version},new AbortController().signal)

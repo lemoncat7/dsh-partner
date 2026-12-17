@@ -1,33 +1,29 @@
 import { groupCharacter } from './group-character.js'
 import type { Decide, Decision } from './attention-runtime.js'
-import type { Attention, AttentionDecision, Recipient } from './channel-types.js'
+import type { Attention, AttentionDecision, QQAddress, Recipient } from './channel-types.js'
 import type { identityFields } from './identity.js'
-import type { DirectMessage } from '../../src/channels/direct/transport.js'
-import { GROUP_CONVERSATION_WINDOW_MS, conversationEnded, routeGroupReply, scoreGroupReply, topicContinues, type ReplyScoreContext } from '../../src/channels/qq/reply-rules.js'
-import { currentCue, reportedInput } from './attunement.js'
+import { GROUP_CONVERSATION_WINDOW_MS } from '../../src/channels/qq/reply-rules.js'
+import heads from '../attention/heads/bge.json' with {type:'json'}
+import { tinyScore } from '../attention/features.mjs'
 import type { CallEvidence } from './channel-follow.js'
-import { groupCheck, rankByTopic } from './memory.js'
+import { groupCheck } from './memory.js'
 
 export function localInterests(identity:ReturnType<typeof identityFields>) {
   return groupCharacter(identity).interests
 }
 type Local={decide:Decide;profile:string[]}
 type TimelineEntry=NonNullable<Attention['timeline']>[number]
-type Candidate={context:string[];timeline?:TimelineEntry[];reason:string;decision?:Promise<AttentionDecision>}
+type Candidate=Pick<Attention,'context'|'timeline'|'reason'|'peer'|'relation'> & {decision?:Promise<AttentionDecision>}
 type TurnDecision=AttentionDecision|{anchor:Line;ambient:AttentionDecision}
 type Profile = {name:string; persona:string; mood?:string;call?:CallEvidence}
 // Arrival controls expiry. QQ send time also rules out replies to a later turn.
-type Line = {at:number; sentAt?:number; sender:string; text:string; to?:Recipient; input?:string; parentAt?:number}
+type Line = {at:number; sentAt?:number; sender:string; text:string; to?:Recipient; address?:QQAddress; input?:string; parentAt?:number;
+  key?:symbol; source?:symbol; parts?:readonly string[]}
 type Room = {lines:Line[]; expiry?:NodeJS.Timeout}
 const ttl=10*60_000
 const roomLimit=128, contextLimit=48, contextChars=5200
 const nearbyLimit=6, exchangeLimit=3
 const allowed=groupCheck()
-const question=/[?？]|[吗呢嘛么][。！!]*$|怎么|为何|哪里|多少|哪种|为什么|谁能|有没有|求助|求推荐|求建议|求支招|要不要|该不该|拿不定主意|不知道(?:该|怎么|选|买)/u
-const sharing=/(?:^|[，,。！!])(?:我(?:们)?(?:今天|最近|刚刚?|终于|这两天|现在|也)?|今天|最近|刚刚|终于|这两天)(?:又|也|才|刚|终于|已经|还在|准备|打算|计划|真|特别|好|有点|很|太|想)*(?:下班|加班|到家|毕业|考上|考试|面试|通过|成功|完成|开始|学|出发|出门|去|回来|离职|放假|开心|难过|好累|累|烦|郁闷|激动|纠结|迷茫|发现|遇到|拿到|买了|看到|推荐|喜欢|试了|做了|决定)/u
-const continued=/^(?:那|所以|接着|然后|但是|可是|不过|还有|刚才|具体|比如|应该|这个|这两|这样|那个|要是|换成|确实|我也|我倒|我觉得|同意|不同意|说得对|有道理|再说说|你刚)/u
-const redirected=/^(?:(?:小|老|阿)[\p{Script=Han}]{1,3}(?:你|能不能|帮我|觉得|在吗|[\s,，:：])|[\p{L}\d_-]{1,6}[，,：:\s]+(?:你(?!们)|请你|给我|帮我))|(?:我问的是|我在跟|我跟.{1,8}说|你俩|你们俩)/u
-const closing=/别打断|别插话|别说了|不用安慰|别安慰|让我说完|我自己来|不想聊|闭嘴|私聊|私下/u
 const excerpt=(text:string)=>text.normalize('NFKC').replace(/\d{5,}/gu,'〔数字已隐去〕')
   .replace(/\s+/gu,' ').trim().slice(0,360).replace(/[\uD800-\uDBFF]$/u,'')
 const visible=(text:string,self=false)=>!!text.trim() && allowed(text,self?undefined:'fact') && !/[\p{Bidi_Control}]|\[CQ:/iu.test(text)
@@ -39,7 +35,6 @@ export function safeGroupContext({context,timeline}:Pick<Attention,'context'|'ti
   const aligned=timeline?.length===context.length-1
   return context.every((line,i)=>safe(line,aligned && i>0 && timeline?.[i-1]?.kind==='self'?undefined:'fact'))
 }
-const overlap=(text:string,target:string)=>!!target && rankByTopic([{kind:'fact',text:target}],text,(_,hit)=>hit?1:undefined).length>0
 
 function dialogueFor(turns:Line[],sender:string) {
   const ids=new Map([[sender,1]])
@@ -56,17 +51,20 @@ function lastLine(lines:Line[],match:(line:Line)=>boolean) {
   for(let i=lines.length-1;i>=0;i--)if(match(lines[i]!))return lines[i]
 }
 
+const turnedAway=(line:Line)=>line.input===undefined &&
+  (line.to==='other' || line.to==='unknown')
+
 function exchanges(lines:Line[],sender:string) {
   const pairs:Exchange[]=[]
-  let reply:Line|undefined
+  const questions=new Map<symbol,Line>()
+  for(const line of lines)if(line.sender===sender && line.key)questions.set(line.key,line)
   for(let i=lines.length-1;i>=0 && pairs.length<exchangeLimit;i--) {
-    const line=lines[i]!
-    if(line.sender!==sender)continue
-    if(line.input!==undefined) {
-      if(line.input!==reply?.input)reply=line
-    } else if(reply && line.text===reply.input) {
-      pairs.push({question:line,reply})
-      reply=undefined
+    const reply=lines[i]!
+    if(!reply.source || reply.sender!==sender)continue
+    const question=questions.get(reply.source)
+    if(question){
+      pairs.push({question,reply})
+      questions.delete(reply.source)
     }
   }
   return pairs
@@ -86,26 +84,28 @@ function threadDistance(turns:Line[],sender:string,eligible:(line?:Line)=>boolea
   const {parents}=result
   if(result.linked || !Array.isArray(parents) || parents.length!==turns.length ||
     parents.some(p=>!Number.isFinite(p) || p<0 || p>1))return
-  // An immediately adjacent reaction can follow a verified continuation
-  // whose parent has already scrolled out of the six-message classifier.
+  // A short reaction can score low on topic interest. Keep a live exchange
+  // only when the best BGE link is to a reply in this same exchange.
   const question=turns.at(-2),reply=turns.at(-1)
+  const strongest=Math.max(...parents)
   if(question?.parentAt!==undefined && question.sender===sender && reply && eligible(reply) &&
-    question.text===reply.input && question.at>=question.parentAt && reply.at>=question.at &&
-    now-question.parentAt<GROUP_CONVERSATION_WINDOW_MS)return 1
+    question.key && question.key===reply.source && question.at>=question.parentAt && reply.at>=question.at &&
+    now-question.parentAt<GROUP_CONVERSATION_WINDOW_MS && strongest>0 &&
+    parents.every((score,i)=>score<strongest || eligible(turns[i])))return 1
   const strong=.65
   let mass=0,receipts=0,distance=0,uninterrupted=true
-  let prompt:string|undefined
+  let prompt:symbol|undefined
   for(let i=turns.length-1;i>=0;i--) {
     const line=turns[i]!
     if(line.input===undefined) {
       if(line.sender!==sender)uninterrupted=false
-      else if(line.to==='other' || line.to==='unknown' || conversationEnded(line.text) || closing.test(line.text))break
-      else if(line.text===prompt)prompt=undefined
+      else if(turnedAway(line))break
+      else if(line.key===prompt)prompt=undefined
       continue
     }
     // A second delivery (e.g. task completion) is not a second exchange.
-    if(prompt!==undefined || !eligible(line))break
-    prompt=line.input
+    if(prompt!==undefined || !eligible(line) || !line.source)break
+    prompt=line.source
     if(!distance)distance=turns.length-i
     mass+=parents[i]!
     receipts++
@@ -114,40 +114,36 @@ function threadDistance(turns:Line[],sender:string,eligible:(line?:Line)=>boolea
   }
 }
 
-// The fallback remains available offline, while installing and on overload.
-function opportunity(event:DirectMessage,profile:Profile,lines:Line[],now:number,local?:Local,sentAt?:number,pairs:Exchange[]=[]):
+// The small character head shares the model's features and is bundled once.
+// It ranks optional candidates only when the local worker has no result.
+function opportunity(sender:string,text:string,profile:Profile,lines:Line[],now:number,local?:Local,sentAt?:number,pairs:Exchange[]=[]):
   string|undefined|Promise<TurnDecision> {
-  const {sender,text}=event
   const nearbyTurns=lines.slice(-nearbyLimit)
-  if (profile.call) {
-    if (conversationEnded(text)) return
-    return classifyCall(profile.call,nearbyTurns,sender,local)
-  }
-  const latest=lastLine(lines,line=>line.input!==undefined)
-  const recent=lastLine(lines,line=>line.sender===sender && line.input!==undefined)
-  const context:ReplyScoreContext={
-    // Recipient resolution is complete. Do not let legacy directAddress
-    // infer another recipient from punctuation or a phrase list.
-    name:'',now,seed:text,
-    ...(latest && {groupRecent:latest}),...(recent && {recent}),
-    singleParticipant:!!latest && latest.sender===sender && lines.every(line=>line.sender===sender),
-  }
-  const explicit=routeGroupReply(event,context)
-  if(explicit?.route==='direct')return explicit.reasons[0]
-  if(explicit?.route==='other' || explicit?.route==='closing' || closing.test(text))return
-  if(/[@＠]/u.test(text))return
-  const participating=nearbyTurns.some(line=>line.input!==undefined)
-  const elsewhere=redirected.test(text) && !/^(?:大家|各位|你们|所以|那|我|请问|对了|其实)/u.test(text)
-  if((!local || !participating) && elsewhere)return
+  if(profile.call)return classifyCall(profile.call,nearbyTurns,sender,local)
+  // An explicit recipient change by this speaker ends the old exchange.
+  // Keep all lines for context, but only subsequent receipts can anchor a
+  // follow-up. Array order also handles several QQ events in one second.
+  const boundary=lastLine(lines,line=>line.sender===sender && turnedAway(line))
+  // The room is appended to before BGE returns. All tests of who spoke
+  // last (including the no-boundary case) must use this arrival snapshot.
+  const live=boundary?lines.slice(lines.indexOf(boundary)+1):lines.slice()
+  const latest=lastLine(live,line=>line.input!==undefined)
+  const recent=lastLine(live,line=>line.sender===sender && line.input!==undefined)
+  const participating=nearbyTurns.some(line=>line.input!==undefined && (!boundary || live.includes(line)))
   // Only a delivered answer to this speaker can anchor a continuation.
   // OneBot timestamps have one-second precision. Do not promote old arrivals.
   const eligible=(line?:Line)=>line?.input!==undefined && line.sender===sender &&
+    (!boundary || live.includes(line)) &&
     now-line.at<GROUP_CONVERSATION_WINDOW_MS &&
     (sentAt===undefined || Math.floor(sentAt/1000)>=Math.floor(line.at/1000))
+  const last=nearbyTurns.at(-1)
+  const other=!recent && boundary?.to==='other' ? boundary.address?.target : undefined
+  const mutual=other && last?.sender===other && last.to==='other' && last.address?.target===sender &&
+    now-last.at<GROUP_CONVERSATION_WINDOW_MS && now-boundary!.at<GROUP_CONVERSATION_WINDOW_MS ? last : undefined
   if(local) {
     const dialogue=dialogueFor(nearbyTurns,sender)
     const earlier:Line[]=[]
-    if(!explicit && !elsewhere && recent && !nearbyTurns.includes(recent) &&
+    if(recent && !nearbyTurns.includes(recent) &&
       lastLine(lines,line=>line.sender===sender)===recent && pairs[0]?.reply===recent) {
       for(const {question,reply} of pairs) {
         if(!eligible(reply) || question.to==='other' || question.to==='unknown')break
@@ -155,70 +151,86 @@ function opportunity(event:DirectMessage,profile:Profile,lines:Line[],now:number
         if(question.parentAt===undefined)break
       }
     }
+    // One public reply can be relevant after a burst, but an answer to
+    // another person must never enter the sender's continuation candidates.
+    const outside=!recent && !mutual && latest?.source &&
+      !nearbyTurns.includes(latest) && lines.some(line=>line.key===latest.source) ? latest : undefined
     const pending=local.decide({name:profile.name,text:excerpt(text),dialogue,profile:local.profile,excluded:[],
+      ...(eligible(last) && {activeExchange:true}),
+      ...(outside && {publicAnswer:outside.text.slice(0,160)}),
       ...(earlier.length && {earlier:earlier.map(line=>line.text.slice(0,160))})})
     if(pending) {
-      const snapshot=lines.slice()
+      const snapshot=boundary?lines.slice():live
       return pending.then<TurnDecision>(result=>{
         if(!result) {
-          const fallback=opportunity(event,profile,snapshot,now,undefined,sentAt)
+          const fallback=opportunity(sender,text,profile,snapshot,now,undefined,sentAt)
           return typeof fallback==='string'?'fallback':fallback??'skip'
         }
         if(result.redirected)return 'skip'
+        if(outside && result.publicLink && !result.linked)return 'gray'
+        const index=result.linkedIndex
+        const parent=index!==undefined && Number.isInteger(index) ? nearbyTurns[index] : undefined
         if(result.linked==='self') {
           // A strong parent link and a low interest score can coexist. Only
           // the link answers "whose turn?". Older workers lack an index, so
           // accept their evidence only for an immediately adjacent receipt.
-          const index=result.linkedIndex===undefined?nearbyTurns.length-1:result.linkedIndex
-          if(Number.isInteger(index) && eligible(nearbyTurns[index]))
-            return {anchor:nearbyTurns[index]!,ambient:result.route}
+          const receipt=index===undefined?last:parent
+          if(receipt && eligible(receipt))return {anchor:receipt,ambient:result.route}
+          if(receipt?.input!==undefined && receipt.sender===sender &&
+              boundary && !live.includes(receipt))return 'skip'
         }
+        // Parent selection answers who spoke, not who should respond. A
+        // verified @ or quote between peers outweighs topic interest.
+        const peer=result.linked==='other' && parent?.input===undefined && parent?.sender!==sender ? parent : undefined
+        if(peer && (peer.address?.target===sender || peer.sender===other))return 'skip'
+        // Competing exchanges are ambiguous. Keep the chronological record
+        // without selecting one person's answer based on their wording.
+        if(peer && eligible(recent) && (peer.to==='mention' || peer.to==='self' || peer.to==='name'))
+          return 'gray'
         if(!result.linked && result.earlierIndex!==undefined && Number.isInteger(result.earlierIndex)) {
           const anchor=earlier[result.earlierIndex]
           if(anchor)return {anchor,ambient:result.route}
         }
-        if(!explicit && !elsewhere && participating) {
+        if(participating) {
           const distance=threadDistance(nearbyTurns,sender,eligible,result,now)
           if(distance)return {anchor:nearbyTurns.at(-distance)!,ambient:result.route}
         }
-        // Training examples balance silence and invitations. A new topic
-        // in a busy group needs stronger evidence than a live conversation.
-        if(!participating && result.route==='gray' && result.score<2/3)return 'skip'
+        if(result.route!=='skip' && (peer || mutual ||
+           (result.linked==='self' && parent?.input!==undefined && parent.sender!==sender)))return 'gray'
         return result.route
       })
     }
   }
-  if(eligible(nearbyTurns.at(-1)))return Promise.resolve<TurnDecision>({anchor:nearbyTurns.at(-1)!,ambient:'skip'})
-  const route=explicit??scoreGroupReply(event,context)
-  if(route.reply)return route.reasons[0]
-  if(!/[\p{L}\p{N}]/u.test(text))return
-  if(currentCue(text).comfort)return '发言者表达了疲惫或难受'
-  if(question.test(text))return '群友提出问题或征求建议'
-  if(topicContinues(text,context))return '延续伙伴刚参与的群内话题'
-  if(!reportedInput(text) && sharing.test(text))return '群友分享近况或感受'
-  if(overlap(text,profile.persona))return '话题与群聊人设相关'
-  const nearby=lines.slice(-4).filter(line=>line.to!=='other' && line.to!=='unknown')
-  if(nearby.length && (continued.test(text) || nearby.some(line=>overlap(text,line.text))))
-    return '群友正在接续讨论'
+  if(last && eligible(last))return Promise.resolve<TurnDecision>({anchor:last,ambient:'skip'})
+  if(mutual)return
+  const score=tinyScore(heads.tiny,excerpt(text))
+  if(score>=(lines.length?heads.gate.lo:heads.gate.hi))return '本地轻量模型接话候选'
 }
 
 // Assign aliases inside this context only. Both the bound speaker and other
 // members get the same treatment. No account, group, reply or message IDs.
-function history(lines:Line[],sender:string,pairs:Exchange[]=[]) {
+function history(lines:Line[],sender:string,pairs:Exchange[]=[],address?:QQAddress) {
   const ids=new Map<string,number>()
   const label=(id:string)=>{
     if(!ids.has(id))ids.set(id,ids.size+1)
     return '群友'+ids.get(id)
   }
   const selected=new Map<Line,string>()
+  const quote=address?.quotedId
+  const quoted=quote ? lastLine(lines,line=>address.quotedSelf ? !!line.parts?.includes(quote) :
+    line.sender===address.target && line.address?.messageId===quote) : undefined
   let remaining=contextChars
   const take=(line:Line)=>{
     if(selected.has(line))return
     const speaker=label(line.sender)
+    const target=line.address?.target && label(line.address.target)
     const from=line.input!==undefined?'伙伴回复'+speaker:
-      line.to==='other'?speaker+'对其他人':line.to==='unknown'?speaker+'引用未确认消息':
+      line.to==='other'?speaker+(line.address?.quoted?'引用':'对')+(target||'其他人'):
+      line.to==='unknown'?speaker+'引用未确认消息':
+      line.to==='mention' && line.address?.quoted && target?speaker+'引用'+target+'并对伙伴':
+      line.to==='self' && line.address?.quoted?speaker+'引用伙伴':
       line.to?speaker+'对伙伴':speaker
-    const item=from+'：'+line.text
+    const item=(line===quoted?'〔本次引用〕':'')+from+'：'+line.text
     if(item.length>remaining || selected.size===contextLimit)return
     remaining-=item.length
     selected.set(line,item)
@@ -227,9 +239,17 @@ function history(lines:Line[],sender:string,pairs:Exchange[]=[]) {
   // three complete exchanges even if long, unrelated messages fill the tail.
   for(const line of lines)label(line.sender)
   for(const line of lines.slice(-nearbyLimit))take(line)
+  if(quoted)take(quoted)
   const latest=lastLine(lines,line=>line.input!==undefined)
   if(latest)take(latest)
   for(const {question,reply} of pairs) {take(question);take(reply)}
+  // Preserve the actual inputs of recent public replies even when the
+  // author is different and dozens of comments arrived during generation.
+  const sources=new Set(Array.from(selected.keys(),line=>line.source).filter(Boolean))
+  for(let i=lines.length-1;i>=0 && sources.size;i--) {
+    const line=lines[i]!
+    if(line.key && sources.delete(line.key))take(line)
+  }
   let own=0
   for(let i=lines.length-1;i>=0 && own<4;i--) {
     const line=lines[i]!
@@ -238,19 +258,27 @@ function history(lines:Line[],sender:string,pairs:Exchange[]=[]) {
   for(let i=lines.length-1;i>=0 && selected.size<contextLimit && remaining>0;i--)take(lines[i]!)
   const context:string[]=[],timeline:TimelineEntry[]=[]
   const anchors=new Map<Line,TimelineEntry>()
+  const positions=new Map<symbol,number>()
   let last=-1
   for(const [index,line] of lines.entries()) {
     const item=selected.get(line)
     if(!item)continue
     const skipped=index-last-1
-    const entry:TimelineEntry={at:line.sentAt??line.at,kind:line.input===undefined?'member':'self',
+    const entry:TimelineEntry={at:line.sentAt??line.at,kind:line.input===undefined?'member':'self',actor:label(line.sender),
       ...(line.to && {target:line.to}),...(skipped && last>=0 && {skipped})}
-    if(line.input!==undefined)anchors.set(line,entry)
+    if(line===quoted)entry.quoted=true
+    if(line.key)positions.set(line.key,context.length+1)
+    const source=line.source && positions.get(line.source)
+    if(source)entry.replyTo=source
+    anchors.set(line,entry)
     context.push(item)
     timeline.push(entry)
     last=index
   }
-  return {frame:{context:['当前发言者：'+label(sender),...context],timeline},anchors}
+  const peer=label(sender)
+  const relation=address?.quotedSelf ? peer+'引用了你已发出的消息。' :
+    address?.quoted && address.target ? peer+'引用了'+label(address.target)+'的消息。' : undefined
+  return {frame:{context:['当前发言者：'+peer,...context],timeline,peer,...(relation&&{relation})},anchors}
 }
 
 // One instance per verified connection. Each group has an ordered public
@@ -292,40 +320,50 @@ export class QQAttention {
     for(const group of this.rooms.keys())this.interrupt(group)
   }
 
-  delivered(group:string,prompt:string,reply:string,sender:string) {
+  delivered(group:string,prompt:string,reply:string,sender:string,eventId?:string,parts?:readonly string[]) {
     if(!sender || !visible(prompt) || !visible(reply,true))return
     const at=this.now(),room=this.room(group,at),input=excerpt(prompt)
     // An @ can arrive through the explicit path. Keep its question once and
     // preserve any intervening messages received during model generation.
-    if(!room.lines.some(line=>line.sender===sender && !line.input && line.text===input))
-      this.append(group,room,{at,sender,text:input,to:'mention'})
-    this.append(group,room,{at,sender,text:excerpt(reply),input})
+    const matches=room.lines.filter(line=>line.sender===sender && line.input===undefined && line.text===input &&
+      (!eventId || (line.address?.messageId && eventId==='qq:'+group+':'+line.address.messageId)))
+    // Never attach a delayed receipt to a later, textually identical post.
+    // Protocol IDs stay inside the room. A symbol cannot outlive its source
+    // as a pointer to its text, author, or QQ identifiers.
+    let question=matches.length===1?matches[0]:undefined
+    if(!eventId && !matches.length){
+      question={at,sender,text:input,to:'mention'}
+      this.append(group,room,question)
+    }
+    const source=question && (question.key??=Symbol())
+    this.append(group,room,{at,sender,text:excerpt(reply),input,...(source && {source}),...(parts && {parts})})
   }
 
-  consider(group:string,text:string,profile:Profile,sender:string,recipient?:Recipient,local?:Local,sentAt?:number):Candidate|undefined {
+  consider(group:string,text:string,profile:Profile,sender:string,recipient?:Recipient,local?:Local,sentAt?:number,
+    address?:QQAddress):Candidate|undefined {
     text=text.trim()
     if(!sender || !visible(text))
       return recipient==='mention'?{...history([],sender).frame,reason:'明确 @ 伙伴'}:undefined
     const at=this.now(),room=this.room(group,at)
-    const event:DirectMessage={id:'',sender,text,qqGroup:{
-      groupId:group,userId:sender,senderName:'',autonomous:true,mentioned:recipient==='mention',
-      hasReply:recipient==='self'||recipient==='other'||recipient==='unknown',
-      ...((recipient==='self'||recipient==='other') && {replyTo:recipient}),
-    }}
-    // The roster has already resolved a unique name or alias. Keep the same
-    // time window as @ without a second name check or semantic classification.
+    // A reconnect can replay one event before the durable inbox claims it.
+    // One post has one place in the timeline, even when DSH is still busy.
+    if(address?.messageId && room.lines.some(row=>row.sender===sender && row.address?.messageId===address.messageId))return
     const pairs=exchanges(room.lines,sender)
     const reason=recipient==='mention'?'明确 @ 伙伴':
-      recipient==='name'?(conversationEnded(text)?undefined:'直接点名伙伴'):
-      opportunity(event,profile,room.lines,at,local,sentAt,pairs)
+      recipient==='self'?'引用伙伴已确认发送的消息':
+      recipient==='name'?'直接点名伙伴':
+      recipient?undefined:opportunity(sender,text,profile,room.lines,at,local,sentAt,pairs)
     const line:Line={at,sender,text:excerpt(text),...(recipient&&{to:recipient}),
+      ...(address && {address:{...address}}),
       ...(sentAt!==undefined && Number.isSafeInteger(sentAt) && sentAt>0 && sentAt<=at && {sentAt})}
-    const projection=reason?history(room.lines,sender,pairs):undefined
+    const projection=reason?history(room.lines,sender,pairs,address):undefined
     this.append(group,room,line)
     if(!reason || !projection)return
     const {frame,anchors}=projection
-    if(typeof reason==='string')return {...frame,reason}
-    return {...frame,reason:'结合群内上下文判断是否接话',decision:reason.then(route=>{
+    if(typeof reason==='string')return {...frame,reason,
+      ...(recipient==='self' && {relation:frame.peer+'引用了你已发出的消息。'})}
+    const candidate:Candidate={...frame,reason:'结合群内上下文判断是否接话'}
+    candidate.decision=reason.then(route=>{
       if(typeof route==='string') {
         if(profile.call && route==='name')line.to='name'
         return route
@@ -337,6 +375,7 @@ export class QQAttention {
       anchor.continuation=true
       line.parentAt=route.anchor.at
       return 'continuation'
-    })}
+    })
+    return candidate
   }
 }

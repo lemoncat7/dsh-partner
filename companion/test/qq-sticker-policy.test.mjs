@@ -46,6 +46,17 @@ test('older QQ panels preserve the preference unless they revoke a dependency',(
   }
 })
 
+test('a settings save carries forward only the current binding’s server-side exclusions',()=>{
+  const excludedStickerIds=['a'.repeat(32)]
+  const saved={...prior,excludedStickerIds}
+  const configure=(sender=senderId,url=baseUrl,bot=accountId)=>
+    qqRules({...body,senderId:sender,excludedStickerIds:[]},url,bot,saved)
+  assert.deepEqual(configure().excludedStickerIds,excludedStickerIds)
+  assert.equal(configure('800002').excludedStickerIds,undefined)
+  assert.equal(configure(senderId,'ws://other.invalid').excludedStickerIds,undefined)
+  assert.equal(configure(senderId,baseUrl,'900002').excludedStickerIds,undefined)
+})
+
 test('QQ group sticker grants cannot transfer to another owner, endpoint or bot',()=>{
   for (const [sender,url,bot] of [['800002',baseUrl,accountId],[senderId,'ws://changed.invalid',accountId],[senderId,baseUrl,'900002']]) {
     const rebind=extra=>qqRules({...body,senderId:sender,...extra},url,bot,prior)

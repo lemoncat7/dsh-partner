@@ -253,6 +253,11 @@ const channelDirectory=[
   ['wechat','微信','扫码'],
 ];
 const hasChannelTab=id=>channelDirectory.some(([key])=>key===id);
+// Service tabs share the settings sheet but cannot be private recipients.
+const serviceDirectory=[...channelDirectory,
+  ['bilibili','B 站','B站 哔哩哔哩 Bilibili 扫码登录 热门 视频 动态 投稿 互动 收藏 旧伙伴权限'],
+  ['tts','通用语音','TTS 语音服务 语音合成 试听 语音回复 BreezeBlue OpenAI 自定义 HTTP 音色覆盖 旧伙伴语音'],
+];
 const channelNames={dsh:'DSH',...Object.fromEntries(channelDirectory.map(([id,label])=>[id,label]))};
 function turnLabel(turn) {
   if(!turn)return '';
@@ -270,14 +275,15 @@ const settingsGroups=[
     ['persona','角色开关','enabled','启用 暂停 角色设定','启用或暂停这个角色'],
   ]],
   ['交流与渠道','dialogue',[
-    ['channels','消息渠道',()=>openChannels(matchedChannel()||'qq',settingsQuery.value),channelDirectory.flat().join(' '),'QQ、微信账号与权限'],
+    ['channels','消息渠道',()=>openChannels(matchedChannel()||'qq',settingsQuery.value),serviceDirectory.flat().join(' '),'QQ、微信、B 站与通用语音'],
+    ['notifications','主动通知',()=>openMind('activity','notifications'),'主动消息 主动发送 通知渠道 通知方式 通知去向 主会话通知 留言同步 变动通知 变化通知 最近联系的私聊 最近私聊 指定私聊 QQ私聊 QQ 私聊 微信私聊 微信 私聊','留言和关注变化送到哪里'],
     ['expression','表达方式','length','回复方式 表达习惯 说话方式 语气 聊天偏好 回复篇幅 回复长度 旁白','回复长度与旁白'],
     ['segmentedReplies','分段回复',null,'分条发送 消息分段','在消息渠道按段发送'],
   ]],
   ['主动与作息','moon',[
     ['activity','主动活动',()=>openMind('activity','settings'),'闲时自主活动 主动联系 私密留言 创作 闲置 浏览空间 QQ 空间 发表说说 点赞 评论','闲时留言、创作与空间互动'],
-    ['watch','持续关注',()=>openMind('activity','watches'),'话题 关键词 GitHub 版本订阅 本地文件 QQ 空间 群公告 关注 置顶 结案','话题、文件、版本与 QQ 更新'],
-    ['activityLog','活动记录',()=>openMind('activity','history'),'动态与关注 近期动态 历史 已读 主会话通知','回看动态和关注进展'],
+    ['watch','持续关注',()=>openMind('activity','watches'),'话题 关键词 GitHub Issue PR 评论 版本订阅 仓库 本地文件 QQ 空间 群公告 关注 置顶 结案 检查时间 检查间隔 由同伴决定','话题、文件、仓库与 QQ 更新'],
+    ['activityLog','活动记录',()=>openMind('activity','history'),'动态与关注 近期动态 历史 已读 发送状态 通知记录','回看动态和关注进展'],
     ['life','作息与惦记',()=>openMind('life','routine'),'主动联系 留言 休息 叫醒 睡眠 时区','休息时间和心里惦记的事'],
   ]],
   ['情绪与记忆','memory',[
@@ -299,7 +305,7 @@ const moreGroups=[
 ];
 function matchedChannel() {
   const query=settingsQuery.value.trim().toLowerCase();
-  return query && channelDirectory.find(row=>row.join(' ').toLowerCase().includes(query))?.[0];
+  return query && serviceDirectory.find(row=>row.join(' ').toLowerCase().includes(query))?.[0];
 }
 function editorTarget(key,field,query,identity) {
   if (key==='basic' && /本人|专属账号|照片|参考/.test(query)) return 'owner';

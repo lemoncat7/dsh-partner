@@ -88,7 +88,8 @@ export async function classify(heads,input,vectorsFor,trained) {
   // Keep the trained six-message competition intact. When a busy room has
   // pushed out this speaker's exchange, reuse the same batch for its replies.
   const earlier=snippets(input.earlier?.slice(-3)??[])
-  const [x,...vectors]=await vectorsFor([text,...dialogue.map(t=>t.text),...profile,...excluded,...earlier])
+  const outside=!earlier.length && input.publicAnswer?.slice(0,160)
+  const [x,...vectors]=await vectorsFor([text,...dialogue.map(t=>t.text),...profile,...excluded,...earlier,...(outside?[outside]:[])])
   const history=vectors.slice(0,dialogue.length)
   const split=dialogue.length+profile.length
   const similarity=rows=>Math.min(1,Math.max(0,...rows.map(y=>dot(x,y))))
@@ -125,11 +126,21 @@ export async function classify(heads,input,vectorsFor,trained) {
   const adjustment=learned ? learned.join+(reply>=0?learned.follow:0)-learned.quiet : 0
   const score=logistic(dot(features,weights)+bias+adjustment)
   if (!Number.isFinite(score)) throw Error('Invalid attention score')
-  const route=score<lo?'skip':score<hi?'gray':'reply'
+  // A weak topic score does not settle a possible direct turn in a live
+  // exchange. Defer to the same conversation, never grant a direct route.
+  const possibleFollow=input.activeExchange && !link.match && reply===dialogue.length-1 &&
+    reply>=0 && [i,s].every(h=>h.address===Math.max(...Object.values(h)))
+  const route=score<lo && !possibleFollow?'skip':score<hi?'gray':'reply'
   // A nearby reply can be the most similar line even when the speaker
   // turned to somebody else. On agreement of both text heads, keep the
   // ordinary participation route without promoting it to a continuation.
-  const redirected=(reply>=0 || earlier.length>0) && [i,s].every(h=>h.other===Math.max(...Object.values(h)))
+  const redirected=(reply>=0 || earlier.length>0 || !!outside) && [i,s].every(h=>h.other===Math.max(...Object.values(h)))
+  if(outside && !redirected && !link.match) {
+    // Preserve the trained local window. Only if there was no clear parent
+    // may the prior public answer compete against all recent speakers.
+    const extended=dialogueLink(heads.dialogue,x,text,[{speaker:0,text:outside},...dialogue],[vectors.at(-1),...history])
+    if(extended.match?.linkedIndex===0)return {score,route,publicLink:true}
+  }
   if(earlier.length && !redirected && !link.match) {
     // Every other line in this exchange is the current speaker's own input.
     // It cannot be a parent, so it takes no embedding. Keep its position.
@@ -225,9 +236,10 @@ async function serve() {
           trained=undefined
           if(weights!==null)trained=trainedHead(weights)
         }
-        if (!Number.isFinite(expiresAt) || expiresAt<=Date.now()) throw Error()
+        if (!Number.isFinite(expiresAt) || expiresAt<=0) throw Error()
+        if (expiresAt<=Date.now()) return process.send({id,expired:true})
         const result=await classify(heads,input,vectorsFor,trained)
-        if (expiresAt<=Date.now()) throw Error()
+        if (expiresAt<=Date.now()) return process.send({id,expired:true})
         process.send({id,result})
       } catch { process.send({id,error:true}) }
     })

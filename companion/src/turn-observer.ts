@@ -1,13 +1,18 @@
+import { toolNames } from './tools/names.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { Platform } from './channel-types.js'
+import { isPlatform, type Platform } from './channel-adapters/definition.js'
 
 // A display label only. This marker never grants channel access or
 // permission to record a message, and the identifier itself stays local.
 export function channelLabel(source:SessionEvent<'user/message'>['data']['source']):Platform|undefined {
-  if (source.kind!=='user' || !('rpcId' in source) || typeof source.rpcId!=='string') return
-  return /^companions-(qq|wechat|matrix|mattermost)-[a-f0-9]{64}$/.exec(source.rpcId)?.[1] as Platform|undefined
+  if (source.kind==='user' && 'rpcId' in source) return requestPlatform(source.rpcId)
+}
+export function requestPlatform(requestId:unknown):Platform|undefined {
+  if (typeof requestId!=='string') return
+  const kind=/^companions-([a-z0-9-]+)-[a-f0-9]{64}$/.exec(requestId)?.[1]
+  return isPlatform(kind)?kind:undefined
 }
 
 export interface ObservedTurn {
@@ -138,7 +143,7 @@ export function registerTurnObserver<T = undefined>(
       // reflection tool only annotates the owner's current text in memory.
       if (event.surfaceOp!=='append' || event.data.interrupted || event.data.message.source?.kind!=='model' ||
           event.data.message.content.some(p=>p.type!=='reasoning' && p.type!=='text' &&
-            !(p.type==='tool-call' && p.name==='companions_reflect'))) pending.localOnly=true
+            !(p.type==='tool-call' && p.name===toolNames.reflect))) pending.localOnly=true
       if (event.surfaceOp !== 'append') return
       const parts = event.data.message.content
       pending.reply = event.data.interrupted || parts.some(part => part.type === 'tool-call') ? '' : textOf(parts)

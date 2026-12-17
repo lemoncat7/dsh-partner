@@ -46,10 +46,11 @@ test('native QQ headings distinguish real mentions, names, quotes and public con
     [{attention:attention('name'),member:true},'群友点名了莫殇',false],
     [{trigger:'reply',attention:attention('mention')},'我引用了莫殇的消息',true],
     [{trigger:'follow'},'我和莫殇继续聊',true],
-    [{trigger:'continuation',prepared:'好啊'},'我和莫殇继续聊',false],
+    [{trigger:'continuation',attention:attention('continuation')},'我和莫殇继续聊',true],
+    [{trigger:'continuation',attention:attention('continuation'),member:true},'群友和莫殇继续聊',false],
     [{trigger:'ambient',member:true,prepared:'好啊'},'群友发言 · 莫殇主动接话',false],
-    [{attention:attention(undefined,false),prepared:'好啊'},'我发言 · 莫殇主动接话',false],
-    [{trigger:'ordinary',prepared:'好啊'},'我发言 · 莫殇回应',false],
+    [{trigger:'ambient',attention:attention('ambient',false)},'我发言 · 莫殇主动接话',true],
+    [{trigger:'ordinary'},'我发言 · 莫殇回应',true],
   ]) assert.deepEqual(await display(request),{text:heading+'\n'+prompt,tools})
   const skill='/paint 画一朵云\n署名 @天空'
   assert.deepEqual(await display({trigger:'reply'},skill),{text:'我引用了莫殇的消息\n'+skill,tools:true})

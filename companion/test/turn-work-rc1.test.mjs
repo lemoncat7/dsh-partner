@@ -4,6 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -11,12 +12,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 
 const runtime=process.env.DSH_TEST_RUNTIME
+const engineRoot=process.env.DSH_ANIMA_TEST_ROOT
 const fixture={skip:!runtime && 'Set DSH_TEST_RUNTIME to the 0.3 host',timeout:25000}
 const bundle=runtime && await build({
   stdin:{resolveDir:fileURLToPath(new URL('../src',import.meta.url)),contents:[
     "export {registerWork} from './turn-work.ts'",
-    "export {registerIdentity} from './identity.ts'",
+    "export {registerCompanionSessions} from './tools/sessions.ts'",
     "export {runNativeTurn} from './native-direct.ts'",
+    "export {VoiceTurn} from './voice/turn.ts'",
+    "export {AnimaRuntime} from './anima-runtime.ts'",
   ].join('\n')},
   bundle:true,packages:'external',platform:'node',format:'esm',write:false,
 })
@@ -67,7 +71,8 @@ function *modelStep(step,seq,ptc) {
 
 async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,source={kind:'user'},
     prompt='查查下周天气',repeat=false,archive=false,references=[],steer,generationFailure,
-    history=[],voiceFailure,fastChild=false,document=false,queueDuringDelivery=false,qq,concern}) {
+    history=[],voiceFailure,fastChild=false,document=false,queueDuringDelivery=false,qq,concern,privateBinding,
+    digest='a'.repeat(64),bili,audio,brainRoute=false,verifiedGroupOwner=false}) {
   const load=createRequire(join(resolve(runtime),'package.json'))
   const host=key=>import(pathToFileURL(load.resolve('@deepseek-ai/'+key)))
   const {Context}=await host('cordis')
@@ -83,10 +88,11 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
     assert.equal(fetch.mock.callCount(),0)
   })
   // Bundle against the host SDK: its request marker is identity-based.
-  const outfile=join(root,'turn-work.mjs')
+  const outfile=join(root,'plugin','turn-work.mjs')
+  await mkdir(join(root,'plugin'))
   await symlink(resolve(runtime,'node_modules'),join(root,'node_modules'),'dir')
   await writeFile(outfile,bundle.outputFiles[0].contents)
-  const {registerWork,registerIdentity,runNativeTurn}=await import(pathToFileURL(outfile))
+  const {registerWork,registerCompanionSessions,runNativeTurn,VoiceTurn,AnimaRuntime}=await import(pathToFileURL(outfile))
   const generated=join(root,'generated','cloud.png')
   const note=join(root,notePath)
   const directDocument=document && !work.length
@@ -115,19 +121,49 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
     for (const [subject,index] of [['card',1],['owner',2]])
       photos[subject]={bytes:await readFile(new URL('../portraits/male/0'+index+'.webp',import.meta.url)),mime:'image/webp'}
   }
-  const subscriptions=[],watchResponses=[]
+  const subscriptions=[],watchResponses=[],watchPrompts=[]
+  const connection=privateBinding && {channel,partner:binding.id,enabled:true,allowDirect:true,
+    nativeDirect:true,senderId:'owner',accountId:'bot',...privateBinding}
+  // The QQ request uses natural wording without a slash or an obvious
+  // command. With Brain active it must still use the original DSH tool set.
+  const commits=[],social=[]
+  let brain
+  if (brainRoute && engineRoot) {
+    // Isolate the real Python worker and SQLite files from every other run.
+    const brainData=join(root,'engine')
+    await mkdir(brainData)
+    await symlink(fileURLToPath(new URL('../anima/',import.meta.url)),join(root,'anima'),'dir')
+    for (const dir of ['python','deps','versions']) await symlink(resolve(engineRoot,dir),join(brainData,dir),'dir')
+    await writeFile(join(brainData,'active.json'),await readFile(join(engineRoot,'active.json')))
+    brain=await AnimaRuntime.load(brainData,randomUUID())
+    cleanup.push(()=>brain.close())
+    assert.ok(brain.enabled)
+  } else if (brainRoute || concern==='allowed' && channel==='qq') brain={
+    enabled:true,async prepare(id){return {id,turn:'fixture',context:{}}},async finish(_,reply){if(reply)return {facts:[]}},
+  }
+  let checks=0
   const store={
-    mind(id){assert.equal(id,binding.id);return {activity:{version:subscriptions.length,watches:subscriptions}}},
-    change(route,{id,subject,op,action,kind,activityVersion}){
+    mind(id){assert.equal(id,binding.id);return {activity:{version:subscriptions.length,watches:subscriptions,
+      notifications:{mode:'session'}}}},
+    change(route,{id,subject,op,action,kind,activityVersion,auto}){
       assert.equal(id,binding.id)
       assert.deepEqual([route,op,action,activityVersion],['mind','activity','add',0])
-      subscriptions.push({id:'watch',subject,kind})
+      subscriptions.push({id:'watch',subject,kind,auto})
     },
-    channels:{list:()=>[{channel:'wechat'}],claimedBatch:(_,digests)=>new Set(digests)},
+    channels:{
+      get:(_,platform)=>platform===(connection?.channel??'wechat')?connection??{channel:'wechat'}:undefined,
+      claimedBatch:(_,digests)=>new Set(digests),
+      claimed(c,id) {
+        checks++
+        return c===connection && id===digest && !c.unclaimed && (!c.expire || !watchPrompts.length)
+      },
+    },
     image(id){assert.equal(id,portrait);return photos.card},
     hasOwnerPhoto:id=>id===binding.id && !!photos.owner,
     ownerPhoto(id){assert.equal(id,binding.id);return photos.owner},
-    binding:id=>id==='main'?binding:undefined,context:()=>'',capabilities:()=>({}),nativeWindow(){},complete(){},
+    binding:id=>id==='main'?binding:undefined,context:()=>'',capabilities:()=>({memory:!!brain}),nativeWindow(){},
+    complete(turn,hint,result){if(result)commits.push(turn.reply)},
+    brainProfile:()=>({version:1,zone:'Asia/Shanghai',policy:'automatic',emotion:true,notes:[]}),mindVersion:()=>1,
     channelProfile(id){
       assert.equal(id,binding.id)
       return {entry:{id,name:binding.name,portrait,group:'male'},
@@ -153,6 +189,29 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
         return {items:[{uin:987654,content:'模拟动态'}]}
       }}
   }}
+  const biliCalls=[],biliResults=[],recordings=[],audioResults=[]
+  const services=bili?{bilibili:{grant(partner){
+    assert.equal(partner,binding.id)
+    return {partner,actions:['share_link'],current:()=>true,
+      async call(op,params,signal,guard) {
+        signal.throwIfAborted()
+        guard()
+        biliCalls.push({op,params})
+        return 'fixture-link'
+      }}
+  }}}:{}
+  const voice=audio && audio!=='denied' && new VoiceTurn({
+    status(){return {enabled:true,provider:'mock'}},
+    async deliver({text,guard,signal}) {
+      signal.throwIfAborted()
+      guard()
+      recordings.push(text)
+      if (audio==='unknown') throw Object.assign(Error('no receipt'),{unknown:true})
+      if (audio==='failed') throw Error('no synthesis')
+      return {status:'confirmed',spokenText:text}
+    },
+  },{partner:binding.id,channel:channel==='qq-group'?'qq':channel,group:channel==='qq-group',inputId:digest,
+    routeId:()=>binding.id,nativeQqVoice:false,safe:text=>!text.includes(privateName)})
   const requests=[],replies=[],executed=[],errors=[],notices=[],summaries=[],voices=[]
   const claims=[],assistant=[],turnEnds=[],toolCalls=[],presented=[],triggers=[]
   const imageResult='后台绘图原稿，内部构图参数甲。图片生成成功！'+generated
@@ -164,6 +223,11 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
   class Local extends LlmAdapter {
     async resolveModel(provider,model) {return {id:model,name:model,provider}}
     async *stream(req) {
+      if (brainRoute && req.tools?.some(tool=>tool.name==='companions_use_dsh')) {
+        social.push(req)
+        yield *modelStep([{name:'companions_use_dsh',args:{}}],100,false)
+        return
+      }
       if (req.system?.includes('同伴前台回应')) {
         const {sessionId,provider,model,tools,system,messages}=req
         const stage=system.match(/同伴前台回应 · (已接手|完成交付|未能执行)/)?.[1]
@@ -184,6 +248,7 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
         return
       }
       const main=req.sessionId==='main' || (identity && !req.sessionId && req.system.includes(binding.text))
+      if (main && (concern || bili || audio)) watchPrompts.push(req.system??'')
       if (seeding && main) {
         yield *modelStep('知道啦。',0,false)
         return
@@ -231,6 +296,8 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
   cleanup.push(ctx.on('tools/result',(exec,result)=>{
     if (exec.name==='companions_concerns' && !result.isError) watchResponses.push(result.value)
     if (exec.name==='companions_qq' && !result.isError) qqResults.push(result.value)
+    if (exec.name==='companions_bilibili' && !result.isError) biliResults.push(result.value)
+    if (exec.name==='companions_voice_reply' && !result.isError) audioResults.push(result.value)
     if (result.isError) errors.push([exec.name,result.content])
   }))
   if (generationFailure==='approval') cleanup.push(ctx.on('tools/pre-execute',async (exec,next)=>
@@ -280,8 +347,8 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
     inject:['workspaceRegistry','sessionController','systemPrompt'],
     apply(scope){
       scoped=scope
-      scope.effect(()=>registerWork(scope,workspace.id,store,actions))
-      if(identity) scope.effect(()=>registerIdentity(scope,workspace,store))
+      scope.effect(()=>identity?registerCompanionSessions(scope,workspace,store,actions,brain,services)
+        :registerWork(scope,workspace.id,store,actions,undefined,services))
     },
   },{})
   cleanup.push(()=>plugin.dispose())
@@ -414,7 +481,8 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
   const original=steps.flat()
   const expected=original.slice(0,original.length-work.length)
   const native=(text,from,digest)=>runNativeTurn(scoped,'main',{channel:from,text,digest,partner:binding.id,
-    ...(from==='qq-group'&&{publicPersona}),signal:new AbortController().signal,guard(){},status(){}})
+    ...(verifiedGroupOwner&&{verifiedGroupOwner}),
+    ...(from==='qq-group'&&{publicPersona}),...(voice&&{voice}),signal:new AbortController().signal,guard(){},status(){}})
   // Seed actual channel RPC turns, including their source and completed
   // assistant response, without mocking the session history reader.
   seeding=true
@@ -428,25 +496,87 @@ async function run(t,{steps,work=[],force=true,ptc=false,identity=false,channel,
   replies.length=0
   claims.length=0
   if (fastChild) release.resolve()
-  const direct=channel?await native(prompt,channel,'a'.repeat(64)):undefined
+  if (audio==='unknown') {
+    await assert.rejects(native(prompt,channel,digest),/语音未确认/)
+    assert.deepEqual(recordings,[forecast],trace())
+    assert.equal(requests.length,1,trace())
+    assert.deepEqual(audioResults,[{status:'unknown',retry:false}])
+    return
+  }
+  const direct=channel?await native(prompt,channel,digest):undefined
   if (!direct) await ask(prompt)
-  else if (qq || concern) await parent.agent.whenIdle()
+  else if (qq || concern || bili || audio) await parent.agent.whenIdle()
   else {
     if (!directDocument) assert.equal(direct.reply,replies[0])
     assert.equal(!!direct.completion,!noStart && !directDocument,trace())
     if (document && !directDocument) assert.equal(direct.files,undefined,'a handoff must not send files at acknowledgement')
     await parent.agent.whenIdle()
   }
+  if (brainRoute) {
+    assert.equal(social.length,1,trace())
+    assert.match(social[0].system,/Anima Brain/)
+    assert.match(social[0].system,audio?/语音服务或用语音回复/:/哔哩哔哩/)
+    assert.doesNotMatch(social[0].system,/companions_(?:bilibili|voice_reply)/)
+    assert.deepEqual(social[0].tools.map(t=>t.name),['companions_reply','companions_use_dsh'])
+    assert.match(watchPrompts[0],audio?/companions_voice_reply/:/companions_bilibili/)
+    await until(()=>commits.length>0)
+    assert.deepEqual(commits,[audio?forecast:'前台完成'])
+  }
+  if (audio) {
+    assert.equal(ctx.tools.get('companions_voice_reply',parent.agent),undefined)
+    assert.equal(children.size,0)
+    if (audio==='allowed') {
+      assert.deepEqual(errors,[],trace())
+      assert.equal(audioResults[0].enabled,true)
+      assert.equal(audioResults[1].status,'confirmed')
+      assert.deepEqual(recordings,[forecast])
+      assert.equal(requests.length,2,trace())
+      assert.equal(direct.reply,forecast)
+      assert.equal(direct.alreadyDelivered,true)
+      assert.deepEqual(replies,[forecast],trace())
+      if (identity) assert.match(watchPrompts[0],/companions_voice_reply/)
+    } else {
+      assert.deepEqual(recordings,audio==='failed'?[forecast]:[],trace())
+      assert.ok(!direct?.alreadyDelivered)
+      assert.deepEqual(audioResults,[])
+    }
+    return
+  }
+  if (bili) {
+    assert.equal(ctx.tools.get('companions_bilibili',parent.agent),undefined)
+    assert.equal(children.size,0)
+    if (bili==='allowed') {
+      assert.deepEqual(errors,[],trace())
+      assert.deepEqual(biliCalls,[{op:'share_link',params:{}}],trace())
+      assert.equal(biliResults[0].actions.length,1)
+      assert.equal(biliResults[1].operation,'share_link')
+      assert.equal(biliResults[2].data,'fixture-link')
+    } else {
+      assert.deepEqual(biliCalls,[],trace())
+      assert.deepEqual(biliResults,[])
+    }
+    return
+  }
   if (concern) {
     assert.equal(ctx.tools.get('companions_concerns',parent.agent),undefined)
     assert.equal(children.size,0)
     if (concern==='allowed') {
       assert.deepEqual(errors,[],trace())
-      assert.deepEqual(subscriptions,[{id:'watch',subject:'example/test',kind:'github'}],trace())
+      const {subject,kind}=original[0].args
+      const auto=kind!=='npm'
+      assert.deepEqual(subscriptions,[{id:'watch',subject,kind,auto}],trace())
       assert.equal(watchResponses[0].version,1)
+      assert.equal(watchResponses[0].watches[0].auto,auto)
+      if(kind==='npm')assert.match(watchPrompts[0],/kind=npm.*@scope\/dsh-\*/)
+      assert.match(watchPrompts[0],/先调用 companions_concerns.*不能用 web_fetch.*kind=issues.*owner\/dsh-\*.*模型自动计划.*工具成功返回/)
+      if (brain) assert.match(watchPrompts[0],/Anima Brain/)
+      assert.equal(checks,channel?2:0)
     } else {
       assert.deepEqual(subscriptions,[],trace())
       assert.deepEqual(watchResponses,[])
+      if (!privateBinding?.expire) assert.doesNotMatch(watchPrompts.join('\n'),/先调用 companions_concerns/)
+      if (privateBinding?.expire) assert.equal(checks,2)
+      if (channel==='qq-group' || !privateBinding) assert.equal(checks,0)
     }
     return
   }
@@ -721,10 +851,55 @@ for (const [scenario,history,prompt,references] of [
 }
 
 const qqStep=args=>[{name:'companions_qq',args}]
+const audioStep=args=>[{name:'companions_voice_reply',args}]
+const say=audioStep({action:'speak',text:forecast})
+const biliStep=action=>[{name:'companions_bilibili',args:{action,operation:'share_link'}}]
+test('Brain routes a request to hear an answer into the native voice tool and commits only the spoken words',fixture,t=>run(t,{
+  prompt:'想听你用语音告诉我明天会不会下雨',brainRoute:true,channel:'qq',identity:true,audio:'allowed',
+  steps:[audioStep({action:'status'}),say],
+}))
+test('Brain routes a request for Bilibili through the authorized WeChat PTC session',fixture,t=>run(t,{
+  prompt:'看看 B 站那条动态吧',channel:'wechat',ptc:true,identity:true,privateBinding:{},bili:'allowed',brainRoute:true,
+  steps:['list','describe','call'].map(biliStep),
+}))
+for (const ptc of [false,true]) {
+  for (const channel of ['qq','wechat','qq-group']) {
+    test('TTS confirms one recording and keeps its words in DSH '+channel+(ptc?' PTC':' native'),fixture,t=>run(t,{
+      prompt:'请用语音告诉我天气',channel,ptc,identity:channel!=='qq-group',audio:'allowed',
+      steps:[audioStep({action:'status'}),say],
+    }))
+  }
+  test('TTS stops without a text retry on a missing receipt'+(ptc?' PTC':' native'),fixture,t=>run(t,{
+    prompt:'语音回复',channel:'qq',ptc,identity:true,audio:'unknown',steps:[say],
+  }))
+  for(const channel of [undefined,'qq','wechat','qq-group']) {
+    test('Bilibili tools on verified '+(channel??'main')+(ptc?' PTC':' native'),fixture,t=>run(t,{
+      prompt:'看看这个 B 站视频',channel,ptc,identity:true,privateBinding:{},bili:'allowed',verifiedGroupOwner:channel==='qq-group',
+      steps:['list','describe','call'].map(biliStep),
+    }))
+  }
+}
+for(const [name,options] of Object.entries({
+  'browser':{},'fake':{source:{kind:'user',rpcId:'companions-qq-'+'a'.repeat(64)}},
+  'missing route':{channel:'wechat'},'guest':{source:{kind:'user',principal:{kind:'visitor'}}},
+  'private group content':{channel:'qq-group',audio:'unsafe',steps:[audioStep({action:'speak',text:privateName})]},
+  'rejected synthesis':{channel:'qq',audio:'failed'},
+})) test('TTS sends no audio for '+name,fixture,t=>run(t,{
+  prompt:'发语音',audio:'denied',steps:[say],...options,
+}))
+for(const [name,options] of Object.entries({
+  'group':{channel:'qq-group'},'guest':{source:{kind:'user',principal:{kind:'visitor'}}},
+  'fake':{source:{kind:'user',rpcId:'companions-qq-'+'a'.repeat(64)},privateBinding:{channel:'qq'}},
+  'standalone':{channel:'qq',privateBinding:{nativeDirect:false}},
+  'expired':{channel:'wechat',privateBinding:{expire:true}},
+  'unverified':{channel:'qq',privateBinding:{unclaimed:true}},
+})) test('Bilibili tools denied for '+name,fixture,t=>run(t,{
+  prompt:'查一下 B 站',identity:true,bili:'denied',steps:[biliStep('call')],...options,
+}))
 const feedCall=qqStep({action:'call',operation:'get_qzone_feeds',params:{count:3}})
-for(const ptc of [false,true])for(const channel of [undefined,'qq']) {
+for(const ptc of [false,true])for(const channel of [undefined,'qq','qq-group']) {
   test('SnowLuma scoped tool reads the authorized space through '+(channel??'main')+(ptc?' PTC':' native'),fixture,t=>run(t,{
-    prompt:'看看 QQ 空间的最新动态',qq:'allowed',channel,ptc,identity:true,
+    prompt:'看看 QQ 空间的最新动态',qq:'allowed',channel,ptc,identity:true,verifiedGroupOwner:channel==='qq-group',
     steps:[qqStep({action:'list',category:'space'}),qqStep({action:'describe',operation:'get_qzone_feeds'}),feedCall],
   }))
 }
@@ -737,9 +912,34 @@ for(const [name,options] of Object.entries({
 
 for (const [name,options] of Object.entries({
   main:{concern:'allowed',identity:true},ptc:{concern:'allowed',identity:true,ptc:true},
-  group:{channel:'qq-group'},visitor:{source:{kind:'user',principal:{kind:'visitor'}}},
+  group:{channel:'qq-group',identity:true,privateBinding:{channel:'qq'}},visitor:{source:{kind:'user',principal:{kind:'visitor'}}},
+  fake:{source:{kind:'user',rpcId:'companions-qq-'+'a'.repeat(64)},identity:true,privateBinding:{channel:'qq'}},
+  malformed:{channel:'qq',digest:'a'.repeat(63),identity:true,privateBinding:{}},
+  standalone:{channel:'qq',identity:true,privateBinding:{nativeDirect:false}},
+  disabled:{channel:'wechat',identity:true,privateBinding:{allowDirect:false}},
+  self:{channel:'qq',identity:true,privateBinding:{senderId:'bot'}},
+  target:{channel:'qq',identity:true,privateBinding:{targetId:'room'}},
+  mismatched:{channel:'wechat',identity:true,privateBinding:{partner:'not-this-owner'}},
+  unverified:{channel:'wechat',identity:true,privateBinding:{unclaimed:true}},
+  expired:{channel:'qq',identity:true,privateBinding:{expire:true}},
+  matrix:{channel:'matrix',identity:true,privateBinding:{}},
   channel:{channel:'qq'},unrequested:{prompt:'example/test 发布了什么？'},
 })) test('DSH owner concern scope '+name,fixture,t=>run(t,{
   prompt:'持续关注 example/test 的正式版',concern:'denied',...options,
   steps:[[{name:'companions_concerns',args:{action:'add',kind:'github',subject:'example/test'}}]],
 }))
+
+for(const ptc of [false,true])test('DSH owner daily npm concern '+(ptc?'PTC':'native'),fixture,t=>run(t,{
+  identity:true,ptc,concern:'allowed',
+  prompt:'你后面帮我关注下 demo 的npm dsh 插件的下载量，推断一下存量和 新下载',
+  steps:[[{name:'companions_concerns',args:{action:'add',kind:'npm',subject:'@demo/dsh-*'}}]],
+}))
+
+for (const channel of ['qq','wechat']) for (const ptc of [false,true]) {
+  const single=channel==='wechat'
+  test('DSH owner concern scope verified '+channel+(ptc?' PTC':' native'),fixture,t=>run(t,{
+    channel,ptc,identity:true,privateBinding:{},concern:'allowed',
+    prompt:single?'持续关注 example/test 的 Issue 和 PR':'关注 example 在 GitHub 的 dsh 插件的新 Issue',
+    steps:[[{name:'companions_concerns',args:{action:'add',kind:'issues',subject:single?'example/test':'example/dsh-*'}}]],
+  }))
+}

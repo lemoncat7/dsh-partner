@@ -1,0 +1,60 @@
+.service-wrap{min-width:0;margin-top:12px;overflow-wrap:anywhere}
+.service-wrap .channel-feedback:not(:empty){padding:6px 0 10px;margin:0}
+.service-body{display:grid;grid-template-columns:minmax(0,1fr);gap:13px;font-size:14px}
+.service-body :is(.channel-actions,.subtle){margin:0}
+.service-body .channel-warning:empty{display:none}
+.service-body .channel-warning{font-size:12px;margin:0}
+.service-body :is(.service-row,.service-heading,.service-category summary){display:flex;align-items:center;justify-content:space-between;gap:12px}
+.service-heading h3{font-size:14px;color:var(--gold);font-weight:550}
+.service-heading .service-meter,.service-category small{color:var(--muted);font-size:12px;font-weight:400;font-variant-numeric:tabular-nums}
+.service-body .text-action{min-height:34px;padding:3px 1px;font-size:13px}
+.service-body :is(.outline,.primary){font-size:13px;min-height:39px}
+.service-copy{min-width:0}
+.service-copy strong{font-size:14px;font-weight:550}
+.service-body :is(.service-login,.service-list,.service-categories,.service-category:not(.service-categories>*)){
+ background:linear-gradient(115deg,#bbd9f40a,#16304920);border:1px solid var(--line);border-radius:14px;padding:0 14px}
+.service-list>.service-row+.service-row,.service-history>.service-row+.service-row,.service-category+.service-category{border-top:1px solid var(--line)}
+.service-row{min-height:54px;padding-block:11px}
+.service-buttons{display:flex;gap:12px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
+.service-login .service-row:has(.channel-confirm:not([hidden])){flex-wrap:wrap}
+.service-login .service-buttons:has(.channel-confirm:not([hidden])){flex-basis:100%}
+.service-login .channel-actions{padding:9px 0}
+.service-qr{display:block;margin:0 auto;border:6px solid white;border-radius:10px;width:min(196px,100%,40dvh);aspect-ratio:1}
+.service-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.service-grid .wide{grid-column:1/-1}
+.service-block,.service-import,.service-policy{display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+.service-field{display:grid;min-width:0;gap:5px;color:#c9d9e9;font-size:13px}
+.service-field textarea{resize:vertical;min-height:70px}
+.service-body .enable-role{padding:0 0 11px;font-weight:500}
+.service-body .enable-role small{margin-top:2px}
+.service-body .service-category summary{min-height:46px;cursor:pointer;list-style:none;font-size:13px}
+.service-category summary::-webkit-details-marker{display:none}
+.service-category summary::after{content:'';width:6px;height:6px;border-right:1px solid var(--muted);border-bottom:1px solid var(--muted);transform:rotate(45deg);margin:0 4px 4px 0}
+.service-category[open] summary::after{transform:rotate(225deg);margin-block:4px 0}
+.service-category small{margin-left:auto}
+.service-category .subtle{padding-bottom:8px}
+.service-permissions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;padding-bottom:12px}
+.service-permissions label{display:flex;align-items:center;background:#0e263345;padding:8px 10px;gap:8px;cursor:pointer;border-radius:8px;font-size:13px;min-height:42px}
+.service-permissions label:has(:checked){background:#90cfec12}
+.service-permissions input{accent-color:#e8c187;width:15px;height:15px;flex-shrink:0}
+.service-permissions .writes{color:#f4c495}
+.service-history strong{font-size:13px}
+.service-history .service-row .subtle{padding-bottom:0}
+.service-body .service-footer{position:sticky;bottom:-18px;background:#263d54fa;padding:10px 0 max(10px,env(safe-area-inset-bottom));border-top:1px solid var(--line)}
+.service-footer .text-action{margin-right:auto}
+.service-footer .channel-confirm{flex-basis:100%;border:0}
+.service-player audio{display:block;width:100%}
+@media(max-width:490px){
+ .service-body .service-row{gap:6px}
+ .service-permissions{grid-template-columns:1fr}
+ .service-login .service-row{flex-wrap:wrap}
+ .service-grid{gap:10px}
+ .service-grid .service-field:has(select){min-width:0}
+ .service-buttons{gap:9px}
+ .service-body .text-action{min-height:39px}
+}
+@media(max-width:360px){
+ .service-grid{grid-template-columns:minmax(0,1fr)}
+ .service-row{flex-wrap:wrap}
+ .channel-tabs [data-status]:before{display:none}
+}

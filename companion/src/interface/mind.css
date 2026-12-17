@@ -164,10 +164,20 @@ dialog .choice:hover{color:#fff}
 .activity-schedule .routine-actions .outline{padding:0 20px;color:var(--gold)}
 .activity-schedule input:disabled{opacity:.5;cursor:default}
 #inspect #activity-minutes{padding:8px}
-.activity-tabs,.watch-kinds{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-radius:11px;padding:4px;gap:4px;background:#12273b66}
-.activity-tabs{margin-bottom:14px}
-.activity-tabs [data-unread]::after{content:'';display:inline-block;width:6px;height:6px;vertical-align:2px;margin-left:5px;background:#86f1da;border-radius:50%}
-.activity-tabs .choice,.watch-kinds .choice,.watch-list .choice{min-height:40px}
+.activity-tabs,.watch-kinds,.notify-modes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-radius:11px;padding:4px;gap:4px;background:#12273b66}
+.activity-tabs{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:14px}
+.activity-tabs [data-unread]::after{content:'';position:absolute;top:5px;right:5px;width:5px;height:5px;background:#86f1da;border-radius:50%}
+.activity-tabs .choice,.watch-kinds .choice,.watch-list .choice,.notify-modes .choice{min-height:40px}
+.activity-tabs .choice,.notify-modes .choice,.watch-kinds .choice{position:relative;padding-inline:2px}
+.notify-settings{display:grid;gap:9px}
+.notify-settings .enable-role{margin:0;padding:10px 0;line-height:1.5}
+.notify-settings .enable-role small{margin:2px 0 0}
+.notify-settings>.enable-role,.notify-accounts{border-radius:13px;border:1px solid var(--line);background:linear-gradient(115deg,#b8dfff12,#ffffff04);padding-inline:14px}
+.notify-settings .life-heading .text-action{padding-right:0}
+.notify-accounts .enable-role:last-child{border:0}
+.notify-accounts [data-unavailable] small{color:#ffc8ae}
+.notify-settings .channel-warning{margin:0;line-height:1.55}
+.notify-settings .primary{margin-top:4px}
 .activity-modes,.activity-space,.watch-history{margin-top:14px}
 .activity-mode-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 .activity-config .activity-mode-grid .enable-role{min-width:0;min-height:46px;gap:6px;margin:0;padding:7px 11px;border:1px solid #deebff20;border-radius:11px;background:#deebff08;font-size:13px;font-weight:500;line-height:1.45}
@@ -197,6 +207,7 @@ dialog .choice:hover{color:#fff}
 .watch-list .life-heading{gap:6px}
 .watch-list .life-heading .choice{padding-inline:11px}
 .watch-row{border-bottom:1px solid var(--line)}
+.watch-caption,.watch-summary{overflow-wrap:anywhere}
 .watch-link{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;text-align:left;border-radius:0;width:100%;padding:14px 5px 14px 2px}
 .watch-link:hover{background:#ffffff08}
 .watch-link .key-arrow{margin-right:4px}
@@ -230,7 +241,8 @@ dialog .choice:hover{color:#fff}
  .activity-schedule .routine-actions .outline{padding-inline:12px}
 }
 @media(max-width:365px){
- .activity-tabs .choice,.watch-list .choice{font-size:12px}
+ .activity-tabs .choice,.watch-list .choice,.watch-kinds .choice,.notify-modes .choice{font-size:12px}
+ .activity-tabs{padding:3px;gap:2px}
  .activity-config .activity-mode-grid .enable-role{padding-inline:8px;gap:4px}
  .watch-list .life-heading .choice{padding-inline:7px}
  .watch-actions .outline{padding-inline:7px;min-width:55px}

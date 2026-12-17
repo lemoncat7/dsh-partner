@@ -1,25 +1,28 @@
 import { randomUUID } from 'node:crypto'
-import { nativeContext, nativeParameters, propose, validReflectionQuote, type NativeTurn } from './anima-reflection.js'
+import { nativeContext, propose, validReflectionQuote, type NativeTurn } from './anima-reflection.js'
 import type { AnimaRuntime } from './anima-runtime.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { registerScopedTool } from './scoped-tool.js'
+import { SessionTools } from './scoped-tool.js'
+import { toolNames } from './tools/names.js'
+import { reflectionTool, type ReflectionInput } from './tools/reflection.js'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import { httpError } from './http.js'
 import { normalizeWakeAliases } from './room-mention.js'
 import type { Entry } from './shared-state.js'
 import type { Roster } from './roster.js'
-import { moodLabels, type Mood } from './emotion.js'
-import { canStoreExchange, kinds, safeInput, safePassage, type Kind } from './memory.js'
-import type { BrainResult, Reflection } from './mind.js'
-import { canReflectMood, currentCue, distress, reportedInput } from './attunement.js'
+import { canStoreExchange, safeInput } from './memory.js'
+import type { BrainResult } from './mind.js'
+import { currentCue, distress, reportedInput } from './attunement.js'
 import { registerTurnObserver } from './turn-observer.js'
 import { hostLlm } from './host-llm.js'
 import { backgroundActive, turnOutputs, turnPersonas, workRoutes } from './work-route.js'
+import { mentionsBackground } from './background-request.js'
 import { appreciation, conversational, firstText, greeting, recentTask, smallTalk, spokenHistory, withoutNotices } from './conversation-input.js'
 import { habitRequest } from './habits.js'
+import { expectsConcern } from './concern-tool.js'
 import { conversationTime, historyTimes, lastMainExchange, replyTimes } from './conversation-time.js'
 
 const fields = [
@@ -106,7 +109,7 @@ export function roleDescription(entry: Entry, identity: Identity = {}, withTools
   details.push('角色设定描述性格、兴趣和想象。实际经历看记录，任务进度看回执，完成和对方收到是两件事。')
   if (identity.length && lengths[identity.length]) details.push(lengths[identity.length] + '，以当前明确要求为准。')
   if (identity.segmentedReplies) details.push(segmentGuidance)
-  if (withTools && identity.forceBackground!==false) details.push('预计耗时的任务通过 companions_background 直接交给后台。普通短任务前台最多执行三次工具，生图和超出次数的调用由同伴接手。不要轮询、重复执行或自行宣布已启动。')
+  if (withTools && identity.forceBackground!==false) details.push('预计耗时的任务通过 '+toolNames.background+' 直接交给后台。普通短任务前台最多执行三次工具，生图和超出次数的调用由同伴接手。不要轮询、重复执行或自行宣布已启动。')
   if (withTools) details.push('用 generate_image 画你自己时（包括合影、续画和自由创作中你决定画自己时），在 referenceImages 中写 "companion:card" 表示使用你的卡面。其他人物、纯场景或要求不用参考图时不要写。用户的参考照只由系统按本轮明确要求提供。不要猜路径。若工具要求补齐 referenceImages，请保持顺序按提示重试。不要在回复中展示参考图路径。')
   if (identity.narration === false) details.push('避免动作和心理旁白。')
   if (identity.stickersEnabled || identity.shortVoiceReplies) {
@@ -133,7 +136,7 @@ export function world(lore: Lore[], input: string) {
   return lines.join('\n')
 }
 
-interface ActiveInput {
+interface ActiveInput extends ReflectionInput {
   hostStarted?:boolean
   times?:ReadonlyMap<string,number>
   agent?:Agent
@@ -144,16 +147,12 @@ interface ActiveInput {
   signal?: AbortSignal
   continuity?: ReturnType<Roster['nativeWindow']>
   outputDir?:string
-  text: string
-  eligible: boolean
   pending?: Promise<NativeTurn | undefined>
-  native?: NativeTurn
-  request?: Record<string,unknown>
-  hint?: Reflection
   completed?: boolean
 }
 
-export function registerIdentity(ctx: Context, workspace: Workspace, store: Roster, engine?: AnimaRuntime): () => void {
+export function registerIdentity(ctx: Context, workspace: Workspace, store: Roster, engine?: AnimaRuntime, shared?:SessionTools): () => void {
+  const tools=shared??new SessionTools()
   const inputs = new Map<string, ActiveInput>()
   const linked = (id: string) => {
     const binding = store.binding(id)
@@ -259,10 +258,11 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
     const active=inputs.get(id)
     if (!active?.text) return next()
     const input=active.text
-    const first=!active.hostStarted && firstText(options.messages,input)
+    const first=!active.hostStarted && !mentionsBackground(input) && firstText(options.messages,input)
     const praise=appreciation(input)
     const state=recentTask(options.messages,praise)
-    const casual=first && (greeting(input) || praise || distress.test(input))
+    const concern=expectsConcern(input)
+    const casual=first && !concern && (greeting(input) || praise || distress.test(input))
     const native=active.native
     const assess=native && valid(id,native) && validReflectionQuote(input,input)
     const flexible=first && !casual && assess && conversational(input)
@@ -282,7 +282,8 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
       const {sessionId: _session, ...request}=options
       const handover=active.outputDir &&
         '历史交接和结果不代表新请求，不主动重做或补发。保留必要的正文和说明。用脚本或转换工具制作的成品保存在本轮目录 '+active.outputDir+'/（按需创建），用 present 指定成品；若无法使用 present，每个成品单独写一行 ATTACHMENT: 工作区相对路径。不要列原件、临时文件、参考图或旧文件。'
-      return this.stream({...request,messages:withoutNotices(request.messages),system:[options.system,persona,state,handover].filter(Boolean).join('\n')})
+      const guidance=active.agent && tools.guidance(active.agent)
+      return this.stream({...request,messages:withoutNotices(request.messages),system:[options.system,persona,state,handover,guidance].filter(Boolean).join('\n')})
     }
     if (social) {
       const reaction=native && assess ? {
@@ -299,7 +300,8 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
           } catch { /* A bad assessment must never replace the spoken answer. */ }
         },
       }:undefined
-      return smallTalk(this,options,text,input,state,reaction,flexible?host:undefined,spoken.history)
+      const actions=flexible && active.agent?tools.guidance(active.agent,'handoff'):undefined
+      return smallTalk(this,options,text,input,state,reaction,flexible?host:undefined,spoken.history,actions)
     }
     return host()
   })
@@ -362,65 +364,28 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
         active.continuity=undefined
         active.localOnly=true
       }
-      if (active) active.completed=true
+      if (active) {
+        active.completed=true
+        // Confirmed speech was projected locally by the work router, so
+        // there is no second model request to consume this assembly.
+        if (active.agent && workRoutes.get(active.agent)?.voice?.transcript) active.delivered=true
+      }
       return active
     }, abandon, id => {
       const active=inputs.get(id)
       if (active) active.admitted=true
     })
-  // Optional, step-scoped host tool. Proposals never write during a tool
-  // call. Only the completed turn may accept them, after rechecking its quote.
-  const reflection = ctx.inject(['tools'], scope => {
-    function visible(agent?:Agent) {
-      const session=agent?.session
-      if (!session || session.header?.origin==='subagent' || !inputs.has(session.id)) return false
-      const binding=linked(session.id)
-      if (!binding) return false
-      const allowed=store.capabilities(binding.id)
-      if (engine?.enabled) return allowed.memory && !!inputs.get(session.id)?.eligible
-      return allowed.emotion || allowed.memory
-    }
-    return registerScopedTool(scope.tools,{
-      name: 'companions_reflect',
-      description: engine?.enabled
-        ? '按当前伙伴设定和本轮用户原话，提交一次简短意图和自身情绪。quote 必须逐字连续。没有依据的关系变化为零，拒绝、玩笑或纠正不代表关系受损。仅在明确要求记住或更新时给出 fact 和 key。不能记录凭据、临时任务、他人的话或虚构内容。'
-        : '根据人物设定、彼此关系和当轮语境判断伙伴自己的反应。有明确依据时才记录明显的心情变化，或提出值得保留的用户原话。quote 必须是本轮用户原话中的连续短句。不要引用密码、他人、虚构、临时情绪或操作指令。mood 不照抄用户的情绪，不因玩笑、拒绝或纠正推断关系受损。kind 仅提出待用户确认的记忆。普通对话无需调用，不能修改好感度。每轮至多一次。',
-      parameters: { type: 'object', additionalProperties: false, required: ['quote'], properties: {
-        quote: {type:'string',minLength:engine?.enabled?1:3,maxLength:160}, mood: {type:'string',enum:Object.keys(moodLabels)},
-        kind: {type:'string',enum:[...kinds]},
-        ...(engine?.enabled && nativeParameters),
-      } },
-      output: { schema: {type:'string'}, render: (_args, value) => [{type:'text',text:String(value)}] },
-      presentCall: () => ({card:'generic',title:'整理相处感受'}),
-      async execute(raw, exec) {
-        exec.signal.throwIfAborted()
-        const session = exec.agent?.session
-        const binding = session && linked(session.id)
-        const active = session && inputs.get(session.id)
-        if (!active || !binding || !visible(exec.agent)) throw Error('只能用于当前伙伴的主会话。')
-        const data = raw as Record<string,unknown>
-        const quote = data?.quote
-        if (typeof quote !== 'string' || (active.native
-          ? !active.eligible || !validReflectionQuote(active.text,quote)
-          : !safeInput(active.text) || !safePassage(quote) || !active.text.includes(quote))) throw Error('需要本轮用户原话中的安全短句。')
-        if (active.hint) return '本轮已有记录。'
-        if (active.native && valid(session!.id,active.native)) {
-          const proposal=propose(data,active.text,quote,active.native)
-          active.hint=proposal.hint
-          active.request=proposal.request
-          return proposal.hint.kind ? '已暂存，待用户确认后才能使用。' : '已暂存，将在本轮回复完成后提交。'
-        }
-        if (engine?.enabled) throw Error('本轮未开启记录或资料已经变更。')
-        const allowed = store.capabilities(binding.id)
-        const hint: Reflection = { quote }
-        const cue = currentCue(active.text)
-        if (allowed.emotion && typeof data.mood === 'string' && Object.hasOwn(moodLabels,data.mood) && canReflectMood(cue, data.mood)) hint.mood = data.mood as Mood
-        if (allowed.memory && !cue.temporary && kinds.includes(data.kind as Kind)) hint.kind = data.kind as Kind
-        if (!hint.mood && !hint.kind) throw Error('请检查记录类型与当前开关。')
-        active.hint = hint
-        return '已暂存，本轮完成后处理。记忆提议须用户确认后才能引用。'
-      },
-    }, visible)
-  })
-  return () => { stopped=true; turnPersonas.delete(ctx); reflection?.dispose(); stream(); enrich(); observer(); inputs.clear(); section() }
+  tools.add(reflectionTool(engine,valid,agent=>{
+    const {session}=agent
+    if (!session || session.header?.origin==='subagent') return
+    const active=inputs.get(session.id)
+    if (!active) return
+    const binding=linked(session.id)
+    if (!binding) return
+    const allowed=store.capabilities(binding.id)
+    if (engine?.enabled ? allowed.memory && active.eligible : allowed.emotion || allowed.memory)
+      return {sid:session.id,active,allowed}
+  }))
+  const detach=shared?undefined:tools.mount(ctx)
+  return () => { stopped=true; turnPersonas.delete(ctx); detach?.(); stream(); enrich(); observer(); inputs.clear(); section() }
 }

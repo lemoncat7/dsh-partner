@@ -205,18 +205,37 @@ test('observed background state tracks the actual job and authorization within o
   assert.equal(backgroundActive(agent),false)
 })
 
+test('QQ background observation is scoped to the verified speaker, bot, group, agent and companion',()=>{
+  const agent={}
+  const route={group:true,verifiedGroupOwner:true,groupOwner:'["g","bot","a"]',partner:'cat',requestId:'companions-qq-1'}
+  workRoutes.set(agent,route)
+  const end=observeBackground(agent,()=>true)
+  assert.ok(backgroundActive(agent))
+  for(const scope of [{group:false},{verifiedGroupOwner:false},{partner:'dog'},{groupOwner:'["g","bot","b"]'},
+      {groupOwner:'["g","other","a"]'},{groupOwner:'["h","bot","a"]'}]) {
+    workRoutes.set(agent,{...route,...scope})
+    assert.equal(backgroundActive(agent),false)
+  }
+  workRoutes.set(agent,{...route,requestId:'companions-qq-2'})
+  assert.ok(backgroundActive(agent))
+  assert.equal(backgroundActive({}),false)
+  end()
+  assert.equal(backgroundActive(agent),false)
+})
+
 test('QQ group uses local seconds, the last public reply and the real message time even after a queue delay',t=>{
   t.mock.method(Date,'now',()=>midnight+65_000)
   const at=midnight-115_000
   const group={entry:{id:'new-test',name:'星弦'},identity:{},audience:'group',zone:'Asia/Shanghai',notes:[],
     history:[],prompt:'我也要参加',group:{at,trigger:'ambient'},
-    attention:{addressed:false,reason:'测试',context:['当前发言者：群友2','伙伴回复群友1：好的','群友2：怎么报名'],
+    attention:{addressed:false,reason:'测试',peer:'群友2',context:['当前发言者：群友2','伙伴回复群友1：好的','群友2：怎么报名'],
       timeline:[{kind:'self',at:at-21_000},{kind:'member',at:at-3000}]}}
   const prepared=channelPrompt(group,'local','mock')
-  assert.match(prepared.system,/本条 QQ 消息时间 2026-12-15 00:00:05。发言时距你上次在本群回复约 21 秒/)
+  assert.match(prepared.system,/发言时距你上次在本群回复约 21 秒/)
   assert.doesNotMatch(prepared.system,/没有可核实|Asia\/Shanghai/)
-  const data=JSON.parse(prepared.messages[0].content[0].text)
-  assert.deepEqual(data.本群短期上下文,['当前发言者：群友2','2026-12-14 23:59:44 伙伴回复群友1：好的','2026-12-15 00:00:02 群友2：怎么报名'])
+  assert.deepEqual(prepared.messages[0].content[0].text.split('\n'),[
+    '【群聊历史】','#1 2026-12-14 23:59:44 伙伴回复群友1：好的','#2 2026-12-15 00:00:02 群友2：怎么报名',
+    '','【当前群内发言】','2026-12-15 00:00:05 群友2：我也要参加'])
   group.attention.timeline[0].at=at+2000
   assert.doesNotMatch(channelPrompt(group,'local','mock').system,/距你上次/)
   group.attention.timeline.pop()

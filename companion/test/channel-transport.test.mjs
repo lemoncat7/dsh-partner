@@ -70,7 +70,7 @@ function mockBot(t, overrides = {}, attend, rejectGroup) {
   const original = globalThis.WebSocket
   globalThis.WebSocket = Socket
   t.mock.method(globalThis, 'fetch', async () => { throw Error('Unexpected HTTP request') })
-  const api = createTransport({ ...defaults, ...overrides }, 'fake', Date.now(), undefined, undefined, attend, rejectGroup)
+  const api = createTransport({ ...defaults, ...overrides }, 'fake', {attend,rejectGroup})
   t.after(() => { api.close(); globalThis.WebSocket = original })
   return { api, calls, actions, emit: value => socket.emit(value), drop:()=>socket.close(),
     sends: () => calls.filter(r => r.action.startsWith('send_')) }
@@ -83,7 +83,7 @@ test('QQ operations require a pinned, running transport and explicit live grants
   const {api,calls,actions,sends}=mockBot(t,config)
   actions.send_like={}
   let active=true,reads=0
-  const runtime=new ChannelRuntime({}, {channels:{active:()=>{reads++;return active}}},config,{createTransport:()=>api})
+  const runtime=new ChannelRuntime({}, {channels:{active:()=>{reads++;return active}}},config,{services:{createTransport:()=>api}})
   const like=(version=3)=>runtime.qqCall(version,'send_like',{user_id:+peer},signal(),allow)
   await assert.rejects(like())
   const running=runtime.run('fake')
@@ -252,6 +252,104 @@ function voiceBot(t,overrides={},attend) {
   return {...mock,incoming}
 }
 
+const speech={data:Buffer.from('ID3-demo'.padEnd(64,'x')),continuing:false,
+  file:{kind:'file',path:'',mediaType:'audio/mpeg',name:'语音.mp3'}}
+test('QQ TTS uses a single record with the actual owner or room and consumes the original permit',async t=>{
+  const {api,calls,incoming,sends}=voiceBot(t)
+  await api.validate(signal())
+  const dm=await incoming(),room=await incoming('语音回复',group)
+  const send=e=>api.sendAudio(e,speech,signal(),allow)
+  await assert.rejects(send({...dm}))
+  assert.equal(await send(dm),'-9')
+  await assert.rejects(send(dm))
+  await assert.rejects(api.send(dm,'不重复发文字',signal(),allow))
+  assert.equal(await send(room),'10')
+  assert.throws(()=>api.reserveCompletion(room))
+  const message=[{type:'record',data:{file:'base64://'+speech.data.toString('base64')}}]
+  assert.deepEqual(sends(),[{action:'send_private_msg',params:{user_id:+peer,message}},
+    {action:'send_group_msg',params:{group_id:+group,message}}])
+  assert.ok(!calls.some(c=>c.action.includes('ai_record')))
+})
+
+test('group TTS on a BGE follow-up checks the original owner and the current topic',async t=>{
+  const guest=567890
+  let current=true,trigger='continuation',id=770
+  const {api,actions,emit,sends}=voiceBot(t,{attentionGroups:[group],communityGroups:[group]},
+    ()=>({addressed:false,context:[],reason:'群聊',valid:()=>current,decision:Promise.resolve(trigger)}))
+  actions.get_group_member_info=params=>params
+  await api.validate(signal())
+  const incoming=async(sender=+peer)=>{
+    emit(groupEvent(++id,{user_id:sender,sender:{user_id:sender},message:[qqText('那你再说一遍给我听')]}))
+    const {messages:[event]}=await api.poll(undefined,signal())
+    assert.ok(event)
+    return event
+  }
+  const send=event=>api.sendAudio(event,speech,signal(),allow)
+  const event=await incoming()
+  assert.equal(event.attention.trigger,'continuation')
+  await assert.rejects(send({...event}))
+  assert.equal(await send(event),'10')
+  await assert.rejects(send(event))
+  await assert.rejects(send(await incoming(guest)))
+  trigger='gray'
+  await assert.rejects(send(await incoming(guest)))
+  await send(await incoming())
+  trigger='continuation'
+  const stale=await incoming()
+  actions.get_group_member_info=params=>{current=false;return params}
+  await assert.rejects(send(stale))
+  assert.deepEqual(sends().map(c=>[c.params.group_id,c.params.message[0].type]),[[+group,'record'],[+group,'record']])
+})
+
+test('every-owner mode permits a single TTS reply without a mention in that room',async t=>{
+  const {api,emit,sends}=voiceBot(t,{allGroups:[group]})
+  await api.validate(signal())
+  emit(groupEvent(789,{message:[qqText('我想听听你的声音')]}))
+  const {messages:[event]}=await api.poll(undefined,signal())
+  assert.equal(event.ordinary,true)
+  assert.equal(await api.sendAudio(event,speech,signal(),allow),'10')
+  await assert.rejects(api.sendAudio(event,speech,signal(),allow))
+  assert.deepEqual(sends().map(c=>[c.params.group_id,c.params.message[0].type]),[[+group,'record']])
+})
+
+test('a continuing TTS reply permits follow-up text but never another native QQ conversion',async t=>{
+  const {api,incoming,sends}=voiceBot(t)
+  await api.validate(signal())
+  const first=await incoming()
+  const audio=api.sendAudio(first,{...speech,continuing:true},signal(),allow)
+  await assert.rejects(api.sendAudio(first,speech,signal(),allow))
+  await audio
+  await api.send(first,'试听完了。',signal(),allow)
+  assert.deepEqual(sends().map(c=>c.params.message[0].type),['record','text'])
+})
+
+test('QQ TTS checks the live conversation, refuses background grants and never restores an uncertain send',async t=>{
+  const {api,actions,incoming,sends}=voiceBot(t)
+  await api.validate(signal())
+  const send=e=>api.sendAudio(e,speech,signal(),allow)
+  const dm=await incoming(),completion=api.reserveCompletion(dm)
+  await assert.rejects(send(dm))
+  await assert.rejects(send(completion))
+  const room=await incoming('请说一声',group)
+  actions.get_group_list=[]
+  await assert.rejects(send(room))
+  assert.deepEqual(sends(),[])
+  for(const response of [{message_id:0}, {}, Object.assign(Error('async'),{retcode:1})]){
+    const event=await incoming()
+    actions.send_private_msg=response
+    await assert.rejects(send(event),error=>!error.sendRejected)
+    await assert.rejects(send(event))
+    await assert.rejects(api.send(event,'不补发',signal(),allow))
+  }
+  assert.equal(sends().length,3)
+  actions.send_private_msg=Object.assign(Error('unsupported'),{retcode:404})
+  const rejected=await incoming('发来听听')
+  await assert.rejects(send(rejected),error=>error.sendRejected===true)
+  actions.send_private_msg={message_id:12}
+  await api.send(rejected,'回文字。',signal(),allow)
+  assert.equal(sends().at(-1).params.message[0].type,'text')
+})
+
 test('QQ voice catalog is a bounded, read-only projection of a saved group, with no send permit',async t=>{
   const {api,calls,actions,sends}=voiceBot(t,{groupReplies:false,replyVoiceEnabled:false})
   await assert.rejects(api.listVoices(group,signal()))
@@ -343,7 +441,7 @@ test('QQ voice cannot use authority acquired after receipt, an empty voice or an
   assert.ok(!calls.some(c=>c.action.includes('ai_')))
 })
 
-test('a group visitor or an unaddressed owner cannot trigger native speech',async t=>{
+test('only the admitted owner can send TTS and an ambient message never forces native QQ speech',async t=>{
   const guest=567890
   const {api,actions,emit,sends,calls}=voiceBot(t,{attentionGroups:[group],communityGroups:[group]},
     (_group,_text,_sender,recipient)=>({addressed:recipient==='mention',context:[],reason:'群聊',valid:()=>true}))
@@ -353,8 +451,14 @@ test('a group visitor or an unaddressed owner cannot trigger native speech',asyn
   emit(groupEvent(711,{message:[qqText('发条语音')]}))
   const {messages}=await api.poll(undefined,signal())
   assert.equal(messages.length,2)
-  for (const event of messages) await api.send(event,'普通文字',signal(),allow)
-  assert.deepEqual(sends().map(c=>c.action),['send_group_msg','send_group_msg'])
+  await assert.rejects(api.sendAudio(messages[0],speech,signal(),allow))
+  await api.send(messages[0],'普通文字',signal(),allow)
+  await api.sendAudio(messages[1],speech,signal(),allow)
+  await assert.rejects(api.sendAudio(messages[1],speech,signal(),allow))
+  emit(groupEvent(712,{message:[qqText('发条语音')]}))
+  const next=await api.poll(undefined,signal())
+  await api.send(next.messages[0],'普通文字',signal(),allow)
+  assert.deepEqual(sends().map(c=>c.params.message.at(-1).type),['text','record','text'])
   assert.ok(!calls.some(c=>c.action.includes('ai_')))
 })
 
@@ -533,6 +637,60 @@ test('short paragraphs use a single permit and a single sender mention, keeping 
   }
 })
 
+async function privateBubbles(t) {
+  const {api,emit,sends}=mockBot(t,{accountId:bot})
+  await api.validate(signal())
+  let id=0
+  return async (value,expected,enabled=true)=>{
+    emit(qqEvent(++id))
+    const {messages:[event]}=await api.poll(undefined,signal())
+    const start=sends().length
+    await api.send(event,value,signal(),allow,undefined,enabled)
+    assert.deepEqual(sends().slice(start),expected.map(text=>({
+      action:'send_private_msg',params:{user_id:+peer,message:[qqText(text)]},
+    })),value)
+  }
+}
+
+test('QQ private replies split short paragraphs with inline code and skip empty bubbles only when enabled',async t=>{
+  const check=await privateBubbles(t)
+  const parts=['我看到了。','这个字段是 `kind: topic`。','你再试一下？']
+  const text=parts.join('\n\n')
+  await check(text,parts)
+  await check(parts.join('\r\n\r\n'),parts)
+  await check(parts[1],[parts[1]])
+  await check(text,[text],false)
+})
+
+test('QQ private replies keep casual punctuation in the intended bubbles',async t=>{
+  const check=await privateBubbles(t)
+  for (const first of ['等我一下~','给你一颗心 <3','我猜 2 < 3，4 > 1','|ω･) 偷偷看看']) {
+    await check(first+'\n我回来啦！',[first,'我回来啦！'])
+  }
+})
+
+test('QQ private replies preserve documents and inline code spanning multiple lines',async t=>{
+  const check=await privateBubbles(t)
+  for (const text of [
+    '看这里。\n\n```js\nconst n = 1\n```',
+    '~~~js\nconst n = 1\n~~~',
+    '改成 `kind:\n topic` 就好。',
+    '顺序别乱。\n1. 先保存\n2. 再打开',
+    '| 名字 | 数量 |\n| --- | --- |\n| 苹果 | 3 |',
+  ]) await check(text,[text])
+})
+
+test('QQ private segmentation respects the 600 character, 200 per line and eight bubble limits',async t=>{
+  const check=await privateBubbles(t)
+  const full='短'.repeat(200)
+  const exact=[full,full,full.slice(2)]
+  const eight=Array.from({length:8},(_,i)=>'短句'+i)
+  await check(exact.join('\n'),exact)
+  await check(eight.join('\n'),eight)
+  for (const text of [exact.join('\n')+'字',full+'字\n下一句',[...eight,'第九句'].join('\n')])
+    await check(text,[text])
+})
+
 test('a missing receipt or revoked permission stops a segmented reply without resending an earlier part',async t=>{
   const {api,emit,sends,actions}=mockBot(t)
   await api.validate(signal())
@@ -694,7 +852,7 @@ test('QQ face changes revoke queued frames and foreground and background grants 
   assert.equal(sends().length,1)
 })
 
-test('QQ every owner message means plain owner text in the chosen room, without relays or completion grants',async t=>{
+test('QQ every-owner mode binds a single completion to that room and never grants a relay',async t=>{
   const original=globalThis.WebSocket
   let now=Date.now()
   t.mock.method(Date,'now',()=>now)
@@ -727,8 +885,11 @@ test('QQ every owner message means plain owner text in the chosen room, without 
     ['今天好冷',true],['今天好冷啊',true],['群里见',undefined],['今天好冷',true],['你好',undefined],
   ])
   const [first,relay,explicit,stale,direct]=messages
+  const result=api.reserveCompletion(first)
   assert.throws(()=>api.reserveCompletion(first),/后台回复/)
   await api.send(first,'我带了围巾',signal(),allow)
+  await api.send(result,'已经拿到围巾了',signal(),allow)
+  await assert.rejects(api.send(result,'重复',signal(),allow))
   await assert.rejects(api.send(first,'重复',signal(),allow))
   await assert.rejects(api.send(relay,'接着说',signal(),allow,other.api),/接话/)
   await assert.rejects(other.api.send(relay,'不准转发',signal(),allow))
@@ -740,7 +901,7 @@ test('QQ every owner message means plain owner text in the chosen room, without 
   assert.deepEqual((await api.poll(undefined,signal())).messages,[])
   await assert.rejects(api.send(stale,'已撤回',signal(),allow))
   await api.send(direct,'私聊不受影响',signal(),allow)
-  assert.deepEqual(sends().map(s=>s.action),['send_group_msg','send_group_msg','send_private_msg'])
+  assert.deepEqual(sends().map(s=>s.action),['send_group_msg','send_group_msg','send_group_msg','send_private_msg'])
 })
 
 test('QQ live login tolerates a stale room, probes stay strict and route failures are isolated per batch', async t => {
@@ -1085,6 +1246,23 @@ async function wechatDelivery(t, fail=()=>false) {
   const receive=async()=>(await api.poll(undefined,signal())).messages[0]
   return {api,receive,sent,uploads,bodies,image,file,photo,document}
 }
+
+test('iLink TTS delivers a single encrypted audio attachment using the originating DM context',async t=>{
+  const {api,receive,sent,uploads,file}=await wechatDelivery(t)
+  const event=await receive()
+  await receive()
+  const audio={...speech,file:{...speech.file,path:file.path}}
+  await writeFile(file.path,speech.data)
+  await assert.rejects(api.sendAudio({...event,context:'new'},audio,signal(),allow))
+  assert.deepEqual(await api.sendAudio(event,audio,signal(),allow),{confirmed:true})
+  await assert.rejects(api.sendAudio(event,audio,signal(),allow))
+  await assert.rejects(api.send(event,'再次发送',signal(),allow))
+  assert.equal(sent.length,1)
+  assert.equal(sent[0].context_token,'ctx-1')
+  assert.equal(sent[0].to_user_id,'owner')
+  assert.equal(sent[0].item_list[0].file_item.file_name,'语音.mp3')
+  assert.equal(uploads[0].rawfilemd5,createHash('md5').update(speech.data).digest('hex'))
+})
 
 test('iLink delivers segmented text followed by encrypted image and document to the exact owner context',async t=>{
   const {api,receive,sent,uploads,bodies,image,file,photo,document}=await wechatDelivery(t)

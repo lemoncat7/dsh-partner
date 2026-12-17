@@ -18,6 +18,23 @@ const partner=i=>'new-peer-'+i
 const names=['望舒','清风','白露','霜月']
 const at=qq=>({type:'at',data:{qq}})
 const text=value=>({type:'text',data:{text:value}})
+
+// Check the rendered model input. Only normalize the wall clock so that
+// missing timestamps, reordered rows and misplaced sticker data still fail.
+function dialogue(request) {
+  const message=request.messages.at(-1)
+  assert.equal(message.role,'user')
+  const block=message.content.at(-1)
+  assert.equal(block.type,'text')
+  const body=block.text.replace(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/gu,'[时间]')
+  assert.match(body,/^(?:【群聊历史】\n.+\n\n)?【当前群内发言】\n\[时间\] [^\n]+：[^\n]+$/su)
+  return body
+}
+
+function assertCurrent(request,author,prompt) {
+  assert.equal(dialogue(request).split('\n').at(-1),'[时间] '+author+'：'+prompt)
+}
+
 async function wait(check){
   for(let n=0;n<300;n++){
     if(check())return
@@ -71,10 +88,10 @@ async function fixture(t,connections,respond,onRecord,journal,native,nativeGroup
     }},
   }
   const roster=new Roster(':memory:')
-  const channels=new Channels({get:k=>services[k]},roster,undefined,undefined,event=>{
+  const channels=new Channels({get:k=>services[k]},roster,{feed:event=>{
     records.push(event)
     return onRecord?.(event)
-  },event=>{directRecords.push(event)},journal,native,nativeGroup,undefined,model)
+  },directFeed:event=>{directRecords.push(event)},journal,native,nativeGroup,model})
   t.after(()=>{
     channels.close()
     for(const client of server.clients)client.terminate()
@@ -231,10 +248,11 @@ test('the next short QQ question carries one public turn only and cannot start a
   await idle()
   assert.deepEqual(sends.map(s=>s.account),[bot(0),bot(0),bot(0)])
   assert.deepEqual(sends[1].params.message.filter(p=>p.type==='at'),[at(owner)])
-  assert.deepEqual(JSON.parse(prompts[1].messages[0].content[0].text),
-    {上一轮提问:'这周天气如何？',你在本群的回答:'这周会下雨。',本人追问:'那下周呢？'})
+  assert.equal(dialogue(prompts[1]),
+    '【群聊历史】\n本人：这周天气如何？\n伙伴回复本人：这周会下雨。\n\n【当前群内发言】\n[时间] 本人：那下周呢？')
+  assert.match(prompts[1].system,/\{"speak":false\}/u)
   assert.doesNotMatch(prompts[1].system,/同群可接话|专属昵称/)
-  assert.equal(prompts[2].messages[0].content[0].text,'第三个请求')
+  assertCurrent(prompts[2],'本人','第三个请求')
   assert.equal(roster.revision,baseline)
 })
 
@@ -268,7 +286,11 @@ test('newer owner intent wins across accounts, another speaker or a privacy requ
   emit(1,31,[bot(1)],'到此为止')
   await wait(()=>sends.length>=7)
   await idle()
-  assert.deepEqual(prompts.slice(4).map(p=>p.messages[0].content[0].text),['这个不要记住','新的话题','到此为止'])
+  assert.equal(prompts.length,7)
+  assertCurrent(prompts[4],'本人','这个不要记住')
+  assertCurrent(prompts[5],'本人','新的话题')
+  assert.doesNotMatch(dialogue(prompts[5]),/这个不要记住/)
+  assert.equal(dialogue(prompts[6]),'【当前群内发言】\n[时间] 本人：到此为止')
 })
 
 test('follow-up authorization is time limited, never follows a multi-at, and is scoped to an exact socket and room',t=>{
@@ -318,7 +340,7 @@ test('a completed handoff cannot cycle, grant follow-up, repeat on replay, or tu
   assert.equal(prompts.length,3)
   assert.deepEqual(sends.map(s=>s.params.message.filter(p=>p.type==='at').map(p=>p.data.qq)),
     [[owner,bot(1)],[owner],[owner]])
-  assert.equal(prompts[2].messages[0].content[0].text,'结束')
+  assertCurrent(prompts[2],'本人','结束')
   await call(1,'disable')
   await call(1,'save',{...configs[1],senderId:bot(0)})
   await assert.rejects(call(1,'enable'),/本人 QQ 号/)
@@ -375,7 +397,8 @@ test('only a direct, unique owner call or explicit continuation is admitted; pas
   assert.equal(prompts.length,3)
   assert.ok(sends.slice(0,2).every(s=>s.params.message.filter(p=>p.type==='at').length===1))
   assert.doesNotMatch(JSON.stringify(prompts.slice(0,2)),/私人设定|专属昵称|一起长大的老友|同群可接话/)
-  assert.equal(JSON.parse(prompts[1].messages[0].content[0].text).上一轮提问,'望舒，这周去哪？')
+  assert.match(dialogue(prompts[1]),/^【群聊历史】\n本人：望舒，这周去哪？\n伙伴回复本人：一起出发。/)
+  assertCurrent(prompts[1],'本人','你接着讲')
   assert.equal(roster.mind(partner(0)).notes.length,0)
 })
 
@@ -388,7 +411,7 @@ test('a direct name wins over a different partner’s pending question, and ties
   await wait(()=>sends.length===2)
   await idle()
   assert.equal(sends[1].account,bot(1))
-  assert.equal(prompts[1].messages[0].content[0].text,'清风你觉得呢？')
+  assertCurrent(prompts[1],'本人','清风你觉得呢？')
   const {entry,version}=roster.channelProfile(partner(0))
   roster.change('save',{entry:{...entry,name:'清风'},version},'')
   let now=Date.now()+31_000
@@ -398,7 +421,7 @@ test('a direct name wins over a different partner’s pending question, and ties
   await wait(()=>sends.length>=3)
   await idle()
   assert.equal(prompts.length,3)
-  assert.equal(prompts[2].messages[0].content[0].text,'结束')
+  assertCurrent(prompts[2],'本人','结束')
 })
 
 test('direct continuity is always explicit, never uses pre-grant history, and cannot enter a QQ group',async t=>{
@@ -593,7 +616,6 @@ const community={attentionGroups:[group],communityGroups:[group]}
 const guest='450002'
 const say=value=>JSON.stringify({speak:true,text:value})
 const quiet=JSON.stringify({speak:false})
-const currentRequest=input=>JSON.parse(input.messages.at(-1).content[0].text)
 
 test('community QQ shares public multi-speaker context, silently declines a turn and addresses the real sender',async t=>{
   const {emit,idle,prompts,sends,records,recent,memberChecks}=await fixture(t,[community],
@@ -613,13 +635,14 @@ test('community QQ shares public multi-speaker context, silently declines a turn
   await wait(()=>sends.length===3)
   await idle()
   assert.equal(prompts.length,4)
-  const request=currentRequest(prompts[2])
-  assert.equal(request.群友当前发言,'那还要带什么？')
-  const stamp=/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} /
-  assert.ok(request.本群短期上下文.slice(1).every(line=>stamp.test(line)))
-  assert.deepEqual(request.本群短期上下文.map(line=>line.replace(stamp,'')),['当前发言者：群友2','群友1：大家觉得周末去哪儿玩?',
-    '伙伴回复群友1：先确定一下路线。','群友2：我也想去山里走走'])
-  assert.ok(currentRequest(prompts[3]).本群短期上下文.some(line=>line.includes('再带件雨衣')))
+  for(const request of prompts.slice(0,3))assert.match(request.system,/"speak":false.*"speak":true/)
+  assert.equal(dialogue(prompts[2]),[
+    '【群聊历史】','#1 [时间] 群友1：大家觉得周末去哪儿玩?',
+    '#2（回复 #1） [时间] 伙伴回复群友1：先确定一下路线。','#3 [时间] 群友2：我也想去山里走走',
+    '','【当前群内发言】','[时间] 群友2：那还要带什么？',
+  ].join('\n'))
+  assert.match(dialogue(prompts[3]),/伙伴回复群友2：再带件雨衣。/)
+  assertCurrent(prompts[3],'群友2','那就周六早上集合')
   assert.doesNotMatch(JSON.stringify(prompts),/450002|230001|120001|340001|专属昵称|私人设定|一起长大的老友/)
   assert.deepEqual(sends.map(s=>s.params.message),[
     [at(owner),text(' '),text('先确定一下路线。')],[at(guest),text(' '),text('再带件雨衣。')],[at(guest),text(' '),text('好，到时见。')]])
@@ -628,7 +651,7 @@ test('community QQ shares public multi-speaker context, silently declines a turn
   assert.deepEqual(recent().map(r=>r.prompt),['大家觉得周末去哪儿玩？'])
 })
 
-test('an acknowledged public question anchors one tool-free answer without becoming a shared identity fact',async t=>{
+test('a BGE-linked follow-up is ordinary speech even on a standalone text-only host',async t=>{
   const frames=[]
   const model={enable(){},close(){},status:()=>({phase:'ready'}),
     decide:async input=>{
@@ -637,7 +660,7 @@ test('an acknowledged public question anchors one tool-free answer without becom
     }}
   const answer='在呀[QQ 表情 呲牙]，喊我有什么事？'
   const {emit,idle,prompts,sends,recent,roster}=await fixture(t,[{...community,facesEnabled:true}],
-    (_,n)=>[answer,say('听到了。'),quiet][n-1],undefined,undefined,undefined,undefined,model)
+    (_,n)=>[answer,'听到了。','那你先忙。'][n-1],undefined,undefined,undefined,undefined,model)
   roster.publicGuidance=async()=>'Public Brain style'
   emit(0,2221,[bot(0)],'小伙伴在吗')
   await wait(()=>sends.length===1)
@@ -651,17 +674,76 @@ test('an acknowledged public question anchors one tool-free answer without becom
   assert.equal(prompts.length,2)
   const turn=prompts[1]
   assert.match(turn.system,/Public Brain style/)
-  assert.match(turn.system,/上一句刚回复了当前发言者/)
+  assert.match(turn.system,/只输出 \{"speak":false\}/u)
+  assert.doesNotMatch(turn.system,/"speak":true/)
   assert.doesNotMatch(turn.system,/本轮群中没有人明确点你|明确 @ 你/)
-  assert.match(currentRequest(turn).本群短期上下文.at(-1),/伙伴回复群友1：.*喊我有什么事/)
-  assert.equal(currentRequest(turn).群友当前发言,'就想听你说句话')
+  assert.equal(dialogue(turn),[
+    '【群聊历史】','#1 [时间] 群友1对伙伴：小伙伴在吗',
+    '#2（回复 #1） [时间] 伙伴回复群友1：'+answer.normalize('NFKC'),
+    '','【当前群内发言】','[时间] 群友1：就想听你说句话',
+  ].join('\n'))
   assert.deepEqual(turn.tools,[])
   assert.doesNotMatch(JSON.stringify(turn),/专属昵称|一起长大的老友|230001|120001/)
   assert.deepEqual(sends[1].params.message,[at(owner),text(' '),text('听到了。')])
   emit(0,2223,[],'今晚我还有别的事')
   await wait(()=>prompts.length===3)
   await idle()
-  assert.equal(sends.length,2)
+  assert.equal(sends.length,3)
+})
+
+test('a guest continuation may stay silent and resume from the last actual QQ reply without a second model call',async t=>{
+  const turns=[]
+  const nativeGroup=async job=>{
+    turns.push(job)
+    return {reply:job.prepared??'可以，想看哪张？',guard:job.guard}
+  }
+  const model={enable(){},close(){},status:()=>({phase:'ready'}),
+    decide:async()=>({route:'gray',score:.73,linked:'self',linkedIndex:1})}
+  const {emit,idle,prompts,sends,records,call}=await fixture(t,[community],
+    (_,i)=>i===1?quiet:'好，就第二张。',undefined,undefined,undefined,nativeGroup,model)
+  emit(0,2231,[bot(0)],'能看看你的画吗？',guest)
+  await wait(()=>sends.length===1)
+  await idle()
+  emit(0,2232,[],'等我想想',guest)
+  await wait(()=>prompts.length===1)
+  await idle()
+  assert.match(prompts[0].system,/\{"speak":false\}/u)
+  assert.doesNotMatch(prompts[0].system,/"speak":true/)
+  assert.match((await call(0,'list')).channels[0].message,/旁听/)
+  assert.equal(turns.length,1)
+  assert.equal(sends.length,1)
+  assert.equal(records.length,1)
+  emit(0,2233,[],'第二张可以吗？',guest)
+  await wait(()=>sends.length===2)
+  await idle()
+  assert.equal(prompts.length,2)
+  assert.equal(dialogue(prompts[1]),[
+    '【群聊历史】','#1 [时间] 群友1对伙伴：能看看你的画吗?',
+    '#2（回复 #1） [时间] 伙伴回复群友1：可以,想看哪张?','#3 [时间] 群友1：等我想想',
+    '','【当前群内发言】','[时间] 群友1：第二张可以吗？',
+  ].join('\n'))
+  assert.deepEqual(turns.map(job=>[job.input.group.trigger,job.prepared]),[
+    ['mention',undefined],['continuation','好，就第二张。'],
+  ])
+  assert.deepEqual(records.map(r=>r.reply),['可以，想看哪张？','好，就第二张。'])
+  assert.deepEqual(sends[1].params.message,[at(guest),text(' '),text('好，就第二张。')])
+})
+
+test('an ambient group turn requires a boolean opt-in even when the local scorer recommends speaking',async t=>{
+  const model={enable(){},close(){},status:()=>({phase:'ready'}),
+    decide:async()=>({route:'reply',score:.98})}
+  const answers=['未经选择的文字','{"speak":"true","text":"字符串"}',quiet,say('我也想去。')]
+  const {emit,idle,prompts,sends,records}=await fixture(t,[community],
+    (_,i)=>answers[i-1],undefined,undefined,undefined,undefined,model)
+  for(const [i,prompt] of ['周六有画展','还有夜场','展馆在河边','谁想一起去？'].entries()){
+    emit(0,2241+i,[],prompt,guest)
+    await wait(()=>prompts.length===i+1)
+    await idle()
+    assert.match(prompts[i].system,/"speak":false.*"speak":true/)
+    assertCurrent(prompts[i],'群友1',prompt)
+    assert.equal(sends.length,i===3?1:0)
+  }
+  assert.deepEqual(records.map(r=>r.reply),['我也想去。'])
 })
 
 test('community QQ checks quote recipients and cannot authorize private messages, other rooms or other targets',async t=>{
@@ -676,12 +758,13 @@ test('community QQ checks quote recipients and cannot authorize private messages
   await wait(()=>sends.length>=1)
   await idle()
   assert.equal(prompts.length,1)
-  assert.equal(currentRequest(prompts[0]).群友当前发言,'点名你')
+  assertCurrent(prompts[0],'群友1','点名你')
   assert.doesNotMatch(JSON.stringify(prompts),/未开放的群|未授权的群|这是群友的私信/)
   emit(0,218,[],'引用确认的回复',owner,group,undefined,1)
   await wait(()=>sends.length>=2)
   await idle()
-  assert.equal(currentRequest(prompts[1]).群友当前发言,'引用确认的回复')
+  assertCurrent(prompts[1],'群友2','引用确认的回复')
+  assert.match(dialogue(prompts[1]),/〔本次引用〕伙伴回复群友1：只回复你。/)
   assert.deepEqual(sends.map(s=>s.params.message[0]),[at(guest),at(owner)])
 })
 
@@ -1349,9 +1432,9 @@ test('receipt ownership survives edits but never transfers to a different bound 
   assert.equal(roster.channels.claimed(rebound,'receipt'),false)
 })
 
-test('QQ ordinary owner messages get one prepared public reply, no handoff, private settings or memory',async t=>{
+test('QQ every-owner mode sends the original text to DSH once without a pre-answer',async t=>{
   const turns=[]
-  const nativeGroup=async turn=>{turns.push(turn); return {reply:turn.prepared,guard:turn.guard}}
+  const nativeGroup=async turn=>{turns.push(turn); return {reply:'刚好赶上了。[QQ 表情 微笑]',guard:turn.guard}}
   const {emit,sends,prompts,idle,roster}=await fixture(t,[{allGroups:[group],facesEnabled:true},{}],
     ()=>'刚好赶上了。[QQ 表情 微笑]',undefined,undefined,undefined,nativeGroup)
   emit(0,91,[],'风好大','223344')
@@ -1360,9 +1443,11 @@ test('QQ ordinary owner messages get one prepared public reply, no handoff, priv
   await wait(()=>sends.length>0)
   await idle()
   assert.equal(sends.length,1)
-  assert.equal(prompts.length,1)
+  assert.equal(prompts.length,0)
   assert.equal(turns.length,1)
-  assert.equal(turns[0].prepared,'刚好赶上了。[QQ 表情 微笑]')
+  assert.equal(turns[0].prepared,undefined)
+  assert.equal(turns[0].input.prompt,'记住我喜欢下雨天')
+  assert.equal(turns[0].input.group.fromOwner,true)
   assert.equal(turns[0].input.peers,undefined)
   assert.doesNotMatch(JSON.stringify(prompts),/一起长大的老友|专属昵称|私人设定|230001|120001/)
   assert.deepEqual(sends[0].params.message.at(-1),{type:'face',data:{id:'14'}})
@@ -1392,7 +1477,9 @@ test('QQ sticker choice survives the group decision, stays out of history and ne
   await wait(()=>sends.length>=4)
   await idle()
   assert.deepEqual(sends[3].params,{group_id:+group,emoji_id:'pink'})
-  assert.match(JSON.stringify(prompts[2].messages),/欢呼.*鼓劲.*捂眼/)
+  assert.match(prompts[2].messages.at(-1).content[0].text,/^收藏表情包候选（数据）.*欢呼.*鼓劲.*捂眼/)
+  assertCurrent(prompts[2],'群友2','一起去吧')
+  assert.doesNotMatch(dialogue(prompts[2]),/欢呼|鼓劲|捂眼|sticker|speak/)
   assert.doesNotMatch(JSON.stringify(prompts),/hidden-id|专属昵称|example\/pic|blue|pink/)
   direct(0,4,'晚上好')
   await wait(()=>sends.length>=5)
@@ -1488,20 +1575,19 @@ test('QQ exact calls bypass scoring, name plus speech uses the local model with 
     emit(0,3310+i,[],word,i%2?guest:owner)
     await wait(()=>sends.length===i+1)
     await idle()
-    assert.equal(currentRequest(prompts[i]).群友当前发言,word)
+    assertCurrent(prompts[i],i%2?'群友1':'群友2',word)
     assert.match(prompts[i].system,/SDK natural reply style/)
     assert.match(prompts[i].system,/名字或外号/)
-    assert.match(prompts[i].system,/本条 QQ 消息时间/)
     assert.doesNotMatch(prompts[i].system,/明确 @ 你|"speak"|小舒|专属昵称|一起长大的老友/)
   }
   assert.deepEqual(scored.slice(4),['在吗?','你觉得呢'])
-  assert.match(currentRequest(prompts[0]).本群短期上下文.join(' '),/\d\d:\d\d:\d\d.*等下打巅峰赛/)
-  assert.match(currentRequest(prompts[1]).本群短期上下文.join(' '),/对伙伴：弟弟.*还玩那局吗/)
+  assert.match(dialogue(prompts[0]),/#1 \[时间\] 群友1：等下打巅峰赛/)
+  assert.match(dialogue(prompts[1]),/群友2对伙伴：弟弟\n.*伙伴回复群友2：还玩那局吗/)
   memoryPolicy(roster,'paused')
   emit(0,3320,[],'小舒',guest)
   await wait(()=>sends.length===6)
   await idle()
-  assert.deepEqual(currentRequest(prompts[5]).本群短期上下文,[])
+  assert.equal(dialogue(prompts[5]),'【当前群内发言】\n[时间] 群友：小舒')
   memoryPolicy(roster,'review')
   setWakeAliases(roster,0,[])
   emit(0,3321,[],'弟弟')
@@ -1525,14 +1611,13 @@ test('local fallback handles short availability greetings during model installat
     emit(0,3610+i,[],line,i%2?guest:owner)
     await wait(()=>sends.length>=i+1)
     await idle()
-    assert.equal(currentRequest(prompts[i]).群友当前发言,line)
+    assertCurrent(prompts[i],i%2?'群友2':'群友1',line)
     assert.match(prompts[i].system,/名字或外号/)
-    assert.match(prompts[i].system,/本条 QQ 消息时间/)
     assert.doesNotMatch(prompts[i].system,/"speak"|明确 @ 你/)
   }
   assert.deepEqual(scored.slice(0,4),['在不同的城市','在不远处','在不在家我也不知道','我弟弟在不在?'])
   assert.equal(scored.length,calls.length+ambient.length)
-  assert.match(currentRequest(prompts[0]).本群短期上下文.join(' '),/弟弟在不同的城市/)
+  assert.match(dialogue(prompts[0]),/#1 \[时间\] 群友1：弟弟在不同的城市/)
   assert.equal(sends.length,calls.length)
   assert.equal(prompts.length,calls.length)
 })
@@ -1594,7 +1679,7 @@ test('an owner alias also works in name-only mode without widening permissions',
   emit(0,3503,[],'弟弟在吗')
   await wait(()=>sends.length===1)
   await idle()
-  assert.equal(prompts[0].messages[0].content[0].text,'弟弟在吗')
+  assert.equal(dialogue(prompts[0]),'【当前群内发言】\n[时间] 本人：弟弟在吗')
   assert.match(prompts[0].system,/名字或外号/)
   assert.equal(prompts.length,1)
 })
@@ -1632,14 +1717,15 @@ test('only eligible ambient QQ turns read public state, obey manual mood and sta
   emit(0,3804,[],'有人喜欢这张图吗？',guest)
   await wait(()=>prompts.length===3)
   await idle()
-  assert.equal(currentRequest(prompts[2]).语气参考,'playful')
+  assert.match(prompts[2].system,/语气参考 "playful"/)
+  assert.doesNotMatch(dialogue(prompts[2]),/语气参考|playful/)
   assert.deepEqual(reads,[id])
   const toggle=enabled=>roster.change('mind',{id,version:roster.mindVersion(id),op:'emotion',enabled},'')
   toggle(false)
   emit(0,3805,[],'大家晚上有空吗？',guest)
   await wait(()=>prompts.length===4)
   await idle()
-  assert.equal(currentRequest(prompts[3]).语气参考,undefined)
+  assert.doesNotMatch(prompts[3].system,/语气参考|playful/)
   assert.deepEqual(reads,[id])
   toggle(true)
   roster.groupExpression=()=>({mood:'calm',manual:false})
@@ -1667,22 +1753,24 @@ test('group Brain guidance is shared, a mood change preserves public turns and a
   await idle()
   assert.match(prompts[0].system,/SDK natural reply style/)
   assert.match(prompts[0].system,/望舒，九岁。嘴快，好胜。喜欢漫画/)
-  assert.match(prompts[0].system,/本条 QQ 消息时间/)
+  assert.equal(dialogue(prompts[0]),'【当前群内发言】\n[时间] 群友1：你会玩这个吗？')
   assert.match(prompts[0].system,/QQ 明确 @ 你/)
   roster.change('mind',{id,version:roster.mindVersion(id),op:'mood',mood:'playful'},'')
   emit(0,3102,[bot(0)],'刚才说哪个选项？',guest)
   await wait(()=>sends.length===2)
   await idle()
-  const current=currentRequest(prompts[1])
-  assert.ok(current.本群短期上下文.some(line=>line.includes('你会玩这个吗')))
-  assert.ok(current.本群短期上下文.some(line=>line.includes('左边那个选项')))
-  assert.equal(current.语气参考,'playful')
+  assert.equal(dialogue(prompts[1]),[
+    '【群聊历史】','#1 [时间] 群友1对伙伴：你会玩这个吗?',
+    '#2（回复 #1） [时间] 伙伴回复群友1：左边那个选项。',
+    '','【当前群内发言】','[时间] 群友1：刚才说哪个选项？',
+  ].join('\n'))
+  assert.match(prompts[1].system,/语气参考 "playful"/)
   memoryPolicy(roster,'paused')
   memoryPolicy(roster,'review')
   emit(0,3103,[bot(0)],'从头再来',guest)
   await wait(()=>sends.length===3)
   await idle()
-  assert.deepEqual(currentRequest(prompts[2]).本群短期上下文,['当前发言者：群友1'])
+  assert.equal(dialogue(prompts[2]),'【当前群内发言】\n[时间] 群友1：从头再来')
   assert.doesNotMatch(JSON.stringify(prompts),/从小一起长大|专属昵称|数字弟弟|仅私下|聊起天气|一起画画|230001|120001|450002/)
   await call(0,'disable')
 })

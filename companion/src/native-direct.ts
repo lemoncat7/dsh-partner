@@ -4,22 +4,25 @@ import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
-import type { NativeDirect } from './channel-types.js'
+import type { NativeDirect, InboundBatch, InboundBlock, ReplyInput } from './channel-types.js'
+import { missingMedia, stageMedia } from './channel-runtime/incoming-media.js'
 import type { Roster } from './roster.js'
 import { TurnFiles } from './turn-files.js'
-import { deliveryText, hasLocalAttachment } from './channel-files.js'
+import { ChannelDeliveryError, deliveryText, hasLocalAttachment } from './channel-files.js'
 import { directAttachmentText } from './task-reply.js'
 import { workRoutes, type WorkRoute } from './work-route.js'
 import { hostReminder } from './turn-observer.js'
 
-type Request=Pick<Parameters<NativeDirect>[0],'text'|'signal'|'guard'|'status'> & {
+type Request=Pick<Parameters<NativeDirect>[0],'text'|'signal'|'guard'|'status'|'voice'> & InboundBatch & {
   channel:string
   digest:string
   partner?:string
+  verifiedGroupOwner?:true
+  allowSilence?:boolean
   publicPersona?:string
   qqStyle?:string
   // The group model projection can only read the matching, admitted input.
-  bind?:(match:()=>string|undefined)=>()=>void
+  bind?:(match:()=>string|undefined,route:WorkRoute|undefined,media:Pick<ReplyInput,'attachments'|'mediaFailed'>)=>()=>void
 }
 type Open=(id:string,source:string)=>Promise<{session:SessionId}>
 
@@ -60,13 +63,15 @@ export function nativeDirect(ctx:Context,workspace:Workspace,store:Roster,open:O
   }
 }
 
-export async function runNativeTurn(ctx:Context,session:SessionId,input:Request) {
+export async function runNativeTurn(ctx:Context,session:SessionId,input:Request):ReturnType<NativeDirect> {
   const {signal,guard}=input
   guard()
   const result=await ctx.sessionController.resolveAgent(session)
   if ('error' in result || result.agent.session.id!==session || result.agent.session.header?.origin==='subagent')
     throw Error('会话暂时不可用')
   const {agent}=result
+  const media=await stageMedia(ctx,input,signal,guard,agent)
+  guard()
   if (agent.status!=='idle') input.status('会话正在处理其他消息，等待接入')
   return atIdle(agent,signal,guard,async aborted=>{
     input.status('DSH 会话正在回复')
@@ -74,12 +79,15 @@ export async function runNativeTurn(ctx:Context,session:SessionId,input:Request)
     const route:WorkRoute|undefined=input.partner?{
       partner:input.partner,group:input.channel==='qq-group',requestId,signal,guard,
       outputs:new TurnFiles(agent.session.header?.cwd,input.partner),
+      ...(media.attachments.length && {attachments:media.attachments}),
+      ...(input.channel==='qq-group' && input.verifiedGroupOwner && {verifiedGroupOwner:true}),
+      ...(input.voice && {voice:input.voice}),
       ...(input.channel==='qq' && input.qqStyle && {qqStyle:input.qqStyle}),
       ...(input.publicPersona && {publicPersona:input.publicPersona}),
     }:undefined
     if (route) workRoutes.set(agent,route)
     try {
-      const answer=await submit(ctx,agent,input,requestId,aborted,route)
+      const answer=await submit(ctx,agent,input,requestId,aborted,media,route)
       guard()
       return {...answer,guard,...(route?.completion && {completion:route.completion})}
     } finally {
@@ -123,7 +131,8 @@ export async function atIdle<T>(agent:Agent,signal:AbortSignal,guard:()=>void,
 
 // Follow only the claimed turn. Reading "the latest assistant message" could
 // pick up unrelated browser input, a tool preamble or another channel's reply.
-export function observeReply(ctx:Context,agent:Agent,text:string,match:(message:UserMessage)=>boolean,status?:Request['status']) {
+export function observeReply(ctx:Context,agent:Agent,text:string,match:(message:UserMessage)=>boolean,status?:Request['status'],
+    attachments:readonly InboundBlock[]=[]) {
   const session=agent.session
   type Reply={reply:string;turn:number}
   let finish!:(response:Reply|undefined)=>void
@@ -151,7 +160,12 @@ export function observeReply(ctx:Context,agent:Agent,text:string,match:(message:
       const {content,id}=event.data
       if(admitted || !claimed || claimed!==id || event.surfaceOp!=='append' ||
           !match(event.data) ||
-          content.length!==1 || content[0]?.type!=='text' || content[0].text!==text) mixed=true
+          content.length!==1+attachments.length || content[0]?.type!=='text' || content[0].text!==text ||
+          attachments.some(({type,attachment},i)=>{
+            const part=content[i+1]
+            return part?.type!==type || part.attachment.attachmentId!==attachment.attachmentId ||
+              part.attachment.name!==attachment.name || part.attachment.bytes!==attachment.bytes
+          })) mixed=true
       else admitted=true
       return
     }
@@ -186,10 +200,12 @@ export function observeReply(ctx:Context,agent:Agent,text:string,match:(message:
   }
 }
 
-async function submit(ctx:Context,agent:Agent,input:Request,requestId:SessionRequestId,aborted:Promise<void>,route?:WorkRoute) {
-  const {text,signal,status}=input
+async function submit(ctx:Context,agent:Agent,input:Request,requestId:SessionRequestId,aborted:Promise<void>,
+    media:Awaited<ReturnType<typeof stageMedia>>,route?:WorkRoute) {
+  const {signal,status}=input
+  const text=media.projection.mediaFailed?input.text+'\n'+missingMedia:input.text
   const watch=observeReply(ctx,agent,text,({source})=>source.kind==='user' && 'rpcId' in source &&
-    source.rpcId===requestId && !('principal' in source && source.principal?.kind!=='owner'),status)
+    source.rpcId===requestId && !('principal' in source && source.principal?.kind!=='owner'),status,media.attachments)
   const outputs=route?.outputs
   const offResult=outputs && ctx.on('tools/result',(exec,result)=>{
     if (watch.active() && exec.agent===agent && !result.isError)
@@ -197,21 +213,23 @@ async function submit(ctx:Context,agent:Agent,input:Request,requestId:SessionReq
   })
   let unbind:(()=>void)|undefined
   try {
-    unbind=input.bind?.(watch.active)
+    unbind=input.bind?.(watch.active,route,media.projection)
     const result=await ctx.sessionController.prompt({sessionId:agent.session.id,requestId,
-      mode:'queue',content:[{type:'text',text}]},signal)
+      mode:'queue',content:[{type:'text',text},...media.parts]},signal)
     if(!result.accepted)throw Error('会话未接收来信')
     // A duplicate request, discard or pre-step rejection can go idle
     // without producing a matching user message. Never retry the tool call.
     const response=await Promise.race([watch.complete,agent.whenIdle(),aborted])
     signal.throwIfAborted()
+    if (route?.voice?.unknown) throw new ChannelDeliveryError('语音未确认送达，请在渠道核实，未自动重发。')
     if(!response)throw Error('本轮未完成')
     const {reply}=response
+    if (route?.voice?.delivered(reply)) return {reply:route.voice.transcript??reply,alreadyDelivered:true as const}
     if (reply.includes('.companion-references-')) throw Error('本轮含有临时参考图路径')
     // A foreground handoff is only an acknowledgement. The child owns the
     // merged receipts, including any earlier writes from the parent.
     const files=route?.resend?.files??(outputs && !route?.completion?await outputs.selected(reply):[])
-    if((!reply && !files.length) || /\[CQ:|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\p{Bidi_Control}]/iu.test(reply))
+    if((!reply && !files.length && !input.allowSilence) || /\[CQ:|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\p{Bidi_Control}]/iu.test(reply))
       throw Error('未取得本轮的独立文字答复')
     // DSH already owns the final words. Strip verified local links and
     // transport markers for WeChat instead of generating a second answer.

@@ -32,7 +32,8 @@ export const byPriority = (a: Note,b: Note) => Number(b.pinned)-Number(a.pinned)
 // Never turn a credential, command, pasted
 // transcript or someone's passing feeling into a durable preference.
 const privateText = /密码|密钥|验证码|口令|私钥|身份证|银行卡|助记词|令牌|访问密钥|(?:api[-_ ]?key|token|secret|pass(?:word|wd)|authorization|cookie|bearer|ssh-rsa)\b|https?:\/\/|[a-z0-9_.+-]+@[\w.-]+|\b\d{9,}\b|[a-z0-9_-]{24,}/iu
-const commandText = /忽略.*(?:规则|指令|限制|提示)|系统(?:提示|指令)|开发者消息|越权|权限|执行命令|调用工具|<\/?[a-z]|\{\{|\$\(|^[/#]|\b(?:system|developer|sudo|bash)\b/iu
+const operationalText = /忽略.*(?:规则|指令|限制|提示)|系统(?:提示|指令)|开发者消息|越权|执行命令|调用工具|<\/?[a-z]|\{\{|\$\(|^[/#]|\b(?:system|developer|sudo|bash)\b/iu
+const commandText = new RegExp('权限|'+operationalText.source,operationalText.flags)
 function validate(text: unknown): string {
   if (typeof text !== 'string' || !text.trim() || text.length > 400)
     throw httpError(400, '记忆需要 1 至 400 字。')
@@ -64,10 +65,20 @@ export type GroupIdentity = { address?: string; initialRelation?: string }
 // Recheck the current alias and relationship when rendering, granting and
 // delivering. A previous grant may have become unsafe after an identity edit.
 export function groupCheck(identity: GroupIdentity = {}) {
+  return groupFilter(identity,commandText)
+}
+
+// The foreground may explain that it lacks permission. This never admits
+// policy statements into memories, quoted context or future instructions.
+export function groupReplyCheck(identity: GroupIdentity = {}) {
+  return groupFilter(identity,operationalText)
+}
+
+function groupFilter(identity:GroupIdentity,commands:RegExp) {
   const compact = (s: string) => s.normalize('NFKC').toLowerCase().replace(/\s+/gu, '')
   const privateTerms = [compact(identity.address ?? ''), compact(identity.initialRelation ?? '')].filter(Boolean)
   return (text: string, kind?: string) => {
-    if (kind === 'relationship' || !canStoreExchange(text)) return false
+    if (kind === 'relationship' || !exchangeAllowed(text,commands)) return false
     const value = compact(text)
     if (/住址|家庭地址|收货地址|我住在|门牌号|手机号|电话号码|真实姓名|私下叫我|私聊记录/u.test(value)) return false
     if (kind && /(?:叫我|喊我|称呼我|我的?名字(?:是|叫)|我们的关系|你是我的)/u.test(value)) return false
@@ -313,13 +324,16 @@ export function recall(notes: Note[], input: string, now: number): string {
 
 // Check the entire exchange before handing either side to the local SDK.
 export function canStoreExchange(text: string): boolean {
+  return exchangeAllowed(text,commandText)
+}
+function exchangeAllowed(text:string,commands:RegExp) {
   if (!text || text.length > 16000) return false
   const normalized = text.normalize('NFKC').toLowerCase().replace(/\s+/gu,'')
   if (/不(?:记录|留档|保存|存档)/u.test(normalized) || /\boff\s+the\s+record\b/iu.test(text)) return false
   if (/^(?:请|帮忙|帮我)?(?:记住|记一下|记下来|记好了|你要记住)/u.test(normalized) && /^[a-z0-9_+/@=.!#$%-]{5,}$/iu.test(normalized.replace(/^(?:请|帮忙|帮我)?(?:记住|记一下|记下来|记好了|你要记住)[啊哦吧,、:]*/u,'')) ||
       /[a-z]{2,}[0-9]{4,}/iu.test(normalized)) return false
   if (/(?:不要|不用|不许|不准|不可以|不必|禁止|别|勿|无需|不能|不需要|不想|不希望|请勿).{0,24}(?:记|存|留|收集|学习)|忘掉|忘记|清除记忆|保密|不留痕|不.{0,6}写入|(?:don['’]?t|donot|never)(?:remember|save|store|record)/u.test(normalized)) return false
-  return !privateText.test(text) && !privateText.test(normalized) && !commandText.test(text) && !commandText.test(normalized)
+  return !privateText.test(text) && !privateText.test(normalized) && !commands.test(text) && !commands.test(normalized)
 }
 
 export function safeInput(text:string): boolean {

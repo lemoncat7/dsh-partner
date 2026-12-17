@@ -3,7 +3,7 @@ import { OneBotConnection, OneBotError } from './connection.js'
 import { oneBotMessage, qqId } from './message.js'
 import type {DirectMedia} from '../direct/media.js'
 import type { DirectBatch, DirectConfig, DirectMessage } from '../direct/transport.js'
-import { imageType, readOutboundMedia } from '../direct/media.js'
+import { DIRECT_MEDIA_MAX_COUNT, imageType, readOutboundMedia } from '../direct/media.js'
 import { PARTNER_MEDIA_MAX_BYTES, safeMediaName, type PartnerInboundAttachment, type PartnerOutboundAttachment } from '../../channel-message.js'
 
 /** Only public QQ media hosts; never forward the OneBot token to media URLs. */
@@ -133,59 +133,90 @@ export class OneBotTransport {
   }
 
   async receiveAttachments(message: DirectMessage, signal: AbortSignal, allowed: () => boolean, maxBytes = PARTNER_MEDIA_MAX_BYTES): Promise<PartnerInboundAttachment[]> {
-    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > PARTNER_MEDIA_MAX_BYTES) throw Error('附件大小限制无效')
-    const refs = message.media ?? []
-    if (refs.length > 8) throw Error('单条消息最多接收 8 个附件')
-    const result: PartnerInboundAttachment[] = []
-    let total = 0
-    for (const ref of refs) {
-      if (!allowed()) throw Error('渠道或联系人授权已撤销')
-      await this.recipient(message.sender, signal)
-      if (ref.size !== undefined && (!Number.isSafeInteger(ref.size) || ref.size < 0 || ref.size > maxBytes - total)) throw Error('QQ 附件超过大小限制')
-      let source=ref.source
-      if(!source&&ref.kind==='file'&&ref.fileId){
-        const group=qqGroupPeer(message.sender)
-        const resolved=await this.connection.call(group?'get_group_file_url':'get_private_file_url',group?{group_id:Number(group.groupId),file_id:ref.fileId,...(ref.busid!==undefined?{busid:ref.busid}:{})}:{user_id:Number(message.sender),file_id:ref.fileId,file_hash:ref.fileHash??''},signal)
-        if(!allowed())throw Error('渠道或联系人授权已撤销')
-        if(typeof resolved?.url!=='string'||!resolved.url)throw Error('QQ 文件下载地址暂不可用')
-        source=resolved.url
-      }
-      let refreshed=false
-      if(!source&&ref.qq&&ref.kind!=='file'){source=await this.refreshMedia(message,ref,signal,allowed);refreshed=true}
-      let response = await fetch(qqMediaUrl(source), {signal, redirect:'error'})
-      if([403,404].includes(response.status)&&ref.qq&&ref.kind!=='file'&&!refreshed){
-        await response.body?.cancel()
-        source=await this.refreshMedia(message,ref,signal,allowed)
-        response=await fetch(qqMediaUrl(source),{signal,redirect:'error'})
-      }
-      if (!response.ok || !response.body || Number(response.headers.get('content-length')) > maxBytes - total) {
-        await response.body?.cancel(); throw Error('QQ 附件无法下载或超过大小限制')
-      }
-      const chunks: Uint8Array[] = []
-      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-        total += chunk.length
-        if (total > maxBytes) throw Error('QQ 附件总大小超过限制')
-        chunks.push(chunk)
-      }
-      if (!allowed()) throw Error('渠道或联系人授权已撤销')
-      const data = Buffer.concat(chunks), type = imageType(data)
-      const rawType = response.headers.get('content-type')?.split(';')[0]?.trim() ?? ''
-      const fallbackType=ref.kind==='video'?'video/mp4':'application/octet-stream'
-      result.push({data, name:safeMediaName(ref.name ?? '', type ? 'QQ图片.'+type.split('/')[1] : ref.kind==='video'?'QQ视频.mp4':'QQ附件.bin'), kind:type?'image':'file', mediaType:type ?? (/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(rawType)&&rawType!=='application/octet-stream'?rawType:fallbackType)})
-    }
-    return result
+    return receiveQqMedia(message, signal, {
+      accountId: this.expected?.accountId, call: (action, params) => this.connection.call(action, params, signal),
+      check: () => { if (!allowed()) throw Error('渠道或联系人授权已撤销') },
+      recipient: () => this.recipient(message.sender, signal),
+    }, maxBytes)
   }
+}
 
-  private async refreshMedia(message:DirectMessage,ref:DirectMedia,signal:AbortSignal,allowed:()=>boolean):Promise<string>{
-    if(!allowed())throw Error('渠道或联系人授权已撤销')
-    const origin=ref.qq!
-    const raw=await this.connection.call('get_msg',{message_id:origin.messageId},signal)
-    if(!allowed())throw Error('渠道或联系人授权已撤销')
-    const group=qqGroupPeer(message.sender),sender=qqId(raw?.sender?.user_id??raw?.user_id)
-    const sameRoom=group?raw?.message_type==='group'&&String(raw.group_id)===group.groupId:raw?.message_type==='private'&&(sender===message.sender&&(raw.target_id===undefined||String(raw.target_id)===this.expected?.accountId)||sender===this.expected?.accountId&&String(raw.target_id)===message.sender)
-    if(String(raw?.message_id)!==String(origin.messageId)||sender!==origin.senderId||!sameRoom)throw Error('无法核对附件原消息所属会话')
-    const segment=raw.message?.[origin.index]
-    if(segment?.type!==ref.kind||typeof segment.data?.url!=='string'||!segment.data.url)throw Error('QQ 原消息未返回可下载附件地址')
+interface QqMediaSource {
+  accountId: string | undefined
+  call(action: string, params: Record<string,unknown>): Promise<any>
+  check(): void
+  recipient?(): Promise<void>
+  active?(): void
+}
+
+/** The caller owns the authorized conversation and socket. No local path,
+ * OneBot token or general-purpose download API is used for incoming bytes. */
+export async function receiveQqMedia(message: Pick<DirectMessage,'sender'|'media'>, signal: AbortSignal,
+  access: QqMediaSource, maxBytes = PARTNER_MEDIA_MAX_BYTES): Promise<PartnerInboundAttachment[]> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > PARTNER_MEDIA_MAX_BYTES) throw Error('附件大小限制无效')
+  const refs = message.media ?? []
+  if (refs.length > DIRECT_MEDIA_MAX_COUNT) throw Error('单条消息最多接收 8 个附件')
+  const result: PartnerInboundAttachment[] = []
+  const group = qqGroupPeer(message.sender)
+  async function refreshMedia(ref: DirectMedia): Promise<string> {
+    access.check()
+    const origin = ref.qq!
+    const raw = await access.call('get_msg', {message_id: origin.messageId})
+    access.check()
+    const sender = qqId(raw?.sender?.user_id ?? raw?.user_id)
+    const sameRoom = group ? raw?.message_type === 'group' && String(raw.group_id) === group.groupId :
+      raw?.message_type === 'private' && (
+        sender === message.sender && (raw.target_id === undefined || String(raw.target_id) === access.accountId) ||
+        sender === access.accountId && String(raw.target_id) === message.sender)
+    if (String(raw?.message_id) !== String(origin.messageId) || sender !== origin.senderId || !sameRoom)
+      throw Error('无法核对附件原消息所属会话')
+    const segment = raw.message?.[origin.index]
+    if (segment?.type !== ref.kind || typeof segment.data?.url !== 'string' || !segment.data.url)
+      throw Error('QQ 原消息未返回可下载附件地址')
     return segment.data.url
   }
+  let total = 0
+  for (const ref of refs) {
+    access.check()
+    if (access.recipient) await access.recipient()
+    if (ref.size !== undefined && (!Number.isSafeInteger(ref.size) || ref.size < 0 || ref.size > maxBytes - total)) throw Error('QQ 附件超过大小限制')
+    let source = ref.source
+    if (!source && ref.kind === 'file' && ref.fileId) {
+      const resolved = await access.call(group ? 'get_group_file_url' : 'get_private_file_url', group ?
+        {group_id:Number(group.groupId), file_id:ref.fileId, ...(ref.busid !== undefined ? {busid:ref.busid} : {})} :
+        {user_id:Number(message.sender), file_id:ref.fileId, file_hash:ref.fileHash ?? ''})
+      access.check()
+      if (typeof resolved?.url !== 'string' || !resolved.url) throw Error('QQ 文件下载地址暂不可用')
+      source = resolved.url
+    }
+    let refreshed = false
+    if (!source && ref.qq && ref.kind !== 'file') {
+      source = await refreshMedia(ref)
+      refreshed = true
+    }
+    access.active?.()
+    let response = await fetch(qqMediaUrl(source), {signal, redirect:'error'})
+    if ([403,404].includes(response.status) && ref.qq && ref.kind !== 'file' && !refreshed) {
+      await response.body?.cancel()
+      source = await refreshMedia(ref)
+      access.active?.()
+      response = await fetch(qqMediaUrl(source), {signal,redirect:'error'})
+    }
+    if (!response.ok || !response.body || Number(response.headers.get('content-length')) > maxBytes - total) {
+      await response.body?.cancel(); throw Error('QQ 附件无法下载或超过大小限制')
+    }
+    const chunks: Uint8Array[] = []
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      access.active?.()
+      total += chunk.length
+      if (total > maxBytes) throw Error('QQ 附件总大小超过限制')
+      chunks.push(chunk)
+    }
+    access.check()
+    const data = Buffer.concat(chunks), type = imageType(data)
+    const rawType = response.headers.get('content-type')?.split(';')[0]?.trim() ?? ''
+    const fallbackType=ref.kind==='video'?'video/mp4':'application/octet-stream'
+    result.push({data, name:safeMediaName(ref.name ?? '', type ? 'QQ图片.'+type.split('/')[1] : ref.kind==='video'?'QQ视频.mp4':'QQ附件.bin'), kind:type?'image':'file', mediaType:type ?? (/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(rawType)&&rawType!=='application/octet-stream'?rawType:fallbackType)})
+  }
+  return result
 }

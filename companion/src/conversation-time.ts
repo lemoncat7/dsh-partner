@@ -115,11 +115,11 @@ export function groupClock(zone:string|undefined,at:number|undefined,now:number,
       if(line.kind==='self' && current && line.at<=current)last=line.at
     })
   }
-  let text=current?'本条 QQ 消息时间 '+stamp(current)+'。':''
+  let text=''
   if(current && last) {
     const seconds=Math.floor((current-last)/1000)
     const duration=seconds<60?seconds+' 秒':elapsed(current-last)
     text+='发言时距你上次在本群回复约 '+duration+'。'
   }
-  return {lines,text}
+  return {lines,text,current:current?stamp(current):''}
 }

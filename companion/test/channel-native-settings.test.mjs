@@ -40,8 +40,7 @@ function fixture(t,channel,{mirror=false,bound=true,host=true}={}) {
     }
   }}
   const native=host?()=>assert.fail('No message was sent'):undefined
-  const service=new Channels({get:k=>k==='credentials'?credentials:{}},roster,adapters,
-    undefined,undefined,undefined,undefined,native)
+  const service=new Channels({get:k=>k==='credentials'?credentials:{}},roster,{services:adapters,native})
   t.after(()=>{service.close();roster.close()})
   const read=()=>roster.channels.list(id)[0]
   const call=(op,fields={})=>service.manage({id,channel,op,version:read().version,...fields},
@@ -80,6 +79,19 @@ for (const channel of ['qq','wechat','matrix','mattermost']) {
     assert.equal((await call('enable')).nativeDirect,undefined)
   })
 }
+
+test('QQ sticker exclusions stay private and survive online edits, stopping and restarting',async t=>{
+  const {call,start,read,roster}=fixture(t,'qq')
+  const excludedStickerIds=['b'.repeat(32)]
+  roster.channels.save({...read(),excludedStickerIds})
+  await start()
+  const rules={...policy,mirrorDirect:false}
+  await assert.rejects(call('policy',{...rules,excludedStickerIds:[]}),{status:400})
+  for (const [op,fields] of [['list'],['policy',rules],['disable'],['policy',{...rules,offline:true}],['enable']]) {
+    assert.equal((await call(op,fields)).excludedStickerIds,undefined)
+    assert.deepEqual(read().excludedStickerIds,excludedStickerIds)
+  }
+})
 
 test('QQ online edits preserve dormant mirror choice and never restore revoked native access',async t=>{
   const {call,start}=fixture(t,'qq',{mirror:true})

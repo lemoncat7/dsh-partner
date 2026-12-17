@@ -28,6 +28,7 @@ export function qqRules(body:Fields,baseUrl:string,accountId:string,prior?:Conne
     throw httpError(400,'请核对本人 QQ 号、私聊开关和群号，最多选择 100 个群。')
   const config:ChannelConfig={channel:'qq',baseUrl,senderId,allowDirect,groups:[...new Set(groups)],targetId:'',accountId}
   const old=prior && prior.baseUrl===baseUrl && prior.senderId===senderId && prior.accountId===accountId ? prior:undefined
+  if (old?.excludedStickerIds?.length) config.excludedStickerIds=[...old.excludedStickerIds]
   for (const key of flags) {
     const value=body[key]===undefined?old?.[key]:body[key]
     if (value===undefined) continue

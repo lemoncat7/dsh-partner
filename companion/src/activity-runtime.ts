@@ -5,10 +5,16 @@ import type { AccountJournal } from './journal.js'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Channels } from './channels.js'
+import type { Bilibili } from './bilibili/index.js'
+import { idleBilibili } from './bilibili/activity.js'
 import { readActivityFile } from './activity-file.js'
+import { inspectIssues } from './activity-github.js'
+import { inspectNpm } from './activity-npm.js'
+import { planNext } from './concern-plan.js'
+import type { Receipt } from './activity-notifications.js'
 import { readActivityQQ, socialQQ } from './activity-qq.js'
 import { spaceChoice } from './space-choice.js'
-import { deliverActivity } from './activity-delivery.js'
+import { deliverActivity, safeActivity } from './activity-delivery.js'
 import type { Roster } from './roster.js'
 import { conversationTime } from './conversation-time.js'
 import { canStoreExchange } from './memory.js'
@@ -52,7 +58,7 @@ async function release(watch:NonNullable<Task['watch']>,signal:AbortSignal):Prom
 }
 
 async function idle(ctx:Context,store:Roster,journal:Pick<AccountJournal,'recall'>,active:Active,
-    valid:()=>boolean,signal:AbortSignal,channels?:Reader):Promise<ActivityResult> {
+    valid:()=>boolean,signal:AbortSignal,channels?:Reader,bilibili?:Bilibili):Promise<ActivityResult> {
   const {job,task,token}=active
   const selection=(ctx.get('agentDefaultModel') as AgentDefaultModelConfig|undefined)?.currentSelection()
   const llm=ctx.get('llm') as Context['llm']|undefined
@@ -79,7 +85,9 @@ async function idle(ctx:Context,store:Roster,journal:Pick<AccountJournal,'recall
     const {text}=await readActivityQQ(channels,job.id,{kind:'qzone',subject:'QQ 空间',scope:task.spaceScope},signal)
     return {kind:'qzone',text}
   }
-  if (task.modes.length===1 && task.modes[0]==='qzone') return browse()
+  // Manual runs only cover the modes confirmed in the activity dialog.
+  const visit=!job.manual && bilibili?.grant(job.id,true)
+  if (!visit && task.modes.length===1 && task.modes[0]==='qzone') return browse()
   if (!selection?.provider || !selection.model || !llm) return failed
   const modes=task.modes.filter(socialMode)
   const social=async():Promise<ActivityResult>=>{
@@ -93,12 +101,13 @@ async function idle(ctx:Context,store:Roster,journal:Pick<AccountJournal,'recall
     if ('text' in answer) return answer
     return {kind:answer.kind}
   }
-  if (task.modes.every(socialMode)) return social()
+  if (!visit && task.modes.every(socialMode)) return social()
   const choices=['{"kind":"quiet"}']
   if (task.modes.includes('creation')) choices.push('{"kind":"creation","text":"原创正文，160字以内"}')
   if (task.modes.includes('letter')) choices.push('{"kind":"letter","text":"留言正文，80字以内"}')
   if (task.modes.includes('qzone')) choices.push('{"kind":"qzone"}（只浏览一次已授权的 QQ 空间，系统负责读取，不编写内容）')
   if (modes.length) choices.push('{"kind":"social"}（去 QQ 空间，公开互动另行决定。只选择去或不去，不写内容）')
+  if (visit) choices.push('{"kind":"bilibili"}（去浏览 B 站热门列表，公开互动另行决定，只选择去或不去）')
   const materials={角色:privatePersona(task),此刻:profile.mood || undefined,相处约定:styles,
     最近提及:recent,留意的话题:task.topics,上次作品或留言:task.previous}
   const raw=await modelText(llm,{
@@ -117,6 +126,10 @@ async function idle(ctx:Context,store:Roster,journal:Pick<AccountJournal,'recall
   // A private request can only choose to visit. Any outward-facing text
   // or target must come from the separate public request.
   if (kind==='social' && Object.keys(item).length===1) return social()
+  if (visit && kind==='bilibili' && Object.keys(item).length===1) return idleBilibili(visit,{
+    llm,selection:{provider:selection.provider,model:selection.model},zone:profile.zone,
+    persona:task.identity.groupPersona??'',privateTerms:task.identity,valid,onSubmit:()=>{active.submitted=true},
+  },signal)
   if (!task.modes.includes(kind)) return failed
   if (kind==='qzone') return browse()
   if ((kind!=='letter' && kind!=='creation') || typeof item.text!=='string') return failed
@@ -125,8 +138,10 @@ async function idle(ctx:Context,store:Roster,journal:Pick<AccountJournal,'recall
   return {kind,text}
 }
 
-type Reader=Pick<Channels,'snowluma'>
+type Reader=Pick<Channels,'snowluma'> & Partial<Pick<Channels,'notificationOptions'|'notify'>>
 async function inspect(id:string,watch:NonNullable<Task['watch']>,signal:AbortSignal,channels?:Reader,path?:string):Promise<ActivityResult> {
+  if (watch.kind==='issues') return inspectIssues(watch,signal)
+  if (watch.kind==='npm') return inspectNpm(watch,signal)
   if (watch.kind==='github') return release(watch,signal)
   if (watch.kind==='file' && path) {
     try { return {kind:'change',...await readActivityFile(path,id,watch.subject,signal)} }
@@ -153,8 +168,10 @@ async function bounded<T>(signal:AbortSignal,run:()=>Promise<T>) {
 }
 
 export function registerActivity(ctx:Context,store:Roster,journal:Pick<AccountJournal,'recall'>,
-    channels?:Reader,workspace?:Workspace['id']) {
+    channels?:Reader,workspace?:Workspace['id'],bilibili?:Bilibili) {
   const lifetime=new AbortController()
+  const options=(id:string)=>channels?.notificationOptions?.(id)??[]
+  store.notificationOptions=options
   const busy=new Set<string>(), active=new Set<Active>()
   let timer:NodeJS.Timeout|undefined, retryAt=0, failures=0
   function valid(a:Active):boolean {
@@ -183,6 +200,34 @@ export function registerActivity(ctx:Context,store:Roster,journal:Pick<AccountJo
       timer=setTimeout(schedule,retryAt-Date.now()).unref()
     }
   }
+  async function deliver(id:string,item:NonNullable<ReturnType<Roster['finishActivity']>>) {
+    const local=async()=>{
+      if (!workspace || !item.delivery) return false
+      const session=store.linkedSession(id) as SessionId|undefined
+      if (!session) return false
+      const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(8000)])
+      const eligible=()=>!signal.aborted && !!ctx.workspaceRegistry.get(workspace)?.sessionIds.includes(session) &&
+        !ctx.workspaceRegistry.archivedSessionIds.includes(session) && store.canDeliver(id,item.id,session)
+      return await bounded(signal,()=>deliverActivity(ctx,session,item,eligible,signal)) && eligible()
+    }
+    // A missing, archived or busy main session must never prevent direct
+    // delivery. Each destination was reserved with the activity in SQLite.
+    const jobs:Promise<Receipt>[]=[]
+    for (const {channel,binding,status} of item.notices??[]) {
+      if (channel==='recent' || !binding || status!=='pending') continue
+      const target={channel,binding}
+      const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(31_000)])
+      const eligible=()=>!signal.aborted && store.canNotify(id,item.id,target)
+      const send=async():Promise<Receipt>=>{
+        if (!channels?.notify || !safeActivity(item) || !eligible()) return {target,status:'missed'}
+        const result=await bounded(signal,()=>channels.notify!(id,target,item.text,signal,eligible))
+        return {target,status:result}
+      }
+      jobs.push(send().catch(()=>({target,status:'unknown' as const})))
+    }
+    const [sent,receipts]=await Promise.all([local().catch(()=>false),Promise.all(jobs)])
+    if (!lifetime.signal.aborted && (sent || receipts.length)) store.delivered(id,item.id,sent,receipts)
+  }
   async function run() {
     timer=undefined
     if (lifetime.signal.aborted || busy.size>=2) return
@@ -201,12 +246,20 @@ export function registerActivity(ctx:Context,store:Roster,journal:Pick<AccountJo
       if (task) {
         const current={job,token,task,stop:new AbortController(),submitted:false}
         active.add(current)
-        const signal=AbortSignal.any([current.stop.signal,AbortSignal.timeout(task.watch?15_000:45_000)])
+        const timeout=!task.watch?45_000:task.watch.kind==='issues' || task.watch.kind==='npm'?60_000:15_000
+        const signal=AbortSignal.any([current.stop.signal,AbortSignal.timeout(timeout)])
         try {
           const answer=await bounded(signal,()=>task.watch?inspect(job.id,task.watch,signal,channels,
             workspace && task.watch.kind==='file'?ctx.workspaceRegistry.get(workspace)?.path:undefined)
-            :idle(ctx,store,journal,current,()=>valid(current),signal,channels))
-          if (!signal.aborted && valid(current)) result=answer
+            :idle(ctx,store,journal,current,()=>valid(current),signal,channels,bilibili))
+          if (!signal.aborted && valid(current)) {
+            if (task.watch?.auto && (answer.kind==='release' || answer.kind==='change' || answer.kind==='issues')) {
+              const planning=AbortSignal.any([current.stop.signal,AbortSignal.timeout(35_000)])
+              const next=await planNext(ctx,task.watch,answer,task.zone,planning).catch(()=>undefined)
+              if (next) answer.schedule=next
+            }
+            if (valid(current)) result=answer
+          }
         } catch { /* Never expose transport details or partial model output. */ }
         finally { active.delete(current) }
         if (current.submitted && (signal.aborted || !valid(current))) result={kind:'unknown'}
@@ -215,15 +268,7 @@ export function registerActivity(ctx:Context,store:Roster,journal:Pick<AccountJo
       if (lifetime.signal.aborted) return
       const item=store.finishActivity(job,token,result)
       failures=0
-      if (item && workspace) {
-        const session=store.linkedSession(job.id) as SessionId|undefined
-        const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(8000)])
-        if (!session) return
-        const eligible=()=>!signal.aborted && !!ctx.workspaceRegistry.get(workspace)?.sessionIds.includes(session) &&
-          !ctx.workspaceRegistry.archivedSessionIds.includes(session) && store.canDeliver(job.id,item.id,session)
-        const sent=await bounded(signal,()=>deliverActivity(ctx,session,item,eligible,signal)).catch(()=>false)
-        if (sent && eligible()) store.delivered(job.id,item.id)
-      }
+      if (item) await deliver(job.id,item)
     } catch {
       if (!lifetime.signal.aborted) delay()
     } finally {
@@ -239,6 +284,7 @@ export function registerActivity(ctx:Context,store:Roster,journal:Pick<AccountJo
     if (timer) clearTimeout(timer)
     for (const a of active) a.stop.abort()
     store.listeners.delete(schedule)
+    if (store.notificationOptions===options) delete store.notificationOptions
     detach()
   }
 }

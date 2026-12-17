@@ -53,6 +53,7 @@ test('a paused draft can be tried without saving, opening a session or carrying 
   const [call] = requests
   assert.equal(call.model, 'example')
   assert.deepEqual(call.tools, [])
+  assert.match(call.system,/没有历史记录、进行中的活动或现场画面/)
   assert.equal(call.sessionId, undefined)
   for (const term of ['远舟', '隐私草稿', '小贝壳', '山顶的秘密基地']) assert.ok(call.system.includes(term), term)
   assert.doesNotMatch(JSON.stringify(call), /real-|外带|旧回复|旧问候|天文爱好者/)

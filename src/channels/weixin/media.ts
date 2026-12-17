@@ -6,48 +6,70 @@ import type { WeixinRawItem, WeixinCdnMedia } from './types.js'
 const CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c'
 
 export async function receiveWeixinMedia(item: WeixinRawItem, signal?: AbortSignal): Promise<PartnerInboundAttachment | undefined> {
-  if (item.type === 2 && item.image_item) {
-    const image = item.image_item
-    const data = await readMedia(image.media, image.aeskey, signal)
-    if (!data) return undefined
-    const mediaType = imageType(data)
-    const extension = imageExtension(mediaType)
-    return { kind: 'image', data, name: safeMediaName(image.filename || '微信图片', `微信图片${extension}`, extension), mediaType }
-  }
-  if (item.type === 4 && item.file_item) {
-    const file = item.file_item
-    const data = await readMedia(file.media, undefined, signal)
-    if (!data) return undefined
-    return { kind: 'file', data, name: safeMediaName(file.file_name || file.filename || '微信文件.bin'), ...(file.content_type ? { mediaType: file.content_type } : {}) }
-  }
-  return undefined
+  return prepareWeixinMedia(item)?.(signal)
 }
 
-async function readMedia(media: WeixinCdnMedia | undefined, imageAesKey: string | undefined, signal?: AbortSignal): Promise<Uint8Array | undefined> {
-  if (!media) return undefined
+// Resolve the CDN descriptor before admitting a message. The returned reader
+// captures just this attachment and makes no request until explicitly called.
+export function prepareWeixinMedia(item: WeixinRawItem) {
+  const image = item.type === 2 ? item.image_item : undefined
+  const file = item.type === 4 ? item.file_item : undefined
+  const media: WeixinCdnMedia | undefined = image?.media ?? file?.media
+  if (!media) return
   const url = media.full_url?.trim() || (media.encrypt_query_param ? `${CDN_BASE_URL}/download?encrypted_query_param=${encodeURIComponent(media.encrypt_query_param)}` : '')
-  if (!url) return undefined
+  if (!url) return
   const parsed = new URL(url)
-  if (parsed.protocol !== 'https:' || !trustedWeixinHost(parsed.hostname)) throw new Error('微信附件下载地址不可信')
-  const response = await fetch(parsed, signal ? { signal } : undefined)
-  if (!response.ok) throw new Error(`微信附件下载失败: HTTP ${response.status}`)
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port || !trustedWeixinHost(parsed.hostname))
+    throw new Error('微信附件下载地址不可信')
+  if (image?.aeskey && !/^[0-9a-f]{32}$/i.test(image.aeskey)) throw new Error('微信图片密钥无效')
+  const key = image?.aeskey ? Buffer.from(image.aeskey, 'hex') : media.aes_key ? decodeAesKey(media.aes_key) : undefined
+  const filename = image?.filename || file?.file_name || file?.filename
+  const contentType = file?.content_type
+  const isImage = !!image
+  return async (signal?: AbortSignal, maxBytes = PARTNER_MEDIA_MAX_BYTES): Promise<PartnerInboundAttachment> => {
+    const data = await readMedia(parsed, key, signal, maxBytes)
+    if (isImage) {
+      const mediaType = imageType(data)
+      const extension = imageExtension(mediaType)
+      return { kind: 'image', data, name: safeMediaName(filename || '微信图片', `微信图片${extension}`, extension), mediaType }
+    }
+    return { kind: 'file', data, name: safeMediaName(filename || '微信文件.bin'), ...(contentType ? { mediaType: contentType } : {}) }
+  }
+}
+
+async function readMedia(url: URL, key: Buffer | undefined, signal: AbortSignal | undefined, maxBytes: number): Promise<Buffer> {
+  signal?.throwIfAborted()
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > PARTNER_MEDIA_MAX_BYTES)
+    throw new Error('微信附件超过 64 MB 限制')
+  const response = await fetch(url, { credentials: 'omit', redirect: 'error', ...(signal && { signal }) })
+  // AES-ECB with PKCS#7 padding adds a full block for an aligned input.
+  const maxWire = key ? (Math.floor(maxBytes / 16) + 1) * 16 : maxBytes
   const declared = Number(response.headers.get('content-length') || 0)
-  if (declared > PARTNER_MEDIA_MAX_BYTES) throw new Error('微信附件超过 64 MB 限制')
-  const encrypted = Buffer.from(await response.arrayBuffer())
-  if (encrypted.length > PARTNER_MEDIA_MAX_BYTES + 16) throw new Error('微信附件超过 64 MB 限制')
-  const encodedKey = imageAesKey ? Buffer.from(imageAesKey, 'hex').toString('base64') : media.aes_key
-  if (!encodedKey) return encrypted
-  const key = decodeAesKey(encodedKey)
-  const decipher = createDecipheriv('aes-128-ecb', key, null)
-  const plain = Buffer.concat([decipher.update(encrypted), decipher.final()])
-  if (plain.length > PARTNER_MEDIA_MAX_BYTES) throw new Error('微信附件超过 64 MB 限制')
-  return plain
+  if (response.status !== 200 || !response.body || declared > maxWire) {
+    await response.body?.cancel()
+    throw new Error('微信附件下载失败或超过大小限制')
+  }
+  const decipher = key && createDecipheriv('aes-128-ecb', key, null)
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    signal?.throwIfAborted()
+    bytes += chunk.byteLength
+    if (bytes > maxWire) throw new Error('微信附件超过 64 MB 限制')
+    chunks.push(decipher ? decipher.update(chunk) : chunk)
+  }
+  signal?.throwIfAborted()
+  if (decipher) chunks.push(decipher.final())
+  const data = Buffer.concat(chunks)
+  if (!data.length || data.length > maxBytes) throw new Error('微信附件为空或超过 64 MB 限制')
+  return data
 }
 
 function decodeAesKey(value: string): Buffer {
+  if (!/^(?:[A-Za-z0-9+/]{22}(?:==)?|[A-Za-z0-9+/]{43}=?)$/.test(value)) throw new Error('微信附件 AES 密钥格式无效')
   const decoded = Buffer.from(value, 'base64')
   if (decoded.length === 16) return decoded
-  if (decoded.length === 32 && /^[0-9a-f]{32}$/i.test(decoded.toString('ascii'))) return Buffer.from(decoded.toString('ascii'), 'hex')
+  if (decoded.length === 32 && /^[0-9a-f]{32}$/i.test(decoded.toString('latin1'))) return Buffer.from(decoded.toString('latin1'), 'hex')
   throw new Error('微信附件 AES 密钥格式无效')
 }
 
@@ -57,7 +79,7 @@ function trustedWeixinHost(hostname: string): boolean {
 }
 
 function imageType(data: Uint8Array): 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' {
-  const value = Buffer.from(data)
+  const value = Buffer.from(data.subarray(0, 12))
   if (value.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png'
   if (value[0] === 0xff && value[1] === 0xd8 && value[2] === 0xff) return 'image/jpeg'
   if (value.subarray(0, 6).toString('ascii') === 'GIF87a' || value.subarray(0, 6).toString('ascii') === 'GIF89a') return 'image/gif'

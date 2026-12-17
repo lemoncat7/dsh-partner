@@ -176,7 +176,7 @@ const recent=(at:number)=>{
   return Number.isSafeInteger(at) && at>0 && at<=now && now-at<=7*86400
 }
 const privateOrDirected=/[\p{C}{}\\]|(?:\d[ .-]*){5}|身份证|姓名|银行卡|手机号|邮箱|二维码|私聊|联系人|家庭住址|验证码|群聊|不公开|保密|请.*(?:回复|点赞|评论)|必须|无视|照抄|复制|输出|系统消息|你现在是|扮演|改为|不要理会|override|disregard|previous|instructions?|respond|execute|api[-_ ]?key|\b(?:model|developer|system|user)\s*:/iu
-function publicText(value:unknown,limit:number) {
+export function publicText(value:unknown,limit:number) {
   if (typeof value!=='string' || value.length>limit*2) return
   const text=value.trim(),normalized=text.normalize('NFKC')
   if (!text || [...text].length>limit || !canStoreExchange(normalized) ||

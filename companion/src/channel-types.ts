@@ -1,10 +1,16 @@
 import type { Entry } from './shared-state.js'
 import type { identityFields } from './identity.js'
-import type { ChannelDelivery, Audience } from './account-memory.js'
+import type { Audience } from './account-memory.js'
+import type { Platform } from './channel-adapters/definition.js'
+import type { VoiceTurn } from './voice/turn.js'
+import type { PartnerInboundAttachment } from '../../src/channel-message.js'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 
-export type Platform = ChannelDelivery['channel']
+export type { Platform }
 export type ChannelAttachment = import('../../src/channel-message.js').PartnerOutboundAttachment
 export type ChannelAnswer = {reply:string;files?:readonly string[];resendHashes?:readonly string[]}
+export type AudioPayload={data:Buffer;file:ChannelAttachment;continuing:boolean}
+export type AudioReceipt=string|{confirmed:true;messageId?:string}
 export interface ChannelConfig {
   channel: Platform
   baseUrl: string
@@ -15,6 +21,8 @@ export interface ChannelConfig {
   allGroups?: string[]
   facesEnabled?: boolean
   groupStickersEnabled?: boolean
+  // Server-side exclusions for this binding, using qqCustomCatalog hashes.
+  excludedStickerIds?: string[]
   replyVoiceEnabled?: boolean
   replyVoiceGroupId?: string
   voiceCharacter?: string
@@ -34,10 +42,16 @@ export interface ChannelConfig {
   // Empty during the initial read-only identity check, pinned thereafter.
   accountId: string
 }
+export interface IncomingMedia {
+  receive:(signal:AbortSignal, guard:()=>void)=>Promise<PartnerInboundAttachment[]>
+}
+export type InboundBlock=Extract<ContentBlock,{type:'image'|'file'}>
+export type InboundBatch={inbound?:PartnerInboundAttachment[]}
 export interface Incoming {
   id: string
   senderId: string
   text: string
+  media?: IncomingMedia
   receivedAt?: number
   sentAt?: number
   groupId?: string
@@ -68,19 +82,28 @@ export interface PrivateExchange {
   valid:()=>boolean
 }
 export type PrivateFeed=(event:PrivateExchange)=>void|boolean|Promise<void|boolean>
-export type NativeDirect=(input:{
+type NativeResult=ChannelAnswer & {guard:()=>void;completion?:Promise<ChannelAnswer>;alreadyDelivered?:true}
+export type NativeDirect=(input:InboundBatch & {
   partner:string;channel:Platform;digest:string;text:string;signal:AbortSignal;qqStyle?:string
+  voice?:VoiceTurn|undefined
   guard:()=>void;status:(message:string)=>void
-})=>Promise<ChannelAnswer & {guard:()=>void;completion?:Promise<ChannelAnswer>}>
+})=>Promise<NativeResult>
 export type AttentionDecision='skip'|'gray'|'reply'|'fallback'|'name'|'check-name'|'continuation'
 type Cue='mention'|'reply'|'name'|'ambient'|'check-name'|'continuation'
 export interface Attention {
   context:string[];reason:string;mood?:string;addressed:boolean;trigger?:Cue
+  peer?:string
+  relation?:string
   brainState?:import('./anima-runtime.js').PublicState
-  timeline?:{at:number;kind:'member'|'self';target?:Recipient;continuation?:true;skipped?:number}[]
+  // actor is the author of a member line or the recipient of our reply.
+  // replyTo is an index in context (0 is reserved for the speaker heading).
+  timeline?:{at:number;kind:'member'|'self';actor?:string;target?:Recipient;continuation?:true;
+    replyTo?:number;quoted?:true;skipped?:number}[]
 }
 export type Recipient='mention'|'self'|'other'|'unknown'|'name'
-export type Attend=(group:string,text:string,sender:string,recipient?:Recipient,sentAt?:number)=>Incoming['attention']
+// Only the in-memory listener receives protocol identifiers.
+export type QQAddress={target?:string;quoted?:boolean;quotedSelf?:true;messageId?:string;quotedId?:string}
+export type Attend=(group:string,text:string,sender:string,recipient?:Recipient,sentAt?:number,address?:QQAddress)=>Incoming['attention']
 export interface QQOrigin {
   member?:true
   groupId: string
@@ -97,10 +120,11 @@ export interface QQGroupRecovery {
   reopenGroup(origin:QQOrigin,archived:string,guard:()=>void):Promise<boolean>
 }
 export interface QQExchange extends QQOrigin {reply:string}
-export type NativeGroup=(input:{
+export type NativeGroup=(input:InboundBatch & {
   origin:QQOrigin;digest:string;input:ReplyInput;signal:AbortSignal;prepared?:string
+  voice?:VoiceTurn|undefined
   guard:()=>void;status:(message:string)=>void
-})=>Promise<ChannelAnswer & {guard:()=>void;completion?:Promise<ChannelAnswer>}>
+})=>Promise<NativeResult>
 export type QQExcerpt = Pick<QQExchange,'prompt'|'name'|'reply'>
 export type QQFeed = (exchange:QQExchange) => void
 export interface FollowContext {
@@ -112,12 +136,16 @@ export interface FollowContext {
 export type QQDirectory = {groups:{id:string;name:string}[];truncated:boolean}
 export type QQSticker={id:string;tags:string[]}
 export interface Transport {
+  acceptDirect?(event:Incoming):void
+  notificationReady?():boolean
+  notify?(text:string,signal:AbortSignal,beforeSend:()=>void):Promise<void>
   stickerCount?(signal:AbortSignal,allowed:(tag:string)=>boolean):Promise<number>
   stickerOptions?(event:Incoming,signal:AbortSignal):Promise<readonly QQSticker[]>
   validate(signal: AbortSignal, runtime?:boolean): Promise<string> // actual bot account ID
   updatePolicy?(config:ChannelConfig):void
   poll(cursor: string | undefined, signal: AbortSignal): Promise<{ cursor: string; messages: Incoming[]; directRejected?:boolean }>
   reserveCompletion?(event:Incoming):Incoming
+  sendAudio?(event:Incoming,audio:AudioPayload,signal:AbortSignal,guard:()=>void):Promise<AudioReceipt>
   send(event: Incoming, reply: string, signal: AbortSignal, guard: () => void, next?: Transport, segmented?:boolean, attachments?:readonly ChannelAttachment[],sticker?:QQSticker): Promise<void>
   groupName?(group: string): string | undefined
   listGroups?(signal:AbortSignal):Promise<QQDirectory>
@@ -127,6 +155,9 @@ export interface Transport {
   close(): void
 }
 export interface ReplyInput {
+  attachments?:InboundBlock[]
+  mediaFailed?:boolean
+  trial?:true
   entry: Entry
   identity: ReturnType<typeof identityFields>
   zone?: string
@@ -140,7 +171,7 @@ export interface ReplyInput {
   follow?: Pick<FollowContext,'prompt'|'reply'>
   recentGroup?: QQExcerpt[]
   attention?: Attention
-  group?: {trigger:Cue|'follow'|'ordinary'|'relay';at?:number}
+  group?: {trigger:Cue|'follow'|'ordinary'|'relay';at?:number;fromOwner?:boolean}
   brainGuidance?:string
   history: { prompt: string; reply: string }[]
   journal?: {

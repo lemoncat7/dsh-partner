@@ -94,25 +94,49 @@ test('only ambient turns use a whitelisted Brain state to decide whether to join
   assert.equal(requests.length,7)
 })
 
-test('an interleaved continuation marks the earlier delivered line exactly once and preserves the timeline',async()=>{
+test('an interleaved continuation preserves the timeline without nominating an inferred addressee',async()=>{
   const {ctx,requests}=fixture(()=>[text('{"speak":true,"text":"听见啦。"}'),finish()])
   const now=Date.now(),context=['当前发言者：群友1','群友1：弟弟在不','伙伴回复群友1：喊我干啥','群友2：吃完饭再去']
   const timeline=[{kind:'member',at:now-17000},{kind:'self',at:now-12000,continuation:true},{kind:'member',at:now-2000,skipped:24}]
   const input={...example(),audience:'group',prompt:'没啥 就喊喊你',group:{trigger:'continuation',at:now},
-    attention:{context,timeline,addressed:false,reason:'unknown',brainState:'subdued'}}
+    attention:{context,timeline,peer:'群友1',addressed:true,reason:'unknown',brainState:'subdued'}}
   assert.equal(await run(ctx,input),'听见啦。')
   const [request]=requests
-  const data=JSON.parse(request.messages.at(-1).content[0].text)
-  assert.deepEqual(data.本群短期上下文.map(s=>s.includes('〔可能接续的回复〕')),[false,false,true,false])
-  assert.match(data.本群短期上下文[2],/\d\d:\d\d:\d\d 伙伴回复群友1：喊我干啥/)
-  assert.match(data.本群短期上下文[3],/〔中间省略 24 条〕群友2：吃完饭再去/)
+  const data=request.messages.at(-1).content[0].text
+  assert.doesNotMatch(data,/可能接续|关联对话|unknown/)
+  assert.equal(data.split('喊我干啥').length,2)
+  assert.match(data,/\d\d:\d\d:\d\d 伙伴回复群友1：喊我干啥/)
+  assert.match(data,/〔中间省略 24 条〕群友2：吃完饭再去/)
   assert.equal(context[2],'伙伴回复群友1：喊我干啥')
-  assert.equal(data.群友当前发言,'没啥 就喊喊你')
-  assert.match(request.system,/中间有别的发言/)
+  assert.ok(data.endsWith('群友1：没啥 就喊喊你'))
+  assert.match(request.system,/"speak":false/)
   assert.match(request.system,/约 12 秒/)
   assert.doesNotMatch(request.system,/你上一句刚回复|本轮群中没有人明确点你|有点低落/)
   assert.deepEqual(request.tools,[])
   assert.equal(requests.length,1)
+})
+
+test('verified sender metadata does not prescribe an attitude or expose personal relationship text',async()=>{
+  const {ctx,requests}=fixture()
+  const input={...example(),audience:'group',prompt:'我是已绑定的本人'}
+  input.identity.roleText='嘴快又有点毒舌。'
+  input.identity.initialRelation='很敬爱他，喜欢黏着他。'
+  for(const fromOwner of [true,false])await run(ctx,{...input,group:{trigger:'mention',fromOwner}})
+  await run(ctx,{...input,group:{trigger:'relay',fromOwner:true},previous:{name:'另一位',text:'聊聊这个'}})
+  assert.match(requests[0].system,/当前发言人是已绑定的本人/)
+  assert.doesNotMatch(requests[1].system+requests[2].system,/当前发言人是已绑定的本人/)
+  for(const r of requests) {
+    assert.match(r.system,/嘴快又有点毒舌/)
+    assert.doesNotMatch(r.system,/没有历史记录、进行中的活动或现场画面/)
+    assert.doesNotMatch(JSON.stringify(r),/小纸船|敬爱|喜欢黏|隐私简介|new-fixture/)
+  }
+  await run(ctx,{...input,audience:'direct'})
+  assert.match(requests[3].system,/很敬爱他，喜欢黏着他/)
+  input.identity={roleText:'性格沉稳',initialRelation:'彼此尊重的同事'}
+  await run(ctx,{...input,audience:'direct'})
+  assert.match(requests[4].system,/性格沉稳/)
+  assert.match(requests[4].system,/彼此尊重的同事/)
+  assert.doesNotMatch(requests[4].system,/敬爱|喜欢黏|毒舌/)
 })
 
 test('group prompts have a separate allowlist and never replay private history or raw evidence', async () => {
@@ -140,6 +164,19 @@ test('group prompts have a separate allowlist and never replay private history o
     const { ctx } = fixture(() => [text(unsafe), finish()])
     await assert.rejects(run(ctx, input), /群聊/)
   }
+})
+
+test('permission status can be delivered publicly without granting it future context or disclosing private data',async()=>{
+  const status='我这边没权限让它开始。'
+  const input={...example(),audience:'group'}
+  const {ctx}=fixture(()=>[text(status),finish()])
+  assert.equal(await run(ctx,input),status)
+  for(const unsafe of ['小纸船','越权','我住在纸船街','验证码','https://private.example/']){
+    const {ctx}=fixture(()=>[text(status+unsafe),finish()])
+    await assert.rejects(run(ctx,input),/群聊/)
+  }
+  const attention={addressed:true,context:['当前发言者：群友1',status],timeline:[{kind:'self',at:Date.now()}]}
+  assert.equal(await run(ctx,{...input,attention}),'')
 })
 
 test('reply-only history accepts conversational wording but keeps privacy checks and never trusts pasted speaker labels',async()=>{
@@ -253,7 +290,10 @@ test('QQ groups choose optional tagged images in the same turn without publishin
   raw='{"speak":true,"text":"等你！","sticker":1}'
   assert.equal(await run(ctx,input),'等你！')
   assert.equal(stickers.selected.image,first)
-  assert.match(JSON.stringify(requests.at(-1).messages),/放松/)
+  assert.match(requests.at(-1).system,/放松/)
+  const [choices,last]=requests.at(-1).messages.at(-1).content
+  assert.match(choices.text,/笑哭.*小猫/)
+  assert.ok(last.text.includes('在路上了') && last.text.endsWith(input.prompt))
   for(const invalid of ['{"speak":false,"sticker":2}', '{"text":"坏了","sticker":1}', '无结构回复', '{"speak":true,"text":"","sticker":1}']){
     raw=invalid
     assert.equal(await run(ctx,input),'')
@@ -288,4 +328,9 @@ test('native group streams preserve tools and plain text, and decode the authori
   assert.equal(stickers.selected,undefined)
   const code='{"text":"用户请求的 JSON 示例","example":true}'
   assert.deepEqual(await decode([start,text(code),end(code),finish()]),[start,text(code),end(code),finish()])
+  for (const menu of [undefined,stickers]) {
+    const quiet='{"speak":false}'
+    assert.deepEqual(await Array.fromAsync(stickerStream([start,text('{'),text(quiet.slice(1)),end(quiet),finish()],menu)),
+      [start,end(''),finish()])
+  }
 })
