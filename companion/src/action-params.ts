@@ -3,8 +3,7 @@ import type { ApiSchema } from '../../src/channels/qq/action-catalog.js'
 type Fields=Record<string,unknown>
 const object=(v:unknown):v is Fields=>!!v && typeof v==='object' && !Array.isArray(v)
 
-// QQ and Bilibili publish the same restricted schema. Validate it without
-// loading the old plugin's session, transport and authorization stack.
+// Internal operations and service actions share this bounded schema subset.
 export function validateActionParams(schema:ApiSchema,value:unknown,label='QQ') {
   const types=Array.isArray(schema.type)?schema.type:[schema.type]
   const valid=types.some(t=>t==='object'?object(value):t==='array'?Array.isArray(value):
@@ -22,7 +21,12 @@ export function validateActionParams(schema:ApiSchema,value:unknown,label='QQ') 
     const fields=schema.properties??{}
     for (const key of schema.required??[]) if (!Object.hasOwn(value,key)) throw Error('请填写 '+key+'。')
     for (const [key,item] of Object.entries(value)) {
-      if (!Object.hasOwn(fields,key)) throw Error(label+' 操作包含未支持的字段。')
+      if (!Object.hasOwn(fields,key)) {
+        // The QQ/Bilibili service validates the payload against the chosen
+        // operation's own schema after resolving its grant.
+        if (schema.additionalProperties===true) continue
+        throw Error(label+' 操作包含未支持的字段。')
+      }
       validateActionParams(fields[key]!,item,label)
     }
   }

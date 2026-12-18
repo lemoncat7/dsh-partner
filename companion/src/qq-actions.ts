@@ -11,16 +11,18 @@ import { qqCustomCatalog } from '../../src/channels/qq/catalog.js'
 import { DEFAULT_QQ_SETTINGS, validQqId } from '../../src/channels/qq/settings.js'
 import type { Connection } from './channel-store.js'
 import { belongs, inGroup, owner, qqTargets, qqIdText as id, qqObject as object } from './qq-scope.js'
+import { catalogLimit } from './qq-stickers.js'
 import { isPartnerId } from './shared-state.js'
 
 type Fields=Record<string,unknown>
 type Input={
+  originalSticker?:Buffer
   config:Connection; action:QqAction; params:Fields; offset?:number; limit?:number
   workspace:string; signal:AbortSignal; guard:()=>void; start:()=>void
   call:(action:string,params:Fields,signal:AbortSignal,guard:()=>void)=>Promise<unknown>
 }
 
-function parameters(c:Connection,action:QqAction,raw:Fields) {
+export function qqParameters(c:Connection,action:QqAction,raw:Fields) {
   if (!object(raw)) throw Error('QQ 参数必须是对象。')
   const p=structuredClone(raw)
   if (action.id==='send_qzone_msg' && p.ugc_right===undefined)
@@ -84,7 +86,8 @@ async function prepareMedia(input:Input,action:QqAction,p:Fields,guard:()=>void)
     const encoded:string[]=[]
     for (const path of paths) {
       guard()
-      const {data,name}=await mediaFile(input,path)
+      const {data,name}=action.id==='add_custom_face' && input.originalSticker ?
+        {data:input.originalSticker,name:'sticker'}:await mediaFile(input,path)
       if ((total+=data.length)>32*1024*1024) throw Error('媒体合计不能超过 32 MB。')
       if (action.id==='add_custom_face') {
         stickerMediaType(data)
@@ -169,7 +172,7 @@ export async function runQQAction(input:Input):Promise<unknown> {
       c.accountId===c.senderId) throw Error('当前 QQ 连接或操作不可用。')
   const guard=()=>{ signal.throwIfAborted();input.guard() }
   guard()
-  const p=parameters(c,action,input.params)
+  const p=qqParameters(c,action,input.params)
   const op=action.id
   const page=op==='fetch_custom_face_detail'?stickerPageBounds(input.offset,input.limit):undefined
   const read=async(name:string,params:Fields)=>{
@@ -186,9 +189,11 @@ export async function runQQAction(input:Input):Promise<unknown> {
     if (op==='get_msg') return clean(msg)
   }
   const md5=await prepareMedia(input,action,p,guard)
+  let priorIds:Set<string>|undefined
   if (md5) {
-    const existing=await read('fetch_custom_face_detail',{count:200})
+    const existing=await read('fetch_custom_face_detail',{count:input.originalSticker?catalogLimit:200})
     if (!Array.isArray(existing)) throw Error('无法核对收藏表情，未上传。')
+    if(input.originalSticker)priorIds=new Set(existing.map(row=>row?.emoji_id))
     const duplicate=existing.find(e=>typeof e?.md5==='string' && e.md5.toLowerCase()===md5)
     if (duplicate) {
       const [face]=qqCustomCatalog([duplicate])
@@ -207,5 +212,9 @@ export async function runQQAction(input:Input):Promise<unknown> {
   guard()
   if ((voice || op==='send_group_ai_record') && (!object(raw) || !/^-?[1-9]\d{0,18}$/.test(id(raw.message_id))))
     throw Error('QQ 未确认发送结果，请检查实际消息，勿重复发送。')
+  if(priorIds) {
+    if(!object(raw) || typeof raw.emoji_id!=='string' || !raw.emoji_id)throw Error('QQ 未返回新增表情的编号。')
+    if(priorIds.has(raw.emoji_id))return {alreadyCollected:true}
+  }
   return clean(project(c,action,p,raw,page))
 }

@@ -1,43 +1,47 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { CompanionToolName } from './tools/names.js'
-import { cleanupStack } from './cleanup.js'
+import type { ApiSchema } from '../../src/channels/qq/action-catalog.js'
+import { validateActionParams } from './action-params.js'
+import { companionEntry, companionRequest, type CompanionToolName } from './tools/names.js'
 
 type Execution=Parameters<ToolDefinition['execute']>[1]
 export type ToolAccess<T>=(agent:Agent,phase:'declare'|'execute')=>T|undefined
-type Spec<T> = Pick<ToolDefinition,'description'|'parameters'> & {
+type Spec<T> = {
   name:CompanionToolName
   title:string
-  output:'object'|'string'
+  description:string
+  parameters:ApiSchema
   denied:string
   guidance?:string
-  // Capability label for the lightweight conversation model. It can
-  // request a handoff, but receives neither a tool schema nor a grant.
-  handoff?:string
+  checkTransfer?(scope:T,args:unknown):void
   execute(scope:T,args:unknown,exec:Execution):unknown
 }
+type Operation=ReturnType<typeof scopedTool>
 
-type Entry={tool:ToolDefinition;visible(agent?:Agent):boolean;guidance:string|undefined;handoff:string|undefined}
-
-// A declaration (including the model hint in PTC mode) only checks the
-// current agent. Never retain the grant: reacquire it for each invocation.
-export function scopedTool<T>(access:ToolAccess<T>,spec:Spec<T>):Entry {
-  const {name,description,parameters,title,output}=spec
+// A private operation has no registration, call ID or approval of its own.
+// Resolve its scope again for every invocation, including cached host handles.
+export function scopedTool<T>(access:ToolAccess<T>,spec:Spec<T>) {
+  const {name,title,description,parameters,guidance}=spec
+  function resolve(agent:Agent|undefined,args:unknown) {
+    const scope=agent && access(agent,'execute')
+    if (scope===undefined) throw Error(spec.denied)
+    validateActionParams(parameters,args,title)
+    return scope
+  }
   return {
-    visible:agent=>!!agent && access(agent,'declare')!==undefined,
-    guidance:spec.guidance,
-    handoff:spec.handoff,
-    tool:{
-      name,description,parameters,
-      output:{schema:{type:output},render:(_,value)=>[{type:'text',text:output==='object'?JSON.stringify(value):String(value)}]},
-      presentCall:()=>({card:'generic',title}),
-      async execute(args,exec) {
-        exec.signal.throwIfAborted()
-        const scope=exec.agent && access(exec.agent,'execute')
-        if (scope===undefined) throw Error(spec.denied)
-        return spec.execute(scope,args,exec)
-      },
+    name,title,description,parameters,guidance,
+    canTransfer(agent:Agent,args:unknown) {
+      if (!spec.checkTransfer) return false
+      try {
+        spec.checkTransfer(resolve(agent,args),args)
+        return true
+      } catch { return false }
+    },
+    visible:(agent:Agent,phase:'declare'|'execute')=>access(agent,phase)!==undefined,
+    async execute(args:unknown,exec:Execution) {
+      exec.signal.throwIfAborted()
+      return spec.execute(resolve(exec.agent,args),args,exec)
     },
   }
 }
@@ -49,71 +53,103 @@ type Registry={
   }):()=>void
 }
 
-// DSH 0.3 ignores register(..., {when}). Offer one agent-scoped source
-// there, and use conditional registrations only on the 0.2 host.
-function install(tools:Context['tools'],entries:Entry[]) {
-  const registry=tools as Registry
-  if (typeof registry.include==='function') return registry.include({
-    get(name,agent) {
-      const entry=entries.find(e=>e.tool.name===name)
-      return entry?.visible(agent)?entry.tool:undefined
+function dispatcher(operations:ReadonlyMap<string,Operation>,live:()=>boolean):ToolDefinition {
+  return {
+    name:companionEntry,
+    description:'同伴操作。已知参数直接 call，传 tool 和 arguments。只在参数不明时 describe 指定 tool，缺少目录时 list。',
+    parameters:{type:'object',additionalProperties:false,required:['action'],properties:{
+      action:{type:'string',enum:['list','describe','call']},
+      tool:{type:'string'},
+      arguments:{type:'object',additionalProperties:true},
+    }},
+    output:{schema:{type:'object',additionalProperties:true},render:(_,value)=>[
+      {type:'text',text:value && typeof value==='object' && !Array.isArray(value) &&
+        typeof value.text==='string' && Object.keys(value).length===1?value.text:JSON.stringify(value)}
+    ]},
+    isConcurrencySafe:raw=>{
+      const request=companionRequest(raw)
+      return request?.action==='list' || request?.action==='describe'
     },
-    getAll:agent=>entries.filter(e=>e.visible(agent)).map(e=>e.tool),
-  })
-  const undo=cleanupStack()
-  try {
-    for (const {tool,visible} of entries) undo.add(tools.register(tool,{when:({agent})=>visible(agent)}))
-    return undo.close
-  } catch (error) {
-    undo.close()
-    throw error
+    presentCall:raw=>{
+      const request=companionRequest(raw)
+      const label=request && request.action!=='list' && operations.get(request.tool)?.title
+      return {card:'generic',title:label?'同伴 · '+label: '同伴 · 操作目录'}
+    },
+    async execute(raw,exec) {
+      exec.signal.throwIfAborted()
+      if (!live()) throw Error('同伴工具已重新加载，请重试。')
+      const agent=exec.agent
+      const request=companionRequest(raw)
+      if (!agent || !request) throw Error('请使用 companions 的 list、describe 或 call，调用时传 tool 和 arguments。')
+      const denied='本轮没有这项授权，请用 list 查看可用操作。'
+      if (request.action==='list') {
+        const list=Array.from(operations.values()).filter(op=>op.visible(agent,'execute'))
+        if (!list.length) throw Error(denied)
+        return {operations:list.map(op=>({name:op.name,summary:op.title}))}
+      }
+      const op=operations.get(request.tool)
+      if (!op) throw Error(denied)
+      if (request.action==='describe') {
+        if (!op.visible(agent,'execute')) throw Error(denied)
+        return {name:op.name,description:op.description,parameters:structuredClone(op.parameters)}
+      }
+      const result=await op.execute(request.arguments,exec)
+      return typeof result==='string'?{text:result}:result
+    },
   }
 }
 
 export class SessionTools {
-  private readonly entries:Entry[]=[]
-  private live:Entry[]|undefined
-  add(entry:Entry) {
-    if (this.entries.some(e=>e.tool.name===entry.tool.name)) throw Error('重复的同伴工具 '+entry.tool.name)
-    this.entries.push(entry)
+  private readonly operations=new Map<string,Operation>()
+  private entry:ToolDefinition|undefined
+  add(op:Operation) {
+    if (this.operations.has(op.name)) throw Error('重复的同伴操作 '+op.name)
+    this.operations.set(op.name,op)
   }
-  visible(agent:Agent,name:CompanionToolName) {
-    return !!this.live?.some(entry=>entry.tool.name===name && entry.visible(agent))
+  canTransfer(agent:Agent,raw:unknown) {
+    const request=companionRequest(raw)
+    return !!this.entry && request?.action==='call' &&
+      !!this.operations.get(request.tool)?.canTransfer(agent,request.arguments)
   }
-  guidance(agent:Agent,kind:'guidance'|'handoff'='guidance') {
-    if (!this.live) return
-    // In PTC mode the root registry only lists run_code. Reuse the same
-    // visibility decision as the SDK and never parse its generated text.
-    return this.live.filter(e=>e[kind] && e.visible(agent)).map(e=>e[kind]).join(kind==='handoff'?'、':'\n')
+  guidance(agent:Agent) {
+    if (!this.entry) return
+    const available=Array.from(this.operations.values()).filter(op=>op.visible(agent,'declare'))
+    if (!available.length) return ''
+    return ['同伴入口 companions，参数 {action:"call",tool:"操作名",arguments:{...}}。本轮操作：'+available.map(op=>op.name).join('、')+'。',
+      ...available.map(op=>op.guidance).filter(Boolean)].join('\n')
   }
   mount(ctx:Context) {
     let closed=false
     const subscription=ctx.inject(['tools'],scope=>{
-      // Some lightweight hosts invoke the optional injection before
-      // providing a tool registry. Keep ordinary conversations available.
       if (closed || !scope.tools) return
-      // A tool step may still hold a definition across a hot reload.
-      const live=():boolean=>this.live===entries
-      const entries:Entry[]=this.entries.map(({tool,visible,guidance,handoff})=>({
-        guidance,handoff,visible:agent=>live() && visible(agent),
-        tool:{...tool,async execute(args,exec) {
-          if (!live()) throw Error('同伴工具已重新加载，请重试。')
-          return tool.execute(args,exec)
-        }},
-      }))
-      const remove=install(scope.tools,entries)
-      this.live=entries
-      return ()=>{
-        if (live()) this.live=undefined
-        remove()
+      const current=()=>this.entry===entry
+      const entry:ToolDefinition=dispatcher(this.operations,current)
+      const visible=(agent?:Agent)=>{
+        if (!current() || !agent) return false
+        for(const op of this.operations.values()) if (op.visible(agent,'declare')) return true
+        return false
+      }
+      // 0.3 uses a scoped source. Older hosts use the conditional registration.
+      const registry=scope.tools as Registry
+      this.entry=entry
+      try {
+        const remove=typeof registry.include==='function'?registry.include({
+          get:(name,agent)=>name===companionEntry && visible(agent)?entry:undefined,
+          getAll:agent=>visible(agent)?[entry]:[],
+        }):scope.tools.register(entry,{when:({agent})=>visible(agent)})
+        return ()=>{
+          if (current()) this.entry=undefined
+          remove()
+        }
+      } catch(error) {
+        if (current()) this.entry=undefined
+        throw error
       }
     })
     return ()=>{
       if (closed) return
       closed=true
-      this.live=undefined
-      // Cordis returns a Fiber. A lightweight host may return the effect
-      // disposer directly or skip installing an optional service.
+      this.entry=undefined
       const handle:unknown=subscription
       if (typeof handle==='function') handle()
       else if (subscription) void Promise.resolve(subscription.dispose()).catch(()=>

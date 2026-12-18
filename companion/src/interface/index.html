@@ -212,7 +212,7 @@
         </div>
         <details class="role-option" id="agreements">
           <summary>行为约定 <span id="agreement-state"></span><i class="key-arrow"></i></summary>
-          <label class="enable-role"><span>长任务转后台<small id="background-hint">可直接请同伴把任务交给后台。生图等耗时任务直接转后台，短任务从第 4 次工具调用起转后台。完成后回到原会话。</small></span><input id="partner-forceBackground" type="checkbox" role="switch" aria-label="长任务转后台" aria-describedby="background-hint"></label>
+          <label class="enable-role"><span>长任务转后台<small id="background-hint">生图等耗时任务直接转后台，短任务从第 3 次工具调用起转后台。你可以继续聊，完成后同伴会在原会话回复。</small></span><input id="partner-forceBackground" type="checkbox" role="switch" aria-label="长任务转后台" aria-describedby="background-hint"></label>
           <div id="legacy-boundary" hidden>
             <label for="partner-boundary">已有的相处边界</label>
             <textarea id="partner-boundary" maxlength="1000" rows="3" placeholder="比如，拿不准我的意思时，先问一句。"></textarea>
@@ -243,13 +243,28 @@
       </label>
     </section>
     <section id="expression" data-title="表达方式" hidden>
+        <label class="enable-role" id="reply-toggle">
+          <span>自定义回复<small id="reply-mode"></small></span>
+          <input type="checkbox" id="partner-chatStyleEnabled" role="switch" aria-label="自定义回复" aria-controls="reply-details" aria-describedby="reply-mode">
+        </label>
+        <div id="reply-details" hidden>
+          <label for="partner-chatStyle">希望怎么回复</label>
+          <textarea id="partner-chatStyle" maxlength="2000" rows="4" aria-describedby="chat-style-hint" placeholder="像平时发消息那样写。可以讲讲你得意、心虚、着急时会怎么说话。"></textarea>
+          <p id="chat-style-hint" class="subtle">用于主会话和私聊。群里也想保留的语气，写在「人物设定」里。</p>
+        </div>
+        <div class="reply-library">
+          <div class="reply-library-heading">
+            <strong>相处习惯</strong>
+            <button type="button" id="reply-habits" aria-haspopup="dialog">全部 <span id="reply-habits-count"></span><i class="key-arrow" aria-hidden="true"></i></button>
+          </div>
+          <div id="reply-categories" role="group" aria-label="常用相处习惯"></div>
+          <p class="subtle">习惯单独保存。点「全部」查看和添加六类习惯。</p>
+        </div>
         <label for="partner-length">回复篇幅</label>
         <select id="partner-length"><option value="adaptive">随对话调整</option><option value="short">简短</option><option value="balanced">自然</option><option value="rich">展开细节</option></select>
         <div id="legacy-style" hidden>
-          <label for="partner-voice">说话方式</label>
+          <label for="partner-voice">原有说话方式</label>
           <textarea id="partner-voice" maxlength="1500" rows="2"></textarea>
-          <label for="partner-chatStyle">聊天偏好</label>
-          <textarea id="partner-chatStyle" maxlength="2000" rows="2"></textarea>
         </div>
         <label class="enable-role"><span>允许动作旁白</span><input type="checkbox" id="partner-narration" role="switch"></label>
         <label class="enable-role"><span>分段回复<small id="segmented-hint">渠道按语意分条发送，DSH 保留一轮完整问答。</small></span><input type="checkbox" id="partner-segmentedReplies" role="switch" aria-label="分段回复" aria-describedby="segmented-hint"></label>
@@ -271,11 +286,13 @@
     <div id="trial-audience" role="group" aria-label="试聊场景">
       <button type="button" class="choice" data-audience="direct" aria-pressed="true">私聊</button>
       <button type="button" class="choice" data-audience="group" aria-pressed="false">群聊</button>
+      <button type="button" class="choice" data-audience="ambient" aria-pressed="false">主动接话</button>
     </div>
     <p class="subtle" id="trial-help"></p>
+    <label id="trial-habit-option" class="enable-role" hidden>试用已确认的相处习惯<input id="trial-habits" type="checkbox" role="switch"></label>
     <div id="trial-examples" role="group" aria-label="试聊示例"></div>
-    <label for="trial-input">你想对伙伴说</label>
-    <textarea id="trial-input" rows="3" maxlength="600" autocomplete="off" placeholder="试试平时会说的话"></textarea>
+    <label id="trial-label" for="trial-input">你想对伙伴说</label>
+    <textarea id="trial-input" rows="3" maxlength="600" autocomplete="off" aria-describedby="trial-help" placeholder="试试平时会说的话"></textarea>
     <section id="trial-result" role="status" hidden></section>
   </div>
   <div class="dialog-actions">

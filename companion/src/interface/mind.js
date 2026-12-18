@@ -4,8 +4,23 @@
 // fetched on demand and dropped when the sheet is closed.
 const memoryLabels={fact:'事实',preference:'偏好',relationship:'关系',event:'共同经历',boundary:'边界',style:'相处习惯'};
 const noteKind=n=>n.style?'style':n.kind;
+const habitKinds={
+  prefer:['表达偏好','喜欢怎样的表达','直接说你的看法，短句就好。'],
+  avoid:['避免事项','希望避开什么','每次都用问题结尾。'],
+  perception:['理解方式','怎样理解我的话','我说「服了」多半是在吐槽。'],
+  response:['如何回应','怎样接话','先让我讲完，等我问了再给建议。'],
+  intensity:['语气分寸','语气轻重到什么程度','可以互相打趣，轻轻损一句就收。'],
+  example:['对话示例','伙伴回','准时放你出笼了？'],
+};
+const habitPairs={
+  response:['场景','我在说工作上的烦心事时','写下遇到这种情况时，你希望伙伴怎么接话。'],
+  example:['对方说','终于下班了！','伙伴只参考示例的语气，不会照搬台词。'],
+};
+const habitKind=n=>Object.hasOwn(habitKinds,n?.styleKind)?n.styleKind:'prefer';
+const noteLabel=n=>n.style?habitKinds[habitKind(n)][0]:memoryLabels[n.kind];
 const mindTitles={journal:'共同记忆',memory:'记忆条目',timeline:'记忆时间线',habits:'相处习惯',life:'作息与惦记',activity:'动态与关注',mood:'心情与亲密度'};
-const visibleNotes=(mode,notes)=>mode==='habits'?notes.filter(n=>n.style):notes;
+const visibleNotes=({mode,styleKind},notes)=>mode==='habits'?
+  notes.filter(n=>n.style&&(!styleKind||habitKind(n)===styleKind)):notes;
 const mindTime=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
 const mindButton=(label,action,callback,style='text-action')=>{
   const button=command(label,callback,style);
@@ -27,23 +42,24 @@ function clearSheet() {
 inspector.addEventListener('close',()=>{
   if (!inspector.open) clearSheet();
 });
-async function openMind(mode,initialTab) {
+async function openMind(mode,initialTab,styleKind) {
   const partner=profilePartner;
   currentSheet?.cancel?.();
   const view={partner,mode,tab:'active',search:'',busy:false};
+  if(mode==='habits' && Object.hasOwn(habitKinds,styleKind)) view.styleKind=styleKind;
   currentSheet=view;
-  const title=mindTitles[mode];
+  const title=habitKinds[view.styleKind]?.[0]||mindTitles[mode];
   inspectDialog(mode,title,[make('p','subtle','正在读取…')]);
   try {
     const model=await portraits.host('mind',{id:partner.id,brief:mode!=='journal'});
     if (!inSheet(view)) return;
     if (initialTab) view.tab=initialTab;
-    else if (visibleNotes(mode,model.notes).some(n=>n.status==='pending')) view.tab='pending';
+    else if (visibleNotes(view,model.notes).some(n=>n.status==='pending')) view.tab='pending';
     fillSheet(view,model);
     if(view.updateDirty) refreshUpdates(view);
   } catch(error) {
     if(inSheet(view)) inspectDialog(mode,title,[make('p','delete-status',error.message),
-      command('重新读取',()=>openMind(mode,initialTab),'primary')]);
+      command('重新读取',()=>openMind(mode,initialTab,styleKind),'primary')]);
   }
 }
 function inSheet(view) {
@@ -90,8 +106,10 @@ function fillSheet(view,model,op) {
   updateMind(view.partner,model);
   view.model=model;
   if(view.mode==='memory'||view.mode==='habits') {
-    if(op && view.tab==='pending'&&!visibleNotes(view.mode,model.notes).some(n=>n.status==='pending')) view.tab='active';
-    renderMemories(view);
+    const notes=visibleNotes(view,model.notes);
+    if(!op && view.styleKind && !notes.length) return editMemory(view,undefined,true);
+    if(op && view.tab==='pending'&&!notes.some(n=>n.status==='pending')) view.tab='active';
+    renderMemories(view,notes);
   }
   else if(view.mode==='journal') renderJournal(view);
   else if(view.mode==='timeline') renderTimeline(view);
@@ -164,24 +182,28 @@ function renderMood(view) {
   }
   inspectDialog('mood','心情与亲密度',[head,picker,level,bars,help,timeline]);
 }
-function renderMemories(view) {
+function renderMemories(view,notes=visibleNotes(view,view.model.notes)) {
+  view.restoreHabitBack?.();
+  view.restoreHabitBack=undefined;
   const {summary:m}=view.model;
   const habits=view.mode==='habits';
-  const notes=visibleNotes(view.mode,view.model.notes);
+  const category=habitKinds[view.styleKind];
   const pending=notes.filter(n=>n.status==='pending').length;
   const active=notes.length-pending;
   const contents=[];
   if(!habits)contents.push(timelineLink(()=>switchMemoryView(view,'timeline'),'时间线与总结'));
   const enabled=identityFor(view.partner).enabled!==false;
   const subtitle=make('p','subtle',!enabled?'角色已暂停。已有记录保留。':m.policy==='paused'?'记忆已关闭。已有记录保留。':'已记住的条目会在合适的时候用于对话。');
-  if(habits&&enabled&&m.policy!=='paused') subtitle.textContent='明确说「以后」，或 30 天内 3 次提出同类要求时，伙伴会尝试整理成习惯，等你确认。最多启用 8 条。';
+  if(habits&&enabled&&m.policy!=='paused') subtitle.textContent=category?
+    habitPairs[view.styleKind]?.[2]||category[1]+'？可以指定适用场景。':
+    '按场景告诉伙伴怎样理解你、怎么接话。对话中提炼的习惯，确认后才会生效。最多启用 16 条。';
   const tabs=make('div','memory-tabs');
   for(const [key,label] of [['active','已记住 '+active],['pending','待确认 '+pending]]) {
     const button=mindButton(label,key,()=>{view.tab=key;view.search='';view.focusId=undefined;renderMemories(view)});
     button.setAttribute('aria-pressed',String(view.tab===key));
     tabs.append(button);
   }
-  tabs.append(mindButton(habits?'＋ 添加习惯':'＋ 记一件事','new',()=>editMemory(view)));
+  tabs.append(mindButton(category?'＋ 添加':habits?'＋ 添加习惯':'＋ 记一件事','new',()=>editMemory(view)));
   const search=make('input');
   search.type='search';search.placeholder=habits?'搜索习惯':'搜索记忆';search.value=view.search;
   search.setAttribute('aria-label',search.placeholder);
@@ -189,9 +211,9 @@ function renderMemories(view) {
   let limit=12;
   function paint(){
     const items=notes.filter(n=>n.status===view.tab &&
-      (!view.search || (n.text+memoryLabels[noteKind(n)]).toLowerCase().includes(view.search.toLowerCase())));
+      (!view.search || [n.text,noteLabel(n),n.styleWhen,memoryLabels[noteKind(n)]].join(' ').toLowerCase().includes(view.search.toLowerCase())));
     list.replaceChildren();
-    const example=habits?'比如，心情不好时，先听我说完再提建议。':'可以先记一件小事，或在会话中说「请记住……」。';
+    const example=category?'还没有记住这类习惯。':habits?'比如，心情不好时，先听我说完再提建议。':'可以先记一件小事，或在会话中说「请记住……」。';
     if (!items.length) list.append(make('p','empty-note',view.search?'没有找到匹配的内容。':view.tab==='pending'?'没有需要确认的内容。':example));
     const focused=items.findIndex(n=>n.id===view.focusId);
     if(focused>0)items.unshift(...items.splice(focused,1));
@@ -207,15 +229,30 @@ function renderMemories(view) {
   contents.push(subtitle,tabs);
   if ((view.tab==='pending'?pending:active)>3 || view.search) contents.push(search);
   contents.push(list);
-  inspectDialog(view.mode,mindTitles[view.mode],contents);
+  inspectDialog(view.mode,category?.[0]||mindTitles[view.mode],contents);
+}
+function habitPreview(key,when,text) {
+  const pair=stack('habit-pair');
+  const line=(label,value)=>stack('habit-line',make('small','',label),make('p','note-text',value));
+  if(when) {
+    const first=line(habitPairs[key][0],when);
+    first.classList.add('habit-when');
+    pair.append(first);
+  }
+  pair.append(line(habitKinds[key][1],text));
+  return pair;
 }
 function noteCard(view,n) {
   const card=make('article','memory-item');
   card.dataset.kind=noteKind(n);
   const source=({direct:'专属账号私聊',group:'专属账号群聊',import:'原伙伴',conversation:'会话',manual:'手动'})[n.source];
-  const meta=stack('note-meta',make('b','',(n.pinned?'已固定 · ':'')+memoryLabels[noteKind(n)]),make('time','',source+' · '+turnTime(n.revised || n.at)));
+  const meta=stack('note-meta',make('b','',(n.pinned?'已固定 · ':'')+noteLabel(n)),make('time','',source+' · '+turnTime(n.revised || n.at)));
   card.append(meta);
-  card.append(make('p','note-text',n.text));
+  if(n.style && habitPairs[habitKind(n)]) card.append(habitPreview(habitKind(n),n.styleWhen,n.text));
+  else {
+    if(n.style && n.styleWhen) card.append(make('p','habit-when','适用场景 · '+n.styleWhen));
+    card.append(make('p','note-text',n.text));
+  }
   const prior=n.replaces && view.model.notes.find(other=>other.id===n.replaces);
   if(prior) card.append(make('p','subtle','确认后将替换「'+prior.text+'」'));
   if(n.style && n.repetitions>1) card.append(make('small','subtle','在对话中提到过 '+n.repetitions+' 次'));
@@ -256,7 +293,7 @@ function noteCard(view,n) {
   card.append(actions);
   return card;
 }
-function editMemory(view,n) {
+function editMemory(view,n,firstHabit=false) {
   const habits=view.mode==='habits';
   const kind=make('select');
   kind.setAttribute('aria-label','记忆类型');
@@ -264,34 +301,92 @@ function editMemory(view,n) {
   kind.value=habits?'style':n?noteKind(n):'preference';
   kind.hidden=habits;
   const text=make('textarea');
-  text.setAttribute('aria-label','记忆内容');
-  text.value=n?.text || '';text.rows=5;
+  text.id='memory-text';
+  text.value=n?.text || '';
   const counter=make('small','subtle habit-limit');
+  const choices=make('div','habit-kinds');
+  choices.setAttribute('role','group');
+  choices.setAttribute('aria-label','习惯类型');
+  const when=make('textarea');
+  when.id='habit-when';
+  when.maxLength=120;
+  when.value=n?.styleWhen||'';
+  const scene=make('label');
+  const sceneLabel=make('span');
+  const optional=make('span','optional');
+  scene.append(sceneLabel,optional,when);
+  const label=make('label');
+  label.htmlFor=text.id;
+  const options=stack('habit-options',scene,label);
+  const guidance=make('p','subtle habit-guide');
+  let selected=view.styleKind||habitKind(n);
+  if(!view.styleKind) {
+    options.prepend(choices);
+    for(const [key,[name]] of Object.entries(habitKinds)) {
+      const choice=command(name,()=>{selected=key;updateFields()},'choice');
+      choice.dataset.styleKind=key;
+      choices.append(choice);
+    }
+  }
+  function updateFields() {
+    const style=kind.value==='style';
+    options.hidden=!style;
+    const pair=habitPairs[selected];
+    guidance.hidden=!style||!pair;
+    text.setAttribute('aria-label',style?habitKinds[selected][1]:'记忆内容');
+    if(style) {
+      for(const choice of choices.children)
+        choice.setAttribute('aria-pressed',String(choice.dataset.styleKind===selected));
+      sceneLabel.textContent=pair?.[0]||'适用场景';
+      optional.textContent=selected==='example'?'选填，也可写场景':'选填';
+      when.rows=pair?2:1;
+      when.placeholder='比如，'+(pair?.[1]||'和你说起烦心事时');
+      label.textContent=habitKinds[selected][1];
+      guidance.textContent=pair?.[2]||'';
+    }
+    text.rows=style?3:5;
+    text.maxLength=style?120:400;
+    text.placeholder=style?'比如，'+habitKinds[selected][2]:'写下想让伙伴记住的事';
+    checkLength();
+  }
   function checkLength() {
     const style=kind.value==='style';
-    text.maxLength=style?120:400;
-    text.placeholder=style?'比如，聊到烦心事时，先听我说完再提建议。':'写下想让伙伴记住的事';
     counter.hidden=!style;
     counter.textContent=text.value.length+' / '+text.maxLength+' 字';
     // Switching an existing long note to a habit must never truncate it.
     text.setCustomValidity(text.value.length>text.maxLength?'请把相处习惯精简到 120 字以内。':'');
   }
-  text.oninput=kind.onchange=checkLength;
-  checkLength();
+  text.oninput=checkLength;
+  kind.onchange=updateFields;
+  updateFields();
   const lifetime=make('select');
   lifetime.setAttribute('aria-label','记忆期限');
   if (n?.expiresAt) lifetime.add(new Option('保留原期限 · '+mindTime.format(n.expiresAt),''));
   for(const [key,title] of [['forever','长期记住'],['day','保留 24 小时'],['week','保留 7 天']])
     lifetime.add(new Option(title,key));
   const save=mindButton('保存','save',()=>text.reportValidity()&&writeMind(view,{op:n?'edit':'add',noteId:n?.id,
-    kind:kind.value,text:text.value,lifetime:lifetime.value||undefined}),'primary');
-  const cancel=mindButton('返回','cancel',()=>requestDismiss(inspector,()=>renderMemories(view)),'outline');
+    kind:kind.value,text:text.value,lifetime:lifetime.value||undefined,
+    ...(kind.value==='style' && {styleKind:selected,styleWhen:when.value.trim()})}),'primary');
+  const back=get('inspect-back');
+  const leave=firstHabit?back.backAction:()=>renderMemories(view);
+  if(view.styleKind&&!firstHabit)
+    view.restoreHabitBack=sheetBack('返回'+habitKinds[view.styleKind][0],leave);
+  const cancel=mindButton('返回','cancel',()=>requestDismiss(inspector,leave),'outline');
   const tracked=n && view.model.life?.items.some(item=>item.id===n.id);
   const hint=n?.status==='pending'?'修改后仍需确认才会用于对话。':tracked?'更改内容、类型或期限后，需要重新选择惦记时间。':'不要记录密码、验证码和私钥。';
-  const title=habits?(n?'编辑习惯':'添加习惯'):(n?'编辑记忆':'记一件事');
-  inspectDialog(view.mode,title,[stack('memory-form',kind,text,counter,lifetime,make('p','subtle',hint),stack('note-actions',cancel,save))]);
-  rememberDraft(inspector,inspector.querySelector('.memory-form'));
-  text.focus();
+  const title=view.styleKind?habitKinds[selected][0]+(n?' · 编辑':' · 添加'):
+    habits?(n?'编辑习惯':'添加习惯'):(n?'编辑记忆':'记一件事');
+  const form=stack('memory-form',kind,guidance,options,text,counter,lifetime,make('p','subtle',hint),stack('note-actions',cancel,save));
+  if(firstHabit) {
+    const paused=identityFor(view.partner).enabled===false?'角色':view.model.summary.policy==='paused'?'记忆':'';
+    if(paused) form.prepend(make('p','subtle',paused+'已暂停，恢复后才会用于对话。'));
+  }
+  inspectDialog(view.mode,title,[form]);
+  rememberDraft(inspector,form);
+  if(view.styleKind) {
+    if(matchMedia('(pointer:fine)').matches) (habitPairs[selected]?when:text).focus({preventScroll:true});
+  } else if(kind.value==='style') choices.querySelector('[aria-pressed=true]').focus({preventScroll:true});
+  else text.focus();
 }
 get('home-memory').onclick=()=>openMind('journal');
 get('home-life').onclick=()=>openMind('life');
@@ -708,7 +803,10 @@ function writeActivity(view,activityAction,fields={}) {
   return writeMind(view,{op:'activity',activityAction,activityVersion:view.model.activity.version,...fields});
 }
 const watchKinds={topic:'聊天关键词',file:'本地文件',github:'GitHub 正式版',issues:'GitHub Issue / PR',qzone:'QQ 空间',notice:'群公告',npm:'npm 下载量'};
-const activityModes={letter:'给我留言',creation:'自由创作',qzone:'浏览动态',post:'发表说说',like:'点赞',comment:'评论'};
+const explorationNames={trends:'看热度',news:'读新闻',research:'查资料',projects:'发现项目',biliSearch:'搜视频'};
+const activityModes={...explorationNames,letter:'给我留言',creation:'自由创作',qzone:'浏览动态',post:'发表说说',like:'点赞',comment:'评论'};
+const activityNames={...explorationNames,stickers:'整理表情',biliSearch:'B 站搜索',letter:'留言',creation:'创作',update:'关注进展',qzone:'浏览空间',post:'已发表说说',like:'已点赞',comment:'已评论',bilibili:'B 站活动'};
+const activityIdeas={...explorationNames,stickers:'整理收藏表情',biliSearch:'去 B 站搜视频',letter:'给你留言',creation:'写点东西',qzone:'看看空间动态',social:'去空间互动',bilibili:'逛逛 B 站',quiet:'休息一下'};
 const spaceWrites=['post','like','comment'];
 const qqVisibilityTitles={1:'所有人可见',4:'好友可见',64:'仅自己可见'};
 const activityTabs={settings:['主动活动','activity-settings-tab'],watches:['持续关注','activity-watches'],notifications:['主动通知','activity-notifications'],history:['活动记录','activity-history']};
@@ -716,6 +814,46 @@ const watchChanges={add:'开始关注',edit:'更新设置',pause:'暂停',resume
 const notifyChannels={qq:'QQ 私聊',wechat:'微信私聊'};
 const notifyStates={sent:'已发送',missed:'未发送',unknown:'发送结果未知',pending:'待发送'};
 const notifyMatch=(targets,option)=>targets.some(t=>t.channel===option.channel&&t.binding===option.binding);
+
+function activityReceipts(item) {
+  const receipts=[];
+  if(item.delivery)receipts.push(item.delivery==='sent'?'已同步到主会话':'未送达主会话');
+  for(const {channel,status} of item.notices||[]){
+    const target=channel==='recent'?'最近私聊':notifyChannels[channel];
+    const state=notifyStates[status];
+    if(target&&state)receipts.push(target+' '+state);
+  }
+  return receipts.join(' · ');
+}
+
+// A configured destination says nothing about the last send. Render only
+// receipts attached to the letter, even if another channel is selected now.
+function activityStatus(a) {
+  const box=stack('activity-status');
+  box.setAttribute('role','status');
+  const line=(text,warning=false)=>box.append(make('p',warning?'channel-warning':'subtle',text));
+  const running=a.enabled&&!a.paused;
+  const status={queued:'已排队',running:'正在进行',deferred:'已顺延到下次闲时',quiet:'上次选择了安静',
+    failed:'未能完成，请检查来源或默认模型',unknown:'上次操作结果未知，不会自动重发'};
+  if(!running)line(a.enabled?'闲时活动已暂停':'闲时活动已关闭');
+  else if(status[a.status]) {
+    const at=a.lastAt&&a.status!=='queued'?turnTime(a.lastAt)+' · ':'';
+    line(at+status[a.status],a.status==='unknown'||a.status==='failed');
+  }
+  const latest=a.items.find(item=>item.kind!=='update');
+  if(latest) {
+    const names=a.items.filter(item=>item.kind!=='update'&&item.at===latest.at).map(item=>activityNames[item.kind]);
+    line('最近活动 '+turnTime(latest.at)+' · '+names.join('、'));
+  }
+  const letter=a.items.find(item=>item.kind==='letter');
+  if(letter)line((letter.at===latest.at?'留言状态':'最近留言 '+turnTime(letter.at))+' · '+(activityReceipts(letter)||'仅保存在活动记录'));
+  else if(a.modes.includes('letter'))line('近期暂无留言');
+  if(running&&a.nextAt&&a.status!=='running'&&a.status!=='queued') {
+    const idea=activityIdeas[a.nextKind];
+    line('下次最早 '+turnTime(a.nextAt)+(idea?' · 可能会'+idea:''));
+  }
+  return box;
+}
 
 function watchNotificationHint(a) {
   const routes=a.linked?['主会话']:[];
@@ -756,7 +894,7 @@ function notificationSettings(view,a) {
   local.input.onchange=()=>{draft.toSession=local.input.checked;update()};
   const channels=mindButton('渠道设置','notify-channels',()=>requestDismiss(inspector,()=>{
     view.cancel?.();
-    activityBack('返回主动通知',()=>openMind('activity','notifications'));
+    sheetBack('返回主动通知',()=>openMind('activity','notifications'));
     openChannels(options.find(o=>!o.binding)?.channel||'qq','私聊');
   }));
   const modes=stack('notify-modes');
@@ -818,14 +956,15 @@ function notificationSettings(view,a) {
     submit.textContent=confirmScope?'确认当前私聊范围':'保存通知设置';
   }
   update();
-  const root=stack('notify-settings',make('p','subtle','只发送新留言和关注变化，不影响普通对话。'),
+  const root=stack('notify-settings',activityStatus(a),
+    make('p','subtle','同伴自行决定是否留言，关注变化按各项设置通知。'),
     local.label,stack('life-heading',make('h3','','本人私聊'),channels),modes,hint,accounts,warning,reload,submit);
   return {root,initial:draft.initial,read};
 }
 
 // A nested sheet borrows the inspector's back button, including the route
 // and scroll position it inherited from settings or the profile.
-function activityBack(label,leave) {
+function sheetBack(label,leave) {
   const button=get('inspect-back'),back=button.backAction,previous=button.getAttribute('aria-label');
   const restore=()=>setSettingsBack(inspector,back,previous);
   setSettingsBack(inspector,()=>{restore();leave()},label);
@@ -853,8 +992,9 @@ function activityGrant(view,kind,label='去授权') {
     // operation they need. Returning never submits the editor.
     view.cancel?.();
     view.invalidateTimer=undefined;
-    const restore=activityBack(form?'返回关注设置':'返回动态与关注',resume);
-    openChannels('qq',kind==='notice'?'群公告':'QQ 空间');
+    const restore=sheetBack(form?'返回关注设置':'返回动态与关注',resume);
+    if(kind==='bilibili')openChannels('bilibili');
+    else openChannels('qq',kind==='notice'?'群公告':'QQ 空间');
     if(form)currentSheet.returnToDraft=()=>{restore();resume()};
   });
 }
@@ -970,7 +1110,7 @@ function watchForm(view,watch) {
   };
   const form=stack('memory-form watch-form',watch?make('strong','',watchKinds[kind]):choices,input,group,hint,access,
     interval,autoHint,notify.label,pinned.label,changes,submit);
-  const restore=activityBack(watch?'返回关注详情':'返回持续关注',()=>{
+  const restore=sheetBack(watch?'返回关注详情':'返回持续关注',()=>{
     view.watchForm=undefined;
     renderActivity(view);
     body.scrollTop=top;
@@ -1014,7 +1154,7 @@ function activitySchedule(view,a) {
     void writeActivity(view,action,{...fields,qqGrant:qq.grant});
   };
   const save=fields=>change('set',{enabled:a.enabled,minutes:a.minutes,modes,toSession:a.toSession,...fields});
-  const options=directorySwitch('闲时自主活动','聊天后重新计时，休息时顺延。伙伴也可以保持安静，调用模型可能计费。',a.enabled);
+  const options=directorySwitch('闲时自主活动','越接近所选间隔，越容易唤醒。聊天后重新计时，休息时顺延。模型调用可能计费。',a.enabled);
   options.input.id='activity-enabled';
   options.input.disabled=!a.enabled && (a.paused||!modes.length);
   options.input.onchange=()=>{
@@ -1028,8 +1168,9 @@ function activitySchedule(view,a) {
   if(a.enabled&&!a.paused) {
     const interval=make('select');
     interval.id='activity-minutes';
-    interval.setAttribute('aria-label','闲置时长');
-    for(const value of [60,120,240,480,1440])interval.add(new Option('闲置 '+value/60+' 小时后',String(value)));
+    interval.setAttribute('aria-label','闲时唤醒间隔');
+    const duration=value=>value<60?value+' 分钟':Math.floor(value/60)+' 小时'+(value%60?' '+value%60+' 分钟':'');
+    for(const value of [30,60,120,240,480,1440])interval.add(new Option(duration(value),String(value)));
     interval.value=String(a.minutes);
     interval.disabled=working||!modes.length;
     interval.onchange=()=>{
@@ -1042,13 +1183,10 @@ function activitySchedule(view,a) {
       else change('run');
     },'outline');
     run.disabled=working||!modes.length;
-    const status={queued:'已排队',running:'正在进行',deferred:'已顺延到下次闲时',quiet:'这次选择了安静',done:'已留下动态',failed:'未能完成，请检查来源或默认模型',
-      unknown:'QQ 未确认结果，不会自动重发。请先核对空间。'}[a.status];
-    const lines=[!working && a.lastAt && turnTime(a.lastAt),status,a.nextAt && a.status!=='running' && '下次最早 '+turnTime(a.nextAt)];
-    const info=make('p',a.status==='unknown'?'channel-warning':'subtle',lines.filter(Boolean).join(' · '));
-    info.setAttribute('role','status');
-    schedule.append(stack('routine-actions',interval,run),info);
+    schedule.append(stack('routine-actions',interval,run),
+      make('p','subtle','通常闲置 '+duration(a.minutes*4/5)+' 至 '+duration(a.minutes)+' 后唤醒，另有安排时按计划。'));
   }
+  schedule.append(activityStatus(a));
   function toggle(kind,hint='',allowed=true) {
     const selected=modes.includes(kind);
     const write=spaceWrites.includes(kind);
@@ -1067,14 +1205,14 @@ function activitySchedule(view,a) {
   const choices=stack('activity-modes',stack('life-heading',make('h3','','同伴内')),
     stack('activity-mode-grid',toggle('letter'),toggle('creation')));
   if(modes.includes('letter')) {
-    const delivery=directorySwitch('留言同步到主会话',a.linked?'':'先打开一次 DSH 主会话，建立关联。',a.toSession);
+    const delivery=directorySwitch('留言同步到主会话',a.linked?'私聊去向可在「主动通知」设置。':'先打开一次 DSH 主会话，建立关联。',a.toSession);
     delivery.input.id='activity-to-session';
     delivery.input.disabled=working||a.paused||(!a.linked&&!a.toSession);
     delivery.input.onchange=()=>{
       delivery.input.checked=a.toSession;
       void save({toSession:!a.toSession});
     };
-    choices.append(delivery.label);
+    choices.append(make('p','subtle',modes.includes('creation')?'同伴可主动找你，也可在有新发现后决定要不要分享。':'同伴想找你时才会留言。'),delivery.label);
   }
   const canWrite=kind=>modern&&!!qq.grant&&qq[kind]===true&&(kind!=='post'||!!visibility);
   const space=stack('activity-space',stack('life-heading',make('h3','','QQ 空间'),activityGrant(view,'qzone','授权与范围')),
@@ -1087,7 +1225,17 @@ function activitySchedule(view,a) {
   }
   if(!modern)space.append(make('p','subtle','当前服务仅支持浏览，升级同伴后可设置空间互动。'));
   else if(!qq.space||!spaceWrites.every(canWrite))space.append(make('p','subtle','在「授权与范围」开启 QQ 能力并勾选所需操作。点赞和评论还需授权读取好友空间动态。'));
-  const config=stack('activity-config',schedule,choices,space);
+  const explore=stack('activity-modes',stack('life-heading',make('h3','','联网探索')),
+    stack('activity-mode-grid',toggle('trends'),toggle('news'),toggle('research'),toggle('projects')),
+    make('p','subtle','通过 DSH 搜索公开话题。每次最多查一次，来源留在活动记录里。'));
+  const bili=a.bili||[];
+  const interaction=['like','comment'].filter(k=>bili.includes(k)).map(k=>activityModes[k]).join('、');
+  const station=stack('activity-modes',stack('life-heading',make('h3','','B 站'),activityGrant(view,'bilibili','授权与范围')),
+    stack('activity-mode-grid',stack('enable-role',make('span','','热门视频'),make('small','',bili.includes('hot')?'已授权':'待授权')),
+      toggle('biliSearch','只读',bili.includes('search'))),
+    make('p',interaction?'channel-warning':'subtle',interaction?'闲时逛热门时可自动'+interaction+'。「试一次」只浏览 B 站。':'热门浏览跟随渠道的自主活动授权。视频搜索只看列表。'));
+  const sections=[schedule,choices,explore,station,space];
+  const config=stack('activity-config',...sections);
   function requestSpaceApproval(command,kinds,source,apply) {
     const trial=command==='run';
     const tasks={post:'发表文字说说（'+visibility+'）',like:'给好友动态点赞',comment:'在好友动态下发表评论'};
@@ -1104,9 +1252,9 @@ function activitySchedule(view,a) {
     const host=command==='enabled'||trial?schedule:space;
     function close(){
       box.remove();
-      for(const section of [schedule,choices,space])section.inert=false;
+      for(const section of sections)section.inert=false;
     }
-    for(const section of [schedule,choices,space])section.inert=true;
+    for(const section of sections)section.inert=true;
     host.after(box);
     cancel.focus({preventScroll:true});
     box.scrollIntoView({block:'nearest'});
@@ -1142,7 +1290,7 @@ function watchList(view,a) {
     const button=mindButton('','watch-detail',()=>{
       const body=get('inspect-body'),top=body.scrollTop;
       view.watchId=watch.id;
-      view.restore=activityBack('返回持续关注',()=>{
+      view.restore=sheetBack('返回持续关注',()=>{
         view.watchId=undefined;
         renderActivity(view);
         body.scrollTop=top;
@@ -1204,23 +1352,27 @@ function watchDetail(view,a,w) {
   inspectDialog('activity','关注详情',[summary,history]);
 }
 function activityNote(item,withSubject=true) {
-  const name={letter:'留言',creation:'创作',update:'关注进展',qzone:'浏览空间',post:'已发表说说',like:'已点赞',comment:'已评论',bilibili:'B 站活动'}[item.kind];
+  const name=activityNames[item.kind];
   const meta=stack('note-meta',make('b','',name),make('time','',turnTime(item.at)));
   if(item.unread)meta.prepend(make('small','','未读'));
   if(withSubject && item.subject)meta.append(make('strong','',item.subject));
   const row=stack('activity-note',meta,make('p','note-text',item.text));
-  const receipts=[];
-  if(item.delivery)receipts.push(item.delivery==='sent'?'已同步到主会话':'未送达主会话');
-  for(const {channel,status} of item.notices||[]){
-    const target=channel==='recent'?'最近私聊':notifyChannels[channel];
-    const state=notifyStates[status];
-    if(target&&state)receipts.push(target+' '+state);
+  if(item.source?.url && URL.canParse(item.source.url)) {
+    const url=new URL(item.source.url);
+    if(['https:','http:'].includes(url.protocol)&&!url.username&&!url.password) {
+      const link=make('a','text-action','查看来源 · '+url.hostname);
+      link.href=url.href;
+      link.target='_blank';
+      link.rel='noopener noreferrer';
+      row.append(link);
+    }
   }
-  if(receipts.length)row.append(make('small','subtle',receipts.join(' · ')));
+  const receipts=activityReceipts(item);
+  if(receipts)row.append(make('small','subtle',receipts));
   return row;
 }
 function activityFeed(view,items) {
-  if(!items.length)return make('p','empty-note','留言、创作、空间活动与关注变化会按时间保存在这里。');
+  if(!items.length)return make('p','empty-note','留言、探索、创作、平台活动和关注变化会按时间保存在这里。');
   const heading=stack('life-heading',make('h3','','最近动态'));
   if(items.some(item=>item.unread))heading.append(mindButton('全部已读','activity-read',()=>writeActivity(view,'read')));
   const feed=stack('activity-feed',heading);
@@ -1229,7 +1381,7 @@ function activityFeed(view,items) {
     const cards=items.slice(0,limit).map(item=>activityNote(item));
     const footer=stack('note-actions');
     if(limit<items.length)footer.append(mindButton('查看更多','activity-more',()=>{view.activityLimit=limit+6;paint()}));
-    footer.append(activityConfirm('清空','activity-clear','仅删除同伴里的记录，不会撤回 QQ 互动。',()=>writeActivity(view,'clear')));
+    footer.append(activityConfirm('清空','activity-clear','仅删除同伴里的记录，不会撤回平台互动。',()=>writeActivity(view,'clear')));
     feed.replaceChildren(heading,...cards,footer);
   }
   paint();

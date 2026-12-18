@@ -372,7 +372,8 @@ test('QQ uses arrival for expiry and falls back to arrival for invalid message t
   const result=ask('前面聊什么呢',c,'mention')
   assert.deepEqual(result.timeline.map(line=>line.at),[10_000,...Array(6).fill(1_000_000)])
   after(1)
-  assert.deepEqual(ask('再说说吧',a,'mention').timeline,[{at:1_599_999,kind:'member',actor:'群友1',target:'mention'}])
+  assert.equal(result.peer,'群友3')
+  assert.deepEqual(ask('再说说吧',a,'mention').timeline,[{at:1_599_999,kind:'member',actor:result.peer,target:'mention'}])
 })
 
 test('QQ clips context and its timestamp list together and excludes the current speaker header',t=>{
@@ -401,6 +402,73 @@ test('local attention prefers unified role, keeps private details out and only f
   assert.deepEqual(localInterests({...identity,roleText:'专属昵称。'}),[])
   assert.deepEqual(localInterests({groupPersona:'喜欢篮球。手机号。'}),['喜欢篮球'])
   assert.deepEqual(localInterests({...identity,roleText:'   '}),['喜欢篮球'])
+})
+
+test('a queued turn gets only confirmed answers to earlier questions, never later group posts',t=>{
+  const {attention,after}=setup(t)
+  const ask=(id,sender,text)=>Object.assign(attention.consider('room',text,profile,sender,'mention',
+    undefined,undefined,{messageId:id}),{addressed:true})
+  ask('1',a,'第一个问题')
+  after(1)
+  const next=ask('2',b,'第二个问题')
+  const original=structuredClone(next)
+  after(1)
+  ask('3',c,'未来的请求')
+  assert.equal(attention.atDispatch('room',next),next)
+  attention.delivered('room','未来的请求','另一个人的答案',c,'qq:room:3')
+  attention.delivered('room','第一个问题','第一个答案',a,'qq:room:1')
+  attention.delivered('room','第一个问题','无法确认归属',a,'qq:room:999')
+  const fresh=attention.atDispatch('room',next)
+  assert.deepEqual(fresh.context,['当前发言者：群友2','群友1对伙伴：第一个问题','伙伴回复群友1：第一个答案'])
+  assert.equal(fresh.timeline.at(-1).replyTo,1)
+  assert.equal(fresh.timeline.at(-1).afterArrival,true)
+  assert.deepEqual(next,original)
+  assert.equal(attention.atDispatch('other',next),next)
+  attention.interrupt('room')
+  assert.equal(attention.atDispatch('room',next),next)
+})
+
+test('an in-flight question keeps a possible supplement without overriding a change of speaker or target',async t=>{
+  const {attention,after}=setup(t)
+  async function consider(sender,decision={},switchToOther=false,elapsed=1) {
+    attention.interrupt('room')
+    const active=Object.assign(attention.consider('room','在画什么',profile,a,'mention'),{addressed:true})
+    after(elapsed)
+    if(switchToOther)attention.consider('room','换人问',profile,a,'other')
+    attention.consider('room','一起去吗',profile,b,'mention')
+    const local={profile:[],decide:async()=>({route:'skip',score:0,...decision})}
+    return attention.consider('room','上色了吗',profile,sender,undefined,local,undefined,undefined,active).decision
+  }
+  assert.equal(await consider(a),'supplement')
+  assert.equal(await consider(c),'skip')
+  assert.equal(await consider(a,{redirected:true}),'skip')
+  assert.equal(await consider(a,{linked:'other',linkedIndex:1}),'skip')
+  assert.equal(await consider(a,{},true),'skip')
+  assert.equal(await consider(a,{},false,181000),'skip')
+})
+
+test('a silent recipient keeps their number when another speaker moves into history',t=>{
+  const {attention,ask}=setup(t)
+  attention.consider('room','先问你',profile,a,'other',undefined,undefined,{target:b})
+  const current=ask('谁来一起玩',c,'mention')
+  assert.equal(current.peer,'群友3')
+  const later=ask('我来',a,'mention')
+  assert.equal(later.timeline.at(-1).actor,current.peer)
+  assert.equal(later.context[1],'群友1对群友2：先问你')
+  assert.equal(ask('好',b,'mention').peer,'群友2')
+})
+
+test('retained speakers keep their numbers when older lines roll off, and reset in a fresh room',t=>{
+  const {after,ask}=setup(t)
+  ask('先说一句',a,'mention')
+  for(let i=0;i<127;i++)ask('旁听',b,'other')
+  const current=ask('问一下',c,'mention')
+  assert.equal(current.peer,'群友3')
+  const next=ask('我也想问一下',b,'mention')
+  assert.equal(next.peer,'群友2')
+  assert.equal(next.timeline.at(-1).actor,current.peer)
+  after(600000)
+  assert.equal(ask('新话题',c,'mention').peer,'群友1')
 })
 
 test('the same anonymous actors identify speakers, quote targets and delivered recipients across a busy room',t=>{

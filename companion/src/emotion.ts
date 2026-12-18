@@ -185,6 +185,13 @@ export function projectedMood(state: EmotionState, at: number) {
   return {moodAt, strength, settled, mood}
 }
 
+// The private SDK context already carries its own relationship judgment.
+// Keep the same mood vocabulary without a second set of familiarity bands.
+export function moodExpression({moodAt,strength,mood}:ReturnType<typeof projectedMood>) {
+  const tone = strength <= 0.5 && mood !== 'calm' ? '略显' : ''
+  return moodAt ? `伙伴此刻${tone}${moodLabels[mood]}，${expression[mood]}。` : ''
+}
+
 export function summarizeEmotion(state: EmotionState, at: number) {
   const hours = elapsed(state.at, at)
   const {moodAt, strength, settled, mood} = projectedMood(state, at)
@@ -197,7 +204,6 @@ export function summarizeEmotion(state: EmotionState, at: number) {
   const { score, trust, warmth, familiarity } = state
   const tension = Math.round(state.tension * 2 ** (-hours / 72))
   const level = Math.min(5, 1 + Math.floor(Math.max(0, score) / 20))
-  const tone = strength <= 0.5 && mood !== 'calm' ? '略显' : ''
   // Relationship axes shape the character's own delivery. They never imply
   // how the other person feels, or authorize extra familiarity or access.
   const relation = tension >= 8 ? '留些空间，避免施压。' : [
@@ -205,7 +211,7 @@ export function summarizeEmotion(state: EmotionState, at: number) {
     warmth >= 60 && '可以自然流露关心。',
     trust >= 60 && '可以坦率说自己的想法。',
   ].filter(Boolean).join('')
-  const feeling = moodAt ? `伙伴此刻${tone}${label}，${expression[mood]}。` : ''
+  const feeling = moodExpression({moodAt,strength,settled,mood})
   const prompt = feeling || relation ? feeling + relation + '尊重用户当下的需求和边界，不索取安慰或亲近。' : ''
   return { mood, label, score, level, trust, warmth, familiarity, tension, engineAxes:!!state.engineAxes, at: state.at, reason, prompt }
 }

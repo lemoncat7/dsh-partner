@@ -3,7 +3,7 @@ import { validQqId } from '../../src/channels/qq/settings.js'
 import type { ChannelConfig } from './channel-types.js'
 import type { Connection } from './channel-store.js'
 import { httpError } from './http.js'
-import { groupStickers } from './qq-expression.js'
+import { collectionEnabled, groupStickers } from './qq-expression.js'
 import { validVoiceId } from './qq-voice.js'
 
 // The panel receives compact labels only. Action parameters are loaded by
@@ -15,7 +15,7 @@ export const qqCatalog={
 
 type Fields=Record<string,unknown>
 const requiredLists=['relayGroups','followGroups','respondGroups','attentionGroups','communityGroups'] as const
-const flags=['groupReplies','mentionSender','facesEnabled','groupStickersEnabled','replyVoiceEnabled'] as const
+const flags=['groupReplies','mentionSender','facesEnabled','groupStickersEnabled','collectStickers','replyVoiceEnabled'] as const
 const ruleFields=new Set(['id','op','channel','version','groups','allowDirect','mirrorDirect','offline',...requiredLists,...flags,
   'allGroups','replyVoiceGroupId','voiceCharacter','autonomousActions','enabledActions','qzoneVisibility'])
 
@@ -84,6 +84,10 @@ export function qqRules(body:Fields,baseUrl:string,accountId:string,prior?:Conne
       throw httpError(400,'请先开启「允许调用 QQ 能力」，并在「收藏表情」中授权「获取自定义表情详情」。')
     // An older panel can revoke the grant without knowing about this switch.
     config.groupStickersEnabled=false
+  }
+  if(config.collectStickers && !collectionEnabled(config)){
+    if(body.collectStickers===true)throw httpError(400,'请先授权获取自定义表情详情、添加收藏表情和修改收藏表情备注。')
+    config.collectStickers=false
   }
   return config
 }

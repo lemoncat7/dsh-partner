@@ -4,14 +4,14 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
 const source = await build({
-  stdin:{contents:"export {channelReply} from './channel-reply.ts';export {stickerStream} from './qq-expression.ts'",
+  stdin:{contents:"export {channelReply,channelPrompt,textReply} from './channel-reply.ts';export {stickerStream} from './qq-expression.ts'",
     resolveDir:fileURLToPath(new URL('../src/',import.meta.url))},
   platform: 'node', format: 'esm', bundle: true, packages: 'external', write: false, metafile: true,
 })
 for (const file of Object.values(source.metafile.outputs)) {
   for (const item of file.imports) assert.ok(item.path.startsWith('node:'), item.path)
 }
-const { channelReply, stickerStream } = await import('data:text/javascript;base64,' + Buffer.from(source.outputFiles[0].contents).toString('base64'))
+const { channelReply, channelPrompt, textReply, stickerStream } = await import('data:text/javascript;base64,' + Buffer.from(source.outputFiles[0].contents).toString('base64'))
 
 const text = text => ({ type: 'text-delta', text, index: 0 })
 const finish = (kind = 'stop') => ({ type: 'finish', reason: { kind } })
@@ -82,7 +82,8 @@ test('only ambient turns use a whitelisted Brain state to decide whether to join
     if(phrase)assert.ok(request.system.includes(phrase))
     else assert.doesNotMatch(request.system,/你此刻|private reason|__proto__/)
     assert.match(request.system,/Public SDK/)
-    assert.match(request.system,/自己想接哪一点/)
+    assert.match(request.system,/很想分享的新东西/)
+    assert.match(request.system,/话题状态 topic.*已回应.*向我追问/)
     assert.doesNotMatch(JSON.stringify(request),/local-only|儿时的旅伴|小纸船|隐私行为准则|旧回答/)
     assert.deepEqual(request.tools,[])
   }
@@ -90,7 +91,7 @@ test('only ambient turns use a whitelisted Brain state to decide whether to join
   input.attention.brainState='subdued'
   await run(ctx,input)
   assert.match(requests.at(-1).system,/在叫你/)
-  assert.doesNotMatch(requests.at(-1).system,/有点低落|自己想接哪一点/)
+  assert.doesNotMatch(requests.at(-1).system,/有点低落|很想分享的新东西/)
   assert.equal(requests.length,7)
 })
 
@@ -139,6 +140,41 @@ test('verified sender metadata does not prescribe an attitude or expose personal
   assert.doesNotMatch(requests[4].system,/敬爱|喜欢黏|毒舌/)
 })
 
+test('the public character and Brain mood survive a private clause without leaking into the dialogue',()=>{
+  const input={...example(),audience:'group',prompt:'我终于画好了',group:{trigger:'ambient',fromOwner:false},
+    identity:{roleText:'嘴快又毒舌，对专属账号很亲，还有个秘密。画画很认真。',groupPersona:'旧版人设'},
+    attention:{context:['当前发言者：群友2','群友1：我也画好了'],peer:'群友2',addressed:false,
+      mood:'playful',brainState:'energized',reason:'内部标签'},brainGuidance:'Anima guidance'}
+  const {system,messages}=channelPrompt(input,'mock','session')
+  assert.match(system,/嘴快又毒舌。画画很认真/)
+  assert.match(system,/俏皮，精力充沛/)
+  assert.doesNotMatch(system,/秘密|旧版人设|内部标签/)
+  assert.match(messages[0].content[0].text,/群友1：我也画好了.*群友2：我终于画好了/s)
+  assert.doesNotMatch(JSON.stringify(messages),/毒舌|Anima|精力充沛|内部标签/)
+  input.identity.roleText='安静，喜欢看海。'
+  const calm=channelPrompt(input,'mock','session')
+  assert.match(calm.system,/安静，喜欢看海/)
+  assert.doesNotMatch(calm.system,/毒舌/)
+})
+
+test('native guest failures preserve the provider finish and usage for DSH without a fallback reply',async()=>{
+  const usage={inputTokens:11,outputTokens:1}
+  const input={...example(),audience:'group',group:{trigger:'mention',fromOwner:false}}
+  const selected={provider:'native',model:'group',reasoningEffort:'low'}
+  const projection=channelPrompt(input,selected.provider,selected.model)
+  for(const kind of ['error','aborted']){
+    const end=finish(kind)
+    const {services,requests}=fixture(()=>[text('没写完'),{type:'usage',usage},end])
+    const seen=[]
+    await assert.rejects(textReply(services.llm,selected,input,projection,new AbortController().signal,
+      {usage:u=>seen.push(u)}),error=>error.finish?.reason===end.reason)
+    assert.deepEqual(seen,[usage])
+    assert.equal(requests.length,1)
+    assert.equal(requests[0].model,'group')
+    assert.deepEqual(requests[0].tools,[])
+  }
+})
+
 test('group prompts have a separate allowlist and never replay private history or raw evidence', async () => {
   const { ctx, requests } = fixture()
   const input = example()
@@ -158,7 +194,11 @@ test('group prompts have a separate allowlist and never replay private history o
   input.identity.voice = '私下叫我小纸船'
   input.identity.groupPersona = '擅长科普'
   await run(ctx, input)
-  assert.match(requests[1].system, /擅长科普/)
+  assert.match(requests[1].system, /旅行作家/)
+  assert.doesNotMatch(requests[1].system, /擅长科普|隐私长设定/)
+  input.identity.roleText=''
+  await run(ctx,input)
+  assert.match(requests[2].system, /擅长科普/)
   assert.doesNotMatch(requests[1].system, /小纸船/)
   for (const unsafe of ['小纸船，早！', '我住在纸船街', '你的手机号是 12345678901']) {
     const { ctx } = fixture(() => [text(unsafe), finish()])
@@ -286,11 +326,14 @@ test('QQ groups choose optional tagged images in the same turn without publishin
   raw='就是这张。'
   assert.equal(await run(ctx,input),raw)
   assert.equal(stickers.selected,undefined)
-  input.attention={addressed:false,context:['群友1：在路上了'],reason:'接着聊',mood:'放松'}
-  raw='{"speak":true,"text":"等你！","sticker":1}'
+  input.attention={addressed:false,context:['群友1：在路上了'],reason:'接着聊',mood:'calm'}
+  raw='{"topic":"已回应","speak":false,"sticker":1}'
+  assert.equal(await run(ctx,input),'')
+  assert.equal(stickers.selected,undefined)
+  raw='{"topic":"新进展","speak":true,"text":"等你！","sticker":1}'
   assert.equal(await run(ctx,input),'等你！')
   assert.equal(stickers.selected.image,first)
-  assert.match(requests.at(-1).system,/放松/)
+  assert.match(requests.at(-1).system,/语气参考 平静/)
   const [choices,last]=requests.at(-1).messages.at(-1).content
   assert.match(choices.text,/笑哭.*小猫/)
   assert.ok(last.text.includes('在路上了') && last.text.endsWith(input.prompt))
@@ -329,8 +372,11 @@ test('native group streams preserve tools and plain text, and decode the authori
   const code='{"text":"用户请求的 JSON 示例","example":true}'
   assert.deepEqual(await decode([start,text(code),end(code),finish()]),[start,text(code),end(code),finish()])
   for (const menu of [undefined,stickers]) {
-    const quiet='{"speak":false}'
-    assert.deepEqual(await Array.fromAsync(stickerStream([start,text('{'),text(quiet.slice(1)),end(quiet),finish()],menu)),
-      [start,end(''),finish()])
+    for (const quiet of ['{"speak":false}','{"topic":"已回应","speak":false}'])
+      assert.deepEqual(await Array.fromAsync(stickerStream([start,text('{'),text(quiet.slice(1)),end(quiet),finish()],menu)),
+        [start,end(''),finish()])
+    const answer='{"topic":"向我追问","speak":true,"text":"我选第二个。"}'
+    assert.deepEqual(await Array.fromAsync(stickerStream([start,text(answer),end(answer),finish()],menu)),
+      [start,text('我选第二个。'),end('我选第二个。'),finish()])
   }
 })

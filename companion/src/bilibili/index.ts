@@ -9,7 +9,7 @@ import { isPartnerId } from '../shared-state.js'
 import { Credentials } from './credentials.js'
 import { legacy, checkAutomation } from './legacy.js'
 import { callBilibili } from './actions.js'
-import { stale, type BilibiliStore } from './store.js'
+import { idleActions, stale, type BilibiliStore } from './store.js'
 
 type Fields=Record<string,unknown>
 export interface BilibiliGrant {
@@ -154,9 +154,7 @@ export class Bilibili {
   grant(partner:string,autonomous=false):BilibiliGrant|undefined {
     const c=this.store.get(partner)
     if (!c?.enabled || (autonomous && !c.autonomousActions) || this.lifetime.signal.aborted) return
-    if (autonomous && !c.enabledActions.includes('hot')) return
-    const enabled=actions.filter(a=>(!autonomous || ['hot','comment','like'].includes(a.id)) &&
-      c.enabledActions.includes(a.id) && (!a.login || c.privateActions && c.accountId)).map(a=>a.id)
+    const enabled=autonomous?idleActions(c):actions.filter(a=>c.enabledActions.includes(a.id) && (!a.login || c.privateActions && c.accountId)).map(a=>a.id)
     if (!enabled.length) return
     const current=()=>!this.lifetime.signal.aborted && this.store.get(partner)===c
     return {partner,actions:enabled,current,call:(operation,params,caller,valid)=>this.lock(partner,async()=>{

@@ -22,9 +22,18 @@ export function groupCharacter(identity:Identity) {
       if(!sentence.trim() || !plain(sentence,'fact'))continue
       // Keep independent clauses such as age or hobbies when another
       // clause names the owner. Never redact just the name in a relationship.
-      const part=sentence.split(/[，,]/u).map(s=>s.trim()).filter(s=>s && safe(s,'fact')).join('，')
-      const normalized=part.normalize('NFKC').replace(/\s+/gu,'')
-      if(!part || privateLabels.some(marker=>normalized.includes(marker)) || !safe(part,'fact'))continue
+      // A private clause often governs everything after its comma. Keep
+      // only the independent public prefix, never the dangling private tail.
+      const clauses:string[]=[]
+      for(const fragment of sentence.split(/[，,]/u)){
+        const clause=fragment.trim()
+        if(!clause)continue
+        const normalized=clause.normalize('NFKC').replace(/\s+/gu,'')
+        if(!safe(clause,'fact') || privateLabels.some(marker=>normalized.includes(marker)))break
+        clauses.push(clause)
+      }
+      const part=clauses.join('，')
+      if(!part || !safe(part,'fact'))continue
       if(traits.join('。').length+part.length+1<=800)traits.push(part)
       if(traits.length===10)break
     }
@@ -38,4 +47,15 @@ export function groupCharacter(identity:Identity) {
   const view={persona,interests}
   profiles.set(identity,{view,role:roleText,address,relation:initialRelation,legacy:groupPersona})
   return view
+}
+
+// Keep the same voice across public entry points. Personality belongs to
+// the saved role, not a separate group persona or a canned reply library.
+export function characterVoice(name:string,profile:string) {
+  return [
+    profile && '人物设定 '+JSON.stringify(profile),
+    '你就是群里的'+name+'，用你这个年纪平常会说的词，直接说给那个人听，不写署名。',
+    '真有话想说时，让脾气露在反应里。玩笑看交情和场合，认真求助就说有用的。',
+    '别先复述再点评，也不用拿自己的爱好和编来的经历套近乎。话说完就停，不必追问。',
+  ].filter(Boolean).join('\n')
 }

@@ -140,3 +140,12 @@ test('proposals can personalize concern without treating banter or limits as rej
   assert.equal(next.emotion.mood, 'anxious')
   assert.equal(next.emotion.score, 56)
 })
+
+test('a projected Brain mood never duplicates local familiarity thresholds', t=>{
+  const {turn,commit,profile}=fixture(t)
+  const receipt={facts:[],assessment:{attuned:true,appraisal:'applied',replayed:false},
+    mood:'tender',axes:{trust:0.8,warmth:0.9,tension:0.01,familiarity:0.9}}
+  commit(turn('我信任你',{quote:'我信任你',mood:'tender'},receipt))
+  assert.match(profile().mood,/温柔/)
+  assert.doesNotMatch(profile().mood,/用熟悉的口吻|可以坦率|自然流露关心/)
+})

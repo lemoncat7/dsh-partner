@@ -30,10 +30,47 @@ test('no child with a context-inheriting provider or a depth limit of zero',asyn
 test('start failures distinguish capacity, model and authority without exposing the raw host error',()=>{
   for(const [code,hint] of [['ACTIVATION_LIMIT_REACHED',/已满/],['MODEL_UNAVAILABLE',/模型/],
     ['UNAUTHORIZED',/授权/],['UNEXPECTED',/未能确认/]]) {
-    const message=backgroundFailure(Object.assign(Error('private-context'),{code}))
+    const {text:message,stage}=backgroundFailure(Object.assign(Error('private-context'),{code}))
+    assert.equal(stage,code==='UNEXPECTED'?'启动未确认':'未启动')
     assert.match(message,hint)
     assert.doesNotMatch(message,/private-context/)
   }
+})
+
+test('delegation reads the live child default for each start, never retries a rejected route',async()=>{
+  const parent={id:'main',session:{header:{}}},starts=[]
+  const provider={inheritsParentContext:false}
+  let route,reads=0
+  const runtime={
+    getProvider:()=>provider,resolveMaxDepth:()=>1,
+    async startActivation(spec){starts.push(spec);throw Object.assign(Error('unavailable'),{code:'MODEL_UNAVAILABLE'})},
+  }
+  const services={subagents:runtime,agents:{get:()=>parent}}
+  const ctx={get:k=>services[k],on:()=>()=>{}}
+  async function start(expected) {
+    const count=starts.length
+    await assert.rejects(startNativeBackground(ctx,parent,task),{code:'MODEL_UNAVAILABLE'})
+    assert.equal(starts.length,count+1)
+    const spec=starts.at(-1)
+    assert.equal(spec.provider,'spawn')
+    for(const req of [spec,spec.request]) {
+      assert.deepEqual(req.agentOptions,expected)
+      assert.equal(Object.hasOwn(req,'agentOptions'),!!expected)
+    }
+  }
+  await start()
+  services.subagentModelSelection={defaultRoute(){reads++;return route}}
+  await start()
+  for(const model of ['one','two']){
+    route={provider:'worker',model}
+    await start({...route,reasoningEffort:undefined})
+  }
+  route={provider:'worker',model:''}
+  await assert.rejects(startNativeBackground(ctx,parent,task),/默认模型/)
+  assert.equal(starts.length,4)
+  provider.agentRouteDefaults={provider:'fixed',model:'preset'}
+  await start()
+  assert.equal(reads,4)
 })
 
 test('abort or loss of the original session suppresses late results',async()=>{
@@ -88,16 +125,24 @@ test('native spawn hands off once, keeps approvals, and leaves the parent free',
   ctx.provide('workingDirectory',{ensure:async()=>root,set:async()=>{}})
   for (const name of ['dsh-llm','dsh-session-data-persisted','dsh-session-store','dsh-session-projection',
     'dsh-system-prompt','dsh-tools','dsh-agent','dsh-agent-loop','dsh-user-approval',
-    'dsh-subagent','dsh-subagent-spawn-in-process','dsh-tool-registry-native']) {
+    'dsh-subagent','dsh-subagent-spawn-in-process','dsh-tool-subagent-control','dsh-tool-registry-native']) {
     const plugin=await host(name)
     const instance=await ctx.plugin(plugin.default??plugin,{})
     cleanup.push(()=>instance.dispose())
   }
-  const calls=[], prompts=[], parentReplies=[]
+  const route={provider:'worker',model:'child-model'}
+  const selection=await host('dsh-tool-subagent/model-selection-settings')
+  const settings=await ctx.plugin(selection.default,{enabled:true,allowedModels:[route],defaultModel:route})
+  cleanup.push(()=>settings.dispose())
+  const calls=[], prompts=[], parentReplies=[],catalogues=[]
   let child
   class Local extends LlmAdapter {
     async resolveModel(provider,model){return {id:model,provider,name:model}}
     async *stream(request){
+      const expected=request.sessionId==='main'?{provider:'mock',model:'local'}:route
+      assert.deepEqual({provider:request.provider,model:request.model},expected)
+      catalogues.push({parent:request.sessionId==='main',
+        tools:request.tools.map(t=>t.name),context:JSON.stringify([request.system,request.messages])})
       if (request.sessionId!=='main') {
         prompts.push(JSON.stringify(request.messages))
         if (prompts.length===1) {
@@ -119,7 +164,7 @@ test('native spawn hands off once, keeps approvals, and leaves the parent free',
       yield {type:'finish',reason:{kind:'stop'}}
     }
   }
-  cleanup.push(ctx.llm.registerAdapter(['mock'],new Local()))
+  cleanup.push(ctx.llm.registerAdapter(['mock','worker'],new Local()))
   const dir=join(root,'generated'),image=join(dir,'weather.png'),outside=join(root,'other.png')
   await mkdir(dir)
   await writeFile(outside,'reference')
@@ -129,7 +174,7 @@ test('native spawn hands off once, keeps approvals, and leaves the parent free',
   cleanup.push(ctx.on('session/event',(session,event)=>{
     if(session.id==='main' && event.type==='assistant/message') parentReplies.push(event.data.message.content[0].text)
   }))
-  for(const name of ['generate_image','forecast','approval_needed','send_message']) {
+  for(const name of ['generate_image','forecast','approval_needed']) {
     cleanup.push(ctx.tools.register({
       name,description:'local fixture',parameters:{type:'object',properties:{},additionalProperties:true},
       output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},
@@ -164,6 +209,16 @@ test('native spawn hands off once, keeps approvals, and leaves the parent free',
   release.resolve()
   assert.deepEqual(await handle.result,{ok:true,text:'天气图已生成。',files:[image]})
   assert.equal(prompts.length,2)
+  assert.deepEqual(catalogues.map(c=>c.parent),[true,false,true,false])
+  for(const c of catalogues) {
+    assert.ok(c.tools.includes('generate_image'))
+    assert.equal(c.tools.includes('send_message'),c.parent)
+    if(c.parent) assert.doesNotMatch(c.context,/最终输出会自动返回原会话/)
+    else {
+      assert.match(c.context,/最终输出会自动返回原会话/)
+      assert.doesNotMatch(c.context,/When you finish, use send_message/)
+    }
+  }
   assert.match(prompts[0],/已查询第一天/)
   assert.match(prompts[0],/第二天的天气图/)
   assert.doesNotMatch(prompts.join(''),/这句历史不能|新问题/)

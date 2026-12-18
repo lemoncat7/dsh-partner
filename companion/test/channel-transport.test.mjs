@@ -1344,6 +1344,37 @@ test('iLink stops a pending media send if the channel was revoked during upload'
   assert.equal(sent.length,0)
 })
 
+test('QQ private completion uses one confirmed OneBot image in the original DM without disclosing paths',async t=>{
+  const {api,emit,sends,actions}=mockBot(t,{accountId:bot,nativeDirect:true})
+  const dir=await mkdtemp(join(tmpdir(),'companions-qq-image-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const data=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAF0lEQVR4nGP4+5eBJESa6lENoxqGlAYA/Xn6EFeZ7NIAAAAASUVORK5CYII=','base64')
+  const image={path:join(dir,'private.png'),name:'private.png',kind:'image',mediaType:'image/png',
+    contentHash:createHash('sha256').update(data).digest('hex')}
+  await writeFile(image.path,data)
+  await api.validate(signal())
+  for(const event of [qqEvent(1),groupEvent(2),qqEvent(3),qqEvent(4),qqEvent(5)])emit(event)
+  const {messages:[dm,room,changed,uncertain,invalid]}=await api.poll(undefined,signal())
+  const finish=api.reserveCompletion(dm)
+  const send=(event,file=image)=>api.send(event,'',signal(),allow,undefined,false,[file])
+  await api.send(dm,'稍等。',signal(),allow)
+  await send(finish)
+  assert.deepEqual(sends().at(-1),{action:'send_private_msg',params:{user_id:+peer,
+    message:[{type:'image',data:{file:'base64://'+data.toString('base64')}}]}})
+  await assert.rejects(send(finish))
+  await assert.rejects(send(room),ChannelDeliveryError)
+  await assert.rejects(send(changed,{...image,contentHash:'0'.repeat(64)}),ChannelDeliveryError)
+  assert.equal(sends().length,2)
+  actions.send_private_msg={}
+  await assert.rejects(send(uncertain),e=>e instanceof ChannelDeliveryError && !e.sentAttachments && !e.sentText)
+  await assert.rejects(send(uncertain))
+  const unknown=Buffer.from('not a picture')
+  await writeFile(image.path,unknown)
+  await assert.rejects(send(invalid,{...image,mediaType:undefined,
+    contentHash:createHash('sha256').update(unknown).digest('hex')}),ChannelDeliveryError)
+  assert.equal(sends().length,3)
+})
+
 test('QQ owner completion stays in its source conversation and is revoked by policy changes',async t=>{
   const {api,emit,sends}=mockBot(t,{accountId:bot})
   await api.validate(signal())

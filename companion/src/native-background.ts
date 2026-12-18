@@ -1,4 +1,5 @@
-import { parentTools } from './tools/names.js'
+import { taskFailure } from './task-state.js'
+import { usesReferences } from './tools/execution.js'
 import { randomUUID } from 'node:crypto'
 import { addAbortListener } from 'node:events'
 import { TurnFiles } from './turn-files.js'
@@ -9,15 +10,15 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { InboundBlock } from './channel-types.js'
 import type { SubagentActivation } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-tools'
+import type { Attempt, WorkCall } from './work-schedule.js'
 
-type Call = { name: string; args: unknown }
 export interface BackgroundTask {
   attachments?:readonly InboundBlock[]
   partner?: string
   outputs?:TurnFiles
   prompt: string
-  completed: readonly (Call & { result: string; isError?: boolean })[]
-  pending: readonly Call[]
+  completed: readonly Attempt[]
+  pending: readonly WorkCall[]
   signal: AbortSignal
   valid(): boolean
   onChild?(agent: Agent): void
@@ -36,29 +37,31 @@ export function liveParent(ctx:Context,parent:Agent) {
   return ctx.get('agents')?.get(parent.id)===parent
 }
 
-class StartError extends Error {}
+class StartError extends Error {
+  constructor(message:string,readonly stage:'未启动'|'启动未确认'='未启动'){super(message)}
+}
 
 // Only our short descriptions may reach an external chat. Host errors can
 // contain tool inputs, private paths or URLs.
-export function backgroundFailure(error:unknown):string {
-  if (error instanceof StartError) return error.message
+export function backgroundFailure(error:unknown) {
+  if (error instanceof StartError) return taskFailure(error.stage,error.message)
   const code=error && typeof error==='object' && 'code' in error?error.code:undefined
   switch (code) {
-    case 'ACTIVATION_LIMIT_REACHED': return '后台任务已满，本次未启动。请等已有任务结束再试。'
+    case 'ACTIVATION_LIMIT_REACHED': return taskFailure('未启动','后台任务已满，本次未启动。请等已有任务结束再试。')
     case 'NO_PROVIDER':case 'CONTINUATION_UNAVAILABLE':case 'UNSUPPORTED_CAPABILITY':
-      return '当前 DSH 没有可用的独立后台任务服务。'
-    case 'INVALID_DEPTH':case 'DEPTH_EXCEEDED': return '当前会话不允许再创建后台任务。'
+      return taskFailure('未启动','当前 DSH 没有可用的独立后台任务服务。')
+    case 'INVALID_DEPTH':case 'DEPTH_EXCEEDED': return taskFailure('未启动','当前会话不允许再创建后台任务。')
     case 'MODEL_UNAVAILABLE':case 'MODEL_ROUTE_NOT_ALLOWED':case 'LLM_PROVIDER_NOT_FOUND':
-      return '后台模型不可用，请检查 DSH 会话的模型设置。'
-    case 'WORKING_DIRECTORY_UNAVAILABLE':case 'INVALID_CWD': return '工作目录不可用，后台任务未启动。'
-    case 'UNAUTHORIZED':return '原会话或后台任务授权已变更。'
-    default:return '未能确认后台任务是否启动，请先查看 DSH 任务记录，避免重复执行。'
+      return taskFailure('未启动','后台模型不可用，请检查 DSH 子智能体的默认模型设置。')
+    case 'WORKING_DIRECTORY_UNAVAILABLE':case 'INVALID_CWD': return taskFailure('未启动','工作目录不可用，后台任务未启动。')
+    case 'UNAUTHORIZED':return taskFailure('未启动','原会话或后台任务授权已变更。')
+    default:return taskFailure('启动未确认','未能确认后台任务是否启动，请先查看 DSH 任务记录，避免重复执行。')
   }
 }
 
 const reserved = new Set([
   'subagent', 'subagent_fork', 'spawn_agent', 'fork_agent', 'send_message', 'interrupt_agent',
-  ...parentTools, 'partner_background_task',
+  'partner_background_task',
 ])
 
 function assignment(task: BackgroundTask) {
@@ -77,6 +80,23 @@ function assignment(task: BackgroundTask) {
     ]:[]),
     JSON.stringify({prompt:task.prompt, completed, pending:task.pending}),
   ].join('\n')
+}
+
+type Route={provider:string;model:string}
+type ChildSettings={defaultRoute?:()=>Route|undefined}
+
+// Direct activations skip the DSH subagent tool's selection step. Sample its
+// live default per child. Older hosts and unset defaults inherit as usual.
+function childRoute(ctx:Context):Route|undefined {
+  const settings=ctx.get('subagentModelSelection') as ChildSettings|undefined
+  const route=settings?.defaultRoute?.()
+  if (route===undefined) return
+  if (!route?.provider?.trim() || !route.model?.trim())
+    throw new StartError('请检查 DSH 子智能体的默认模型设置。')
+  // Match DSH's explicit default even when the model matches the parent.
+  // The old SDK omits the reset field from its public type.
+  const options={provider:route.provider,model:route.model,reasoningEffort:undefined}
+  return options
 }
 
 // The host owns the child, workspace, model, sandbox and approval policy.
@@ -98,14 +118,29 @@ export async function startNativeBackground(ctx:Context,parent:Agent,task:Backgr
   if (!live()) throw new StartError(invalid)
   const childId=('session-'+randomUUID()) as SessionId
   let outputs:TurnFiles|undefined
-  let imageRequested=task.pending.some(call=>call.name==='generate_image')
+  let imageRequested=task.pending.some(call=>usesReferences(call.name))
   let approvalBlocked=false
-  const request={parent,maxDepth,prompt:[{type:'text' as const,text:assignment(task)},...task.attachments??[]]}
+  const agentOptions='agentRouteDefaults' in provider && provider.agentRouteDefaults!==undefined
+    ?undefined:childRoute(ctx)
+  const request={parent,maxDepth,...(agentOptions && {agentOptions}),prompt:[{type:'text' as const,text:assignment(task)},...task.attachments??[]]}
   let child:Agent|undefined
   const off=ctx.on('agent/created',async ({agent})=>{
     if (agent.id!==childId) return
     if (!live() || agent.session.header.parentSession!==parent.id || agent.session.header.origin!=='subagent') throw new StartError(invalid)
     child=agent
+    // 0.3 supports scoped catalogue masks. This worker returns via
+    // activation.result, so the host's normal send_message guidance would
+    // advertise a second, unavailable route. Never change the parent scope.
+    const tools=agent.ctx.get?.('tools')
+    if (tools && 'include' in tools) {
+      tools.restrict({deny:[...reserved]})
+      const prompt=agent.ctx.get('systemPrompt')
+      prompt?.context({
+        name:'subagent:identity',order:prompt.getContextOrder('SUBAGENT_DELEGATION'),
+        required:true,interpolate:false,
+        text:'你是同伴的独立后台执行者。最终输出会自动返回原会话，直接提交结果和成品。',
+      })
+    }
     outputs=new TurnFiles(agent.session.header.cwd,task.partner)
     if (task.outputs) outputs.inherit(task.outputs)
     // Child-scoped listeners die with this activation, including failed starts.
@@ -119,7 +154,7 @@ export async function startNativeBackground(ctx:Context,parent:Agent,task:Backgr
     },{prepend:true})
     agent.ctx.on('tools/result',(exec,result)=>{
       if (exec.agent!==agent) return
-      if (exec.name==='generate_image') imageRequested=true
+      if (usesReferences(exec.name)) imageRequested=true
       if (!result.isError) outputs?.record(exec.name,result.value)
       else if (result.error?.info?.code?.startsWith('APPROVAL_')) approvalBlocked=true
     })
@@ -128,7 +163,7 @@ export async function startNativeBackground(ctx:Context,parent:Agent,task:Backgr
   let activation:SubagentActivation
   try {
     // 0.2 wraps the request. 0.3 accepts the same fields on the spec itself.
-    activation=await runtime.startActivation({provider:'spawn',label:'同伴后台任务',childId,delivery:'caller',
+    activation=await runtime.startActivation({provider:'spawn',label:imageRequested?'同伴后台 · 生图':'同伴后台任务',childId,delivery:'caller',
       signal:task.signal,request,...request})
   } finally { off() }
   const failed=(text:string):BackgroundResult=>({ok:false,text,files:[]})
@@ -152,7 +187,7 @@ export async function startNativeBackground(ctx:Context,parent:Agent,task:Backgr
   }).catch(()=>failed('未能取得后台任务结果，请在 DSH 查看执行记录。')).finally(()=>abort[Symbol.dispose]())
   if (!child || activation.childId!==childId || !live()) {
     await dispose()
-    throw new StartError(invalid)
+    throw new StartError(invalid,'启动未确认')
   }
   return {childId, result, dispose}
 }

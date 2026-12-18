@@ -8,25 +8,30 @@ import { localStamp } from './conversation-time.js'
 import type { inspectIssues } from './activity-github.js'
 import type { NotificationOption, NotificationTarget } from './channel-notify.js'
 import { localOnly, permitted, preferences, reserveNotices, settle, type Notice, type Preferences, type Receipt } from './activity-notifications.js'
+import { discovery, type Source } from './idle-explore.js'
+import type { IdleKind } from './idle-options.js'
 import type { Schedule } from './concern-plan.js'
 import { blocked, changeWatch, cooldown, hour, key, period, qqChanged, same, watchSources, type Access, type Watch } from './concerns.js'
 
 export type SocialMode='post'|'like'|'comment'
-type Mode='creation'|'letter'|'qzone'|SocialMode
+type Mode='creation'|'letter'|'qzone'|SocialMode|keyof typeof discovery|'biliSearch'
+const modeKeys=['letter','creation','qzone','post','like','comment','biliSearch',...Object.keys(discovery)]
 export const socialMode=(m:Mode):m is SocialMode=>m==='post' || m==='like' || m==='comment'
-const labels={creation:'原创片段',letter:'给你的留言',post:'已发表说说',comment:'已评论好友说说',like:'已点赞',qzone:'浏览空间',bilibili:'B 站活动',update:'关注更新'}
-type Entry = { id:string; at:number; kind:Mode|'bilibili'|'update'; text:string; unread:boolean; watchId?:string; delivery?:'sent'|'missed'; notices?:Notice[] }
+const labels={trends:'热门话题',news:'新闻',projects:'发现项目',research:'查资料',biliSearch:'B 站搜索',creation:'原创片段',letter:'给你的留言',post:'已发表说说',comment:'已评论好友说说',like:'已点赞',qzone:'浏览空间',stickers:'整理表情',bilibili:'B 站活动',update:'关注更新'}
+type Entry = { id:string; at:number; kind:Mode|'bilibili'|'stickers'|'update'; text:string; source?:Source; unread:boolean; watchId?:string; delivery?:'sent'|'missed'; notices?:Notice[] }
 const defaults:Mode[]=['letter','creation']
 type State = {
-  version:number; enabled:boolean; minutes:number; nextAt?:number; lastAt?:number
+  version:number; enabled:boolean; minutes:number; nextAt?:number; lastAt?:number; idleDelayMs?:number
   status?:'queued'|'running'|'deferred'|'quiet'|'done'|'failed'|'unknown'; claim?:string; failures?:number
   watches:Watch[]; items:Entry[]; modes?:Mode[]; spaceScope?:string; socialGrant?:string; toSession?:boolean
-  notifications?:Preferences
+  notifications?:Preferences; nextKind?:IdleKind
 }
 export type ActivityJob = { id:string; at:number; watchId?:string; interrupted:boolean; manual?:boolean }
 export type Inspection=({kind:'change';text:string;fingerprint:string} | {kind:'release';tag:string;etag?:string} |
   Awaited<ReturnType<typeof inspectIssues>>) & {schedule?:Schedule}
-export type ActivityResult = {kind:'deferred';until?:number} | {kind:'quiet'} | {kind:'failed'} | {kind:'unknown'} | {kind:Mode|'bilibili';text:string} | Inspection
+export type IdlePlan={kind:IdleKind;minutes:number}
+export type IdleResult=({kind:'quiet'} | {kind:Mode|'bilibili'|'stickers';text:string;source?:Source}) & {contact?:string;next?:IdlePlan}
+export type ActivityResult = {kind:'deferred';until?:number} | {kind:'failed'} | {kind:'unknown'} | IdleResult | Inspection
 
 export function changeText(w:Watch,result:Inspection) {
   if (result.kind==='issues') return w.github && result.update
@@ -36,6 +41,7 @@ export function changeText(w:Watch,result:Inspection) {
 function available(s:State,access:Access) {
   const {qq}=access
   return (s.modes??defaults).filter(m=>{
+    if (m==='biliSearch') return access.bili?.includes('search')
     if (socialMode(m)) return qq[m] && !!qq.grant && qq.grant===s.socialGrant
     return m!=='qzone' || (qq.space && qq.spaceScope===s.spaceScope)
   })
@@ -43,12 +49,27 @@ function available(s:State,access:Access) {
 const initial=():State=>({version:0,enabled:false,minutes:240,watches:[],items:[]})
 const busy=()=>httpError(409,'动态已更新，请重新打开后再试。')
 const current=(s:State,watchId:string)=>s.watches.find(w=>w.id===watchId)
-function append(s:State,item:Pick<Entry,'kind'|'text'|'watchId'>,at:number) {
+function append(s:State,item:Pick<Entry,'kind'|'text'|'watchId'|'source'>,at:number) {
   const notify=item.kind==='letter'?s.toSession:item.watchId && current(s,item.watchId)?.notify
   s.items=[{...(notify && {delivery:'missed' as const}),id:randomUUID(),...item,at,unread:true},...s.items].slice(0,24)
 }
+// One draw per normal idle cycle. The CDF rises quadratically over the
+// last fifth of the interval, so both density and conditional probability
+// increase towards the target. No polling, per-minute writes or model calls.
+export function idleDelay(minutes:number,draw=Math.random()) {
+  const target=minutes*60_000
+  return Math.round(target*(4+Math.sqrt(draw))/5)
+}
+function scheduleIdle(s:State,now:number) {
+  s.idleDelayMs=idleDelay(s.minutes)
+  s.nextAt=now+s.idleDelayMs
+}
+// Existing deadlines, explicit plans and backoff keep their original timing.
+const contactDelay=(s:State)=>s.idleDelayMs??s.minutes*60_000
 function clearClaim(s:State) {
   delete s.claim
+  delete s.idleDelayMs
+  delete s.nextKind
   delete s.status
   delete s.failures
 }
@@ -66,13 +87,15 @@ function edit(state:State,b:Record<string,unknown>,access:Access,now:number,opti
   if ((action==='run' || (action==='set' && enabled)) && (access.rolePaused || !access.memory))
     throw httpError(409,'请先启用角色和记忆。')
   if (action==='set') {
-    if (typeof enabled!=='boolean' || typeof minutes!=='number' || ![60,120,240,480,1440].includes(minutes))
+    if (typeof enabled!=='boolean' || typeof minutes!=='number' || ![30,60,120,240,480,1440].includes(minutes))
       throw httpError(400,'请选择活动间隔。')
     const modes=b.modes===undefined?s.modes??defaults:b.modes
-    if (!Array.isArray(modes) || (enabled && !modes.length) || modes.length>6 ||
-        new Set(modes).size!==modes.length || modes.some(m=>!['letter','creation','qzone','post','like','comment'].includes(m)))
+    if (!Array.isArray(modes) || (enabled && !modes.length) || modes.length>modeKeys.length ||
+        new Set(modes).size!==modes.length || modes.some(m=>!modeKeys.includes(m)))
       throw httpError(400,'请选择允许的活动。')
     if (b.toSession!==undefined && typeof b.toSession!=='boolean') throw httpError(400,'请检查留言方式。')
+    if (b.modes && modes.includes('biliSearch') && !access.bili?.includes('search'))
+      throw httpError(409,'请在 B 站渠道授权自主活动和视频搜索。')
     const toSession=modes.includes('letter') && (b.toSession??s.toSession??false)===true
     let scope=s.spaceScope
     if (!modes.includes('qzone')) scope=undefined
@@ -94,13 +117,14 @@ function edit(state:State,b:Record<string,unknown>,access:Access,now:number,opti
     if (enabled===s.enabled && minutes===s.minutes && !!s.toSession===toSession &&
         scope===s.spaceScope && socialGrant===s.socialGrant && (s.modes??defaults).join()===modes.join()) return state
     clearClaim(s)
-    if (enabled) s.nextAt=now+minutes*60_000
+    s.minutes=minutes
+    if (enabled) scheduleIdle(s,now)
     else delete s.nextAt
     if (scope) s.spaceScope=scope
     else delete s.spaceScope
     if (socialGrant) s.socialGrant=socialGrant
     else delete s.socialGrant
-    return {...s,enabled,minutes,modes:[...modes],toSession}
+    return {...s,enabled,modes:[...modes],toSession}
   }
   if (action==='run') {
     const modes=available(s,access)
@@ -118,8 +142,9 @@ function edit(state:State,b:Record<string,unknown>,access:Access,now:number,opti
   if (action==='clear') {
     if (s.claim || s.status==='queued') {
       clearClaim(s)
-      s.nextAt=now+s.minutes*60_000
+      scheduleIdle(s,now)
     }
+    delete s.nextKind
     s.items=[]
     s.watches=s.watches.map(w=>{
       if (w.kind!=='topic') return w
@@ -211,7 +236,7 @@ export class Activities {
   private idleAt(id:string,s:State,life:Life|undefined,now:number) {
     const turn=this.interaction.get(id)
     if (!s.enabled || turn?.busy.size || s.nextAt===undefined) return
-    const delay=s.status!=='queued' && turn?turn.at+s.minutes*60_000:0
+    const delay=s.status!=='queued' && turn?turn.at+contactDelay(s):0
     return whenAwake(life,Math.max(now,s.nextAt,delay))
   }
   next(id:string,life:Life|undefined,now:number):ActivityJob|undefined {
@@ -252,8 +277,9 @@ export class Activities {
     })
     watches.sort((a,b)=>Number(a.resolved)-Number(b.resolved) || Number(b.pinned)-Number(a.pinned))
     return {version,enabled,minutes,status,lastAt,paused,rolePaused,modes,toSession,linked,
-      activeModes:allowed,qq:{space:qq.space,groups:qq.groups,post:qq.post,like:qq.like,comment:qq.comment,
-        visibility:qq.visibility,grant:qq.grant},blocked:allowed.length===modes.length?undefined:qqChanged,
+      ...(s.nextKind && !paused && {nextKind:s.nextKind}),
+      activeModes:allowed,bili:access.bili??[],qq:{space:qq.space,groups:qq.groups,post:qq.post,like:qq.like,comment:qq.comment,
+        visibility:qq.visibility,grant:qq.grant},blocked:modes.some(m=>m!=='biliSearch' && !allowed.includes(m))?qqChanged:undefined,
       nextAt:paused || s.claim || !allowed.length?undefined:this.idleAt(id,s,life,now),
       notifications:{...s.notifications??localOnly,options:this.options(id)},
       items:s.items.map(({notices,...item})=>({...item,...(item.watchId && {subject:current(s,item.watchId)?.subject}),
@@ -311,8 +337,15 @@ export class Activities {
     } else if (s.enabled && s.claim===token && !this.interaction.get(id)?.busy.size) {
       const modes=available(s,access)
       if (!access.memory || !modes.length) return
-      return {minutes:s.minutes,modes,spaceScope:s.spaceScope,socialGrant:s.socialGrant,visibility:access.qq.visibility,
-        previous:s.items.filter(e=>e.kind==='letter' || e.kind==='creation').slice(0,3).map(e=>e.text),
+      return {minutes:s.minutes,contactDelayMs:contactDelay(s),modes,spaceScope:s.spaceScope,socialGrant:s.socialGrant,visibility:access.qq.visibility,
+        // A suggestion is never a new grant. Private contact and the activity
+        // can have separate records but are committed in one transaction.
+        intent:s.nextKind,route:JSON.stringify([s.toSession,s.notifications]),
+        history:s.items.filter(e=>!e.watchId).map(({kind,at,text,source,delivery,notices})=>({
+          kind,at,title:source?.title,text:kind==='letter' || kind==='creation'?text:'',
+          sent:delivery==='sent' || !!notices?.some(n=>n.status==='sent'),
+          uncertain:!!notices?.some(n=>n.status==='unknown' || n.status==='pending'),
+        })),
         published:s.items.filter(e=>e.kind==='post' || e.kind==='comment').map(e=>e.text),
         topics:s.watches.filter(w=>!w.paused && w.kind==='topic').map(w=>w.subject)}
     }
@@ -382,23 +415,45 @@ export class Activities {
       s.watches=s.watches.map(w=>w.id===watchId?watch:w)
     } else {
       delete s.claim
+      delete s.nextKind
       if (result.kind==='deferred') {
         s.status='deferred'
-        s.nextAt=result.until??now+s.minutes*60_000
+        if (result.until!==undefined) s.nextAt=result.until
+        else scheduleIdle(s,now)
       } else if (result.kind==='unknown') {
+        delete s.idleDelayMs
         s.status='unknown'
       } else if (result.kind==='failed' || result.kind==='release' || result.kind==='change' || result.kind==='issues') {
+        delete s.idleDelayMs
         s.status='failed'
         s.failures=Math.min(3,(s.failures??0)+1)
         s.nextAt=now+Math.min(24*hour,s.minutes*60_000*2**(s.failures-1))
       } else {
         delete s.failures
-        if (result.kind==='quiet' || (result.kind!=='bilibili' && !(s.modes??defaults).includes(result.kind)) ||
-            (result.kind!=='bilibili' && !socialMode(result.kind) && s.items.some(i=>i.kind===result.kind && same(i.text,result.text)))) s.status='quiet'
-        else {
-          s.status='done'
-          append(s,{kind:result.kind,text:result.text},now)
+        const modes=s.modes??defaults
+        const allowed=result.kind==='quiet' || result.kind==='bilibili' || result.kind==='stickers' || modes.includes(result.kind)
+        if (allowed && result.next && Number.isSafeInteger(result.next.minutes) &&
+            result.next.minutes>=s.minutes && result.next.minutes<=1440) {
+          delete s.idleDelayMs
+          s.nextKind=result.next.kind
+          s.nextAt=now+result.next.minutes*60_000
+        } else scheduleIdle(s,now)
+        // Check both outputs against the same snapshot, including the oldest
+        // letter that a simultaneous work could push past the history cap.
+        const prior=s.items
+        if (allowed && result.kind!=='quiet') {
+          const duplicate=result.kind!=='bilibili' && result.kind!=='stickers' && !socialMode(result.kind) &&
+            prior.some(i=>i.kind===result.kind && same(i.text,result.text))
+          if (!duplicate) append(s,{kind:result.kind,text:result.text,...(result.source && {source:result.source})},now)
         }
+        // Insert the private letter last. Only the head can reserve delivery,
+        // so a work, a public action or a stale entry can never be forwarded.
+        const note=result.contact
+        if (allowed && result.kind!=='letter' && note && modes.includes('letter') &&
+            !prior.some(i=>i.kind==='letter' && same(i.text,note))) {
+          append(s,{kind:'letter',text:note},now)
+        }
+        s.status=s.items===prior?'quiet':'done'
       }
     }
     const item=s.items[0]

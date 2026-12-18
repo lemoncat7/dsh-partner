@@ -44,6 +44,35 @@ function focusField(key) {
     field.scrollIntoView({block:'center'});
   }
 }
+const customReply=fieldFor('chatStyleEnabled');
+function showReplyMode(){
+  get('reply-details').hidden=!customReply.checked;
+  get('reply-mode').textContent=customReply.checked?'描述伙伴说话时的口吻和节奏':'使用 Anima Brain 默认表达，保留已填内容';
+}
+function showHabitCount(){
+  const mind=editTarget?.mind;
+  get('reply-habits-count').textContent=mind?.policy==='paused'?'记忆已暂停':(mind?.habits||0)+' 条';
+  const grid=get('reply-categories');
+  if(!grid.childElementCount)for(const key of ['response','example']){
+    const button=command('',()=>openReplyHabits(key),'reply-category');
+    button.dataset.replyKind=key;
+    button.setAttribute('aria-haspopup','dialog');
+    button.append(make('span','',habitKinds[key][0]),make('small','reply-count'));
+    grid.append(button);
+  }
+  for(const button of grid.children){
+    const count=mind?.habitCounts?.[button.dataset.replyKind];
+    button.querySelector('.reply-count').textContent=count?count+' 条':'＋';
+  }
+}
+customReply.onchange=showReplyMode;
+function openReplyHabits(key){
+  if(!editTarget || editTarget!==profilePartner)return;
+  void openMind('habits',undefined,key);
+  setSettingsBack(inspector,()=>inspector.close(),'返回表达方式');
+  inspector.addEventListener('close',showHabitCount,{once:true});
+}
+get('reply-habits').onclick=()=>openReplyHabits();
 function openEditor(partner,key='name',back) {
   clearFeedback();
   setSettingsBack(editor,back);
@@ -69,7 +98,11 @@ function openEditor(partner,key='name',back) {
   fieldFor('forceBackground').checked=identity.forceBackground!==false;
   for (const field of styleSwitches) fieldFor(field).checked=identity[field]??(field==='narration');
   fieldFor('length').value=identity.length || 'adaptive';
-  get('legacy-style').hidden=!identity.voice&&!identity.chatStyle;
+  get('legacy-style').hidden=!identity.voice;
+  customReply.checked=identity.chatStyleEnabled??Boolean(identity.chatStyle);
+  showReplyMode();
+  if(fieldFor(key).closest('#expression'))showHabitCount();
+  if(key==='chatStyle' && !customReply.checked) key='chatStyleEnabled';
   // Creation reuses the same fields. Editing only exposes one section.
   const section=fieldFor(key).closest('section');
   for (const item of scroller.children) {
@@ -264,7 +297,7 @@ function editorDraft() {
   }
   for (const key of identityFields) {
     const field=fieldFor(key);
-    if (field.closest('[hidden]')) continue;
+    if (key==='chatStyle' ? get('expression').hidden : field.closest('[hidden]')) continue;
     const value=field.value.trim();
     if (value!==(prior[key]||'').replace(/\r\n?/g,'\n') || (!editTarget && key==='roleText')) changes[key]=value;
   }
@@ -279,6 +312,7 @@ function editorDraft() {
   if (!background.closest('[hidden]') && background.checked!==(prior.forceBackground!==false)) changes.forceBackground=background.checked;
   if (!get('expression').closest('[hidden]')) {
     changes.length=fieldFor('length').value;
+    changes.chatStyleEnabled=customReply.checked;
     for (const field of styleSwitches) changes[field]=fieldFor(field).checked;
   }
   return {identity:{...prior,...changes},changes};
@@ -289,6 +323,8 @@ const trialInput=get('trial-input');
 const trialAudience=get('trial-audience');
 const trialResult=get('trial-result');
 const trialSubmit=get('trial-submit');
+const trialHabits=get('trial-habits');
+trialHabits.onchange=clearTrialResult;
 let trialDraft;
 let runningTrial;
 function clearTrialResult() {
@@ -298,6 +334,7 @@ function clearTrialResult() {
 }
 function trialBusy(busy) {
   trialInput.readOnly=busy;
+  trialHabits.disabled=busy;
   trialAudience.inert=busy;
   get('trial-examples').inert=busy;
   trialSubmit.textContent=busy?'停止':'试一句';
@@ -327,20 +364,34 @@ function openTrial(audience) {
     role:fieldFor('role').value.trim(),bio:fieldFor('description').value.trim()};
   trialInput.value='';
   trialBusy(false);
+  trialHabits.checked=false;
   chooseTrialAudience(audience);
   trial.showModal();
 }
+const trialScenes={
+  direct:{
+    title:'角色试聊',label:'你想对伙伴说',help:'使用当前草稿，可先试聊再保存。',
+    samples:[['求安慰','今天有点累，只想让你陪我一会儿。'],['聊日常','刚到家，今天过得怎么样？'],['想办法','明天要上台了，我有点紧张，能给我个建议吗？']]
+  },
+  group:{
+    title:'群聊试答',label:'群友对伙伴说',help:'只使用可公开的人物设定，不带入私聊偏好、专属称呼和关系。',
+    samples:[['聊计划','周末有什么好玩的？'],['群里求助','有人可以帮我想想办法吗？']]
+  },
+  ambient:{
+    title:'主动接话试聊',label:'群友随口说',help:'模拟一条已通过本地筛选的群消息。伙伴可以接话，也可以旁听。不带入群聊历史和伙伴的真实心情。',
+    samples:[['分享近况','今天总算把那台旧相机修好了。'],['聊日常','下楼买个菜，回来淋了一身雨。']]
+  }
+};
 for(const button of trialAudience.children)button.onclick=()=>chooseTrialAudience(button.dataset.audience);
 function chooseTrialAudience(audience) {
   if(!trialDraft || runningTrial || trialDraft.audience===audience)return;
   trialDraft.audience=audience;
-  const group=audience==='group';
+  const {title,label,help,samples}=trialScenes[audience];
   for(const button of trialAudience.children)button.setAttribute('aria-pressed',String(button.dataset.audience===audience));
-  get('trial-title').textContent=group?'群聊试答':'角色试聊';
-  get('trial-help').textContent=(group?'使用同一份设定中可公开的内容，不带入专属称呼和关系。':'使用当前草稿。')+
-    '每次调用一次 DSH 默认模型，不读写记忆，不创建会话，也不发送到渠道。';
-  const samples=group?[['聊计划','周末有什么好玩的？'],['群里求助','有人可以帮我想想办法吗？']]:
-    [['求安慰','今天有点累，只想让你陪我一会儿。'],['聊日常','刚到家，今天过得怎么样？'],['想办法','明天要上台了，我有点紧张，能给我个建议吗？']];
+  get('trial-title').textContent=title;
+  get('trial-label').textContent=label;
+  get('trial-habit-option').hidden=audience!=='direct'||!editTarget?.mind?.habits||editTarget.mind.policy==='paused';
+  get('trial-help').textContent=help+'调用一次 DSH 默认模型，不读取对话历史，不写入记忆，也不发送到渠道。';
   const preset=value=>{trialInput.value=trialInput.defaultValue=value};
   get('trial-examples').replaceChildren(...samples.map(([label,value])=>command(label,()=>{
     preset(value);
@@ -354,7 +405,8 @@ trialSubmit.onclick=async()=>{
   if(runningTrial)return stopTrial();
   const prompt=trialInput.value.trim();
   if(!trialDraft||!prompt){trialInput.focus();return}
-  const data=runningTrial={...trialDraft,prompt};
+  const data=runningTrial={...trialDraft,prompt,
+    ...(!get('trial-habit-option').hidden && trialHabits.checked && {habitsFor:editTarget.id})};
   trialBusy(true);
   clearTrialResult();
   trialResult.hidden=false;
@@ -362,7 +414,8 @@ trialSubmit.onclick=async()=>{
   try{
     const {reply}=await portraits.host('trial',data);
     if(runningTrial!==data||!trial.open)return;
-    trialResult.replaceChildren(make('strong','',data.name),make('p','',reply));
+    if(data.audience==='ambient' && reply==='')trialResult.textContent='这轮没有接话。';
+    else trialResult.replaceChildren(make('strong','',data.name),make('p','',reply));
   }catch(e){
     if(runningTrial!==data||!trial.open)return;
     trialResult.classList.add('delete-status');

@@ -6,7 +6,8 @@ import { build } from 'esbuild'
 const bundle=await build({
   stdin:{resolveDir:fileURLToPath(new URL('../src/',import.meta.url)),contents:[
     "export * from './task-reply.ts'",
-    "export {taskUpdates,previousWechat} from './turn-work.ts'",
+    "export {taskUpdates} from './task-input.ts'",
+    "export {previousWechat} from './channel-runtime/wechat-resend.ts'",
   ].join('\n')},
   platform:'node',format:'esm',bundle:true,packages:'external',write:false,
 })
@@ -51,15 +52,21 @@ test('a live handoff answers an accepted request without reopening the brief or 
     ['帮我整理这些资料',false,'行，给我点时间。'],
   ]) {
     const {voice,read}=mock(answer,{prompt,image})
-    assert.equal(await taskReply(voice,signal()),answer)
+    assert.equal(await taskReply(voice,signal(),'accepted'),answer)
     const {system,data}=read()
     assert.ok(system.includes(persona))
     assert.match(system,/同伴前台回应 · 已接手/)
-    assert.match(system,/不再追问需求/)
-    assert.match(system,/尚无结果/)
+    assert.doesNotMatch(system,/不能调用工具|执行由后台负责/)
     assert.doesNotMatch(system,/未能执行|完成交付|已核实附件/)
-    assert.deepEqual(data,{原话:prompt,...(image && {事项:'画图'})})
+    assert.deepEqual(data,{原话:prompt,...(image && {事项:'画图'}),
+      执行回执:{执行方:'后台任务',状态:'已接手',结果:'另行返回'}})
   }
+})
+
+test('a missing outcome never authorizes a handoff reply',async()=>{
+  const {voice,requests}=mock()
+  await assert.rejects(taskReply(voice,signal()),/缺少后台任务回执/)
+  assert.equal(requests.length,0)
 })
 
 test('delivery prioritizes the requested outcome without dropping requested process evidence',async()=>{
@@ -82,12 +89,12 @@ test('an unconfirmed startup does not receive the successful handoff instruction
   const reason='未能确认后台任务是否启动。'
   const answer='我还没法确定这次有没有开始。'
   const {voice,read}=mock(answer)
-  assert.equal(await taskReply(voice,signal(),{ok:false,text:reason,files:[]}),answer)
+  assert.equal(await taskReply(voice,signal(),{ok:false,stage:'启动未确认',text:reason,files:[]}),answer)
   const {system,data}=read()
-  assert.match(system,/同伴前台回应 · 未能执行/)
+  assert.match(system,/同伴前台回应 · 启动未确认/)
   assert.match(system,/无法核实/)
-  assert.doesNotMatch(system,/已接手|结果另行反馈|完成交付/)
-  assert.deepEqual(data,{原话:prompt,结果要点:reason})
+  assert.doesNotMatch(system,/已接手|执行由后台负责|结果另行反馈|完成交付/)
+  assert.deepEqual(data,{原话:prompt,结果要点:reason,执行回执:{执行方:'后台任务',状态:'启动未确认'}})
 })
 
 for (const [kind,extensions] of [
@@ -190,10 +197,10 @@ test('an identical numeric answer is valid, and straight answers keep the origin
 
 test('an attachment cannot hide requested copy or later same-task instructions',async()=>{
   const text='完成 3/5，剩余 2 项。\n\n周一\n周二\n周三'
-  const {voice,read}=mock(text,{prompt:'做一份周报，正文也贴出来',followups:['先写整体进展。','秘密.pdf']})
+  const {voice,read}=mock(text,{prompt:'做一份周报，正文也贴出来',followups:[{本人:'先写整体进展。',同伴:'秘密.pdf'},{本人:'秘密.pdf'}]})
   const result={ok:true,text:text+'\nATTACHMENT: generated/秘密.pdf',files:['generated/秘密.pdf']}
   assert.equal(await taskReply(voice,signal(),result),text)
-  assert.deepEqual(read().data,{原话:voice.prompt,后续来信:['先写整体进展。'],已核实附件:1,类型:'文档',结果要点:text,结果节选:true})
+  assert.deepEqual(read().data,{原话:voice.prompt,期间对话:[{本人:'先写整体进展。'}],已核实附件:1,类型:'文档',结果要点:text,结果节选:true})
 })
 
 test('replaying a text response never announces a file; public contexts cannot include recent private turns',async()=>{
@@ -202,7 +209,7 @@ test('replaying a text response never announces a file; public contexts cannot i
   const result={ok:true,text:'',files:[]}
   assert.equal(await taskReply(direct.voice,signal(),result),answer)
   assert.deepEqual(direct.read().data,{原话:'再发一次',上次答复:answer})
-  const group=mock(answer,{target:'group',followups:['私聊内容'],previous:answer})
+  const group=mock(answer,{target:'group',followups:[{本人:'私聊内容',同伴:'私下回答'}],previous:answer})
   assert.equal(await taskReply(group.voice,signal(),result),answer)
   assert.deepEqual(group.read().data,{原话:prompt})
 })
@@ -217,7 +224,7 @@ test('each task reply reports usage once and keeps valid prose intact',async()=>
       yield part
     }
   }
-  assert.equal(await taskReply(voice,signal()),line)
+  assert.equal(await taskReply(voice,signal(),'accepted'),line)
   assert.deepEqual(captured,[usage])
 })
 
@@ -246,7 +253,7 @@ test('only identified same-channel updates are passed to the originating complet
   assert.deepEqual(taskUpdates(valid,start.id,request,digests=>{
     assert.deepEqual(digests,['b'.repeat(64)])
     return true
-  }),['正文也给我一份'])
+  }),[{本人:'正文也给我一份',同伴:'嗯'}])
   assert.deepEqual(taskUpdates(valid,start.id,request,()=>false),[])
   assert.deepEqual(taskUpdates(valid,start.id,undefined,()=>true),[])
   assert.deepEqual(taskUpdates(valid.slice(0,-1),start.id,request,()=>true),[])
@@ -254,6 +261,19 @@ test('only identified same-channel updates are passed to the originating complet
       {...notice,source:{...notice.source,taskOrigin:'other'}}]) {
     assert.deepEqual(taskUpdates([start,ack,extra,invalid,notice],start.id,request,()=>true),[])
   }
+})
+
+test('delivery keeps the latest four exchanges, never an ack, tool draft, private path or reasoning',()=>{
+  const request=start.source.rpcId
+  const turns=['b','c','d','e','f'].flatMap(id=>[user(id,'追问'+id),said('回复'+id)])
+  turns[5].content.unshift({type:'reasoning',text:'推理'})
+  turns[7]=said('ATTACHMENT: /tmp/private.png')
+  const valid=[start,ack,...turns,notice]
+  assert.deepEqual(taskUpdates(valid,start.id,request,ids=>ids.length===5),[
+    {本人:'追问c',同伴:'回复c'},{本人:'追问d',同伴:'回复d'},{本人:'追问e'},{本人:'追问f',同伴:'回复f'},
+  ])
+  assert.deepEqual(taskUpdates([start,ack,guest,...turns,notice],start.id,request,()=>true),[])
+  assert.deepEqual(taskUpdates(valid,start.id,request,ids=>ids.length===4),[])
 })
 
 test('implicit WeChat resends use the immediately preceding answer and its original receipt',()=>{
@@ -288,4 +308,41 @@ test('comparison labels do not hide the request, the outcome or a line of charac
   assert.equal(read().data.结果要点,text)
   assert.equal(read().data.原话,voice.prompt)
   assert.match(read().system,/AI\/ML/)
+})
+
+test('a foreground-authored acknowledgement is released only after a confirmed activation',async()=>{
+  const {voice,requests}=mock('不应再次生成')
+  const ack='行，我先去看看天气。'
+  assert.equal(await taskReply(voice,signal(),'accepted',ack),ack)
+  assert.equal(requests.length,0)
+  await assert.rejects(taskReply(voice,AbortSignal.abort(),'accepted',ack),{name:'AbortError'})
+  assert.equal(requests.length,0)
+})
+
+test('drafts cannot leak into startup failures or completion messages',async()=>{
+  for(const ok of [false,true]){
+    const {voice,requests}=mock(line)
+    assert.equal(await taskReply(voice,signal(),{ok,text:'任务回执。',files:[]},'草稿不可用'),line)
+    assert.equal(requests.length,1)
+    assert.doesNotMatch(JSON.stringify(requests),/草稿不可用/)
+  }
+})
+
+test('reused acknowledgements pass the same public-output and diagnostic checks',async()=>{
+  for(const ack of ['[CQ:at,qq=all]','[图片](file:///tmp/a.png)','/data/private.jpg','内部口令','a'.repeat(241)]){
+    const {voice,requests}=mock(line,{target:'group',allowed:t=>!t.includes('内部口令')})
+    assert.equal(await taskReply(voice,signal(),'accepted',ack),line)
+    assert.equal(requests.length,1)
+    assert.equal(JSON.stringify(requests).includes(ack),false)
+  }
+})
+
+test('a malformed channel id and a group event cannot be used as a local follow-up',()=>{
+  const message=(id,rpcId)=>({role:'user',id,source:{kind:'user',...(rpcId&&{rpcId})},content:[{type:'text',text:'请补充一下'}]})
+  const response={role:'assistant',content:[{type:'text',text:'好的'}]}
+  const receipt={role:'user',source:{kind:'plugin:@lemoncat7/dsh-companions',form:'notice',taskOrigin:'old'},content:[]}
+  for(const rpc of ['companions-qq','companions-qq-group-'+'b'.repeat(64),'companions-foo-'+'b'.repeat(64)]){
+    assert.deepEqual(taskUpdates([message('old'),response,message('later',rpc),receipt],'old'),[])
+    assert.deepEqual(taskUpdates([message('old',rpc),response,message('later'),receipt],'old'),[])
+  }
 })

@@ -1,6 +1,6 @@
 import { groupCharacter } from './group-character.js'
 import type { Decide, Decision } from './attention-runtime.js'
-import type { Attention, AttentionDecision, QQAddress, Recipient } from './channel-types.js'
+import type { Attention, AttentionDecision, IncomingMedia, QQAddress, Recipient } from './channel-types.js'
 import type { identityFields } from './identity.js'
 import { GROUP_CONVERSATION_WINDOW_MS } from '../../src/channels/qq/reply-rules.js'
 import heads from '../attention/heads/bge.json' with {type:'json'}
@@ -13,11 +13,12 @@ export function localInterests(identity:ReturnType<typeof identityFields>) {
 }
 type Local={decide:Decide;profile:string[]}
 type TimelineEntry=NonNullable<Attention['timeline']>[number]
-type Candidate=Pick<Attention,'context'|'timeline'|'reason'|'peer'|'relation'> & {decision?:Promise<AttentionDecision>}
+type Candidate=Pick<Attention,'context'|'timeline'|'reason'|'peer'|'relation'> & {decision?:Promise<AttentionDecision>;reference?:IncomingMedia}
 type TurnDecision=AttentionDecision|{anchor:Line;ambient:AttentionDecision}
 type Profile = {name:string; persona:string; mood?:string;call?:CallEvidence}
 // Arrival controls expiry. QQ send time also rules out replies to a later turn.
-type Line = {at:number; sentAt?:number; sender:string; text:string; to?:Recipient; address?:QQAddress; input?:string; parentAt?:number;
+type Speaker = {sender:string; address?:QQAddress; speakerNo?:number; targetNo?:number}
+type Line = Speaker & {at:number; sentAt?:number; text:string; to?:Recipient; input?:string; parentAt?:number;
   key?:symbol; source?:symbol; parts?:readonly string[]}
 type Room = {lines:Line[]; expiry?:NodeJS.Timeout}
 const ttl=10*60_000
@@ -53,6 +54,14 @@ function lastLine(lines:Line[],match:(line:Line)=>boolean) {
 
 const turnedAway=(line:Line)=>line.input===undefined &&
   (line.to==='other' || line.to==='unknown')
+
+// Treat a caption and an attachment as a possible split post only while
+// they are adjacent. A reply, third speaker or change of recipient ends it.
+function adjacent(lines:Line[],sender:string,now:number) {
+  const prior=lines.at(-1)
+  if (prior && prior.sender===sender && prior.input===undefined && !turnedAway(prior) &&
+      !prior.address?.quoted && now>=prior.at && now-prior.at<30_000) return prior
+}
 
 function exchanges(lines:Line[],sender:string) {
   const pairs:Exchange[]=[]
@@ -116,7 +125,7 @@ function threadDistance(turns:Line[],sender:string,eligible:(line?:Line)=>boolea
 
 // The small character head shares the model's features and is bundled once.
 // It ranks optional candidates only when the local worker has no result.
-function opportunity(sender:string,text:string,profile:Profile,lines:Line[],now:number,local?:Local,sentAt?:number,pairs:Exchange[]=[]):
+function opportunity(sender:string,text:string,profile:Profile,lines:Line[],now:number,local?:Local,sentAt?:number,pairs:Exchange[]=[],awaiting?:Line):
   string|undefined|Promise<TurnDecision> {
   const nearbyTurns=lines.slice(-nearbyLimit)
   if(profile.call)return classifyCall(profile.call,nearbyTurns,sender,local)
@@ -137,6 +146,11 @@ function opportunity(sender:string,text:string,profile:Profile,lines:Line[],now:
     now-line.at<GROUP_CONVERSATION_WINDOW_MS &&
     (sentAt===undefined || Math.floor(sentAt/1000)>=Math.floor(line.at/1000))
   const last=nearbyTurns.at(-1)
+  // Only the author of a directed question can add to it while it is being
+  // answered. Their own switch of addressee closes that opportunity.
+  const open=awaiting && awaiting.sender===sender && now-awaiting.at<GROUP_CONVERSATION_WINDOW_MS &&
+    lastLine(lines,line=>line.sender===sender)===awaiting &&
+    (sentAt===undefined || sentAt>=(awaiting.sentAt??Math.floor(awaiting.at/1000)*1000))
   const other=!recent && boundary?.to==='other' ? boundary.address?.target : undefined
   const mutual=other && last?.sender===other && last.to==='other' && last.address?.target===sender &&
     now-last.at<GROUP_CONVERSATION_WINDOW_MS && now-boundary!.at<GROUP_CONVERSATION_WINDOW_MS ? last : undefined
@@ -163,6 +177,7 @@ function opportunity(sender:string,text:string,profile:Profile,lines:Line[],now:
       const snapshot=boundary?lines.slice():live
       return pending.then<TurnDecision>(result=>{
         if(!result) {
+          if(open)return 'supplement'
           const fallback=opportunity(sender,text,profile,snapshot,now,undefined,sentAt)
           return typeof fallback==='string'?'fallback':fallback??'skip'
         }
@@ -170,6 +185,9 @@ function opportunity(sender:string,text:string,profile:Profile,lines:Line[],now:
         if(outside && result.publicLink && !result.linked)return 'gray'
         const index=result.linkedIndex
         const parent=index!==undefined && Number.isInteger(index) ? nearbyTurns[index] : undefined
+        // Lack of topic interest alone says little about a second line of
+        // the same question. A link to another speaker still wins.
+        if(open && (!result.linked || parent===awaiting))return 'supplement'
         if(result.linked==='self') {
           // A strong parent link and a low interest score can coexist. Only
           // the link answers "whose turn?". Older workers lack an index, so
@@ -201,6 +219,7 @@ function opportunity(sender:string,text:string,profile:Profile,lines:Line[],now:
       })
     }
   }
+  if(open)return Promise.resolve<TurnDecision>('supplement')
   if(last && eligible(last))return Promise.resolve<TurnDecision>({anchor:last,ambient:'skip'})
   if(mutual)return
   const score=tinyScore(heads.tiny,excerpt(text))
@@ -209,16 +228,31 @@ function opportunity(sender:string,text:string,profile:Profile,lines:Line[],now:
 
 // Assign aliases inside this context only. Both the bound speaker and other
 // members get the same treatment. No account, group, reply or message IDs.
-function history(lines:Line[],sender:string,pairs:Exchange[]=[],address?:QQAddress) {
+function history(lines:Line[],current:Speaker & {at?:number},pairs:Exchange[]=[]) {
+  const {sender,address}=current
   const ids=new Map<string,number>()
-  const label=(id:string)=>{
-    if(!ids.has(id))ids.set(id,ids.size+1)
-    return '群友'+ids.get(id)
+  let highest=0
+  const number=(id:string,prior?:number)=>{
+    const n=prior??ids.get(id)??highest+1
+    highest=Math.max(highest,n)
+    ids.set(id,n)
+    return n
   }
+  // Number the retained prefix before new arrivals, including people who
+  // were only addressed. The numbers expire with the lines themselves.
+  for(const line of [...lines,current]){
+    line.speakerNo=number(line.sender,line.speakerNo)
+    const target=line.address?.target
+    if(target)line.targetNo=number(target,line.targetNo)
+  }
+  const label=(id:string)=>'群友'+ids.get(id)
   const selected=new Map<Line,string>()
   const quote=address?.quotedId
   const quoted=quote ? lastLine(lines,line=>address.quotedSelf ? !!line.parts?.includes(quote) :
     line.sender===address.target && line.address?.messageId===quote) : undefined
+  const prior=current.at!==undefined && !address?.quoted ? adjacent(lines,sender,current.at) : undefined
+  const ref=address?.media ? undefined : quoted ?? (prior?.address?.media?.only ? prior : undefined)
+  const reference=ref?.address?.media?.reference
   let remaining=contextChars
   const take=(line:Line)=>{
     if(selected.has(line))return
@@ -230,14 +264,14 @@ function history(lines:Line[],sender:string,pairs:Exchange[]=[],address?:QQAddre
       line.to==='mention' && line.address?.quoted && target?speaker+'引用'+target+'并对伙伴':
       line.to==='self' && line.address?.quoted?speaker+'引用伙伴':
       line.to?speaker+'对伙伴':speaker
-    const item=(line===quoted?'〔本次引用〕':'')+from+'：'+line.text
+    const media=line.address?.media
+    const item=(line===quoted?'〔本次引用〕':'')+from+'：'+line.text+(media && !media.only?' '+media.hint:'')
     if(item.length>remaining || selected.size===contextLimit)return
     remaining-=item.length
     selected.set(line,item)
   }
   // Keep the six near turns, the last group receipt (for the clock), and
   // three complete exchanges even if long, unrelated messages fill the tail.
-  for(const line of lines)label(line.sender)
   for(const line of lines.slice(-nearbyLimit))take(line)
   if(quoted)take(quoted)
   const latest=lastLine(lines,line=>line.input!==undefined)
@@ -267,6 +301,7 @@ function history(lines:Line[],sender:string,pairs:Exchange[]=[],address?:QQAddre
     const entry:TimelineEntry={at:line.sentAt??line.at,kind:line.input===undefined?'member':'self',actor:label(line.sender),
       ...(line.to && {target:line.to}),...(skipped && last>=0 && {skipped})}
     if(line===quoted)entry.quoted=true
+    if(reference && line===ref)entry.attachmentSource=true
     if(line.key)positions.set(line.key,context.length+1)
     const source=line.source && positions.get(line.source)
     if(source)entry.replyTo=source
@@ -278,13 +313,14 @@ function history(lines:Line[],sender:string,pairs:Exchange[]=[],address?:QQAddre
   const peer=label(sender)
   const relation=address?.quotedSelf ? peer+'引用了你已发出的消息。' :
     address?.quoted && address.target ? peer+'引用了'+label(address.target)+'的消息。' : undefined
-  return {frame:{context:['当前发言者：'+peer,...context],timeline,peer,...(relation&&{relation})},anchors}
+  return {frame:{context:['当前发言者：'+peer,...context],timeline,peer,...(relation&&{relation}),...(ref && reference && selected.has(ref) && {reference})},anchors}
 }
 
 // One instance per verified connection. Each group has an ordered public
 // window. A new speaker contributes to it; only revocation or expiry clears it.
 export class QQAttention {
   private readonly rooms=new Map<string,Room>()
+  private readonly arrivals=new WeakMap<Candidate,Line>()
   constructor(private readonly now:()=>number=Date.now) {}
 
   private room(group:string,at:number):Room {
@@ -339,30 +375,62 @@ export class QQAttention {
     this.append(group,room,{at,sender,text:excerpt(reply),input,...(source && {source}),...(parts && {parts})})
   }
 
+  // Bring only confirmed replies to earlier questions into a queued turn.
+  // Never copy later speakers, future requests, or unconfirmed model output.
+  atDispatch<T extends Attention>(group:string,attention:T):T {
+    const current=this.arrivals.get(attention)
+    const lines=this.rooms.get(group)?.lines
+    if(!current || !lines || lines.at(-1)===current)return attention
+    const index=lines.indexOf(current)
+    if(index<=0)return attention
+    const before=lines.slice(0,index)
+    const keys=new Set(before.map(row=>row.key).filter(Boolean))
+    const receipts=lines.slice(index+1).filter(row=>row.source && keys.has(row.source))
+    if(!receipts.length)return attention
+    const historyLines=before.concat(receipts)
+    const {frame,anchors}=history(historyLines,current,exchanges(historyLines,current.sender))
+    for(const receipt of receipts) {
+      const row=anchors.get(receipt)
+      if(row)row.afterArrival=true
+    }
+    return {...attention,...frame}
+  }
+
   consider(group:string,text:string,profile:Profile,sender:string,recipient?:Recipient,local?:Local,sentAt?:number,
-    address?:QQAddress):Candidate|undefined {
+    address?:QQAddress,active?:Attention):Candidate|undefined {
     text=text.trim()
     if(!sender || !visible(text))
-      return recipient==='mention'?{...history([],sender).frame,reason:'明确 @ 伙伴'}:undefined
+      return recipient==='mention'?{...history([],{sender}).frame,reason:'明确 @ 伙伴'}:undefined
     const at=this.now(),room=this.room(group,at)
     // A reconnect can replay one event before the durable inbox claims it.
     // One post has one place in the timeline, even when DSH is still busy.
     if(address?.messageId && room.lines.some(row=>row.sender===sender && row.address?.messageId===address.messageId))return
     const pairs=exchanges(room.lines,sender)
+    // A text encoder cannot see image bytes. Score the sender's immediately
+    // preceding caption with the structured media hint, never a file name.
+    // This affects only BGE. The timeline and the original prompt stay exact.
+    const prior=address?.media?.only && !address.quoted && !recipient && local && !active?.addressed && adjacent(room.lines,sender,at)
+    // Remove the caption from the scoring history too. Otherwise BGE
+    // discounts the composite as a duplicate of its own preceding line.
+    const caption=prior && !prior.address?.media ? prior : undefined
+    const candidateText=caption ? caption.text+' '+text : text
+    const dialogue=caption?room.lines.slice(0,-1):room.lines
     const reason=recipient==='mention'?'明确 @ 伙伴':
       recipient==='self'?'引用伙伴已确认发送的消息':
       recipient==='name'?'直接点名伙伴':
-      recipient?undefined:opportunity(sender,text,profile,room.lines,at,local,sentAt,pairs)
+      recipient?undefined:opportunity(sender,candidateText,profile,dialogue,at,local,sentAt,pairs,
+        active?.addressed ? this.arrivals.get(active) : undefined)
     const line:Line={at,sender,text:excerpt(text),...(recipient&&{to:recipient}),
       ...(address && {address:{...address}}),
       ...(sentAt!==undefined && Number.isSafeInteger(sentAt) && sentAt>0 && sentAt<=at && {sentAt})}
-    const projection=reason?history(room.lines,sender,pairs,address):undefined
+    const projection=reason?history(room.lines,line,pairs):undefined
     this.append(group,room,line)
     if(!reason || !projection)return
     const {frame,anchors}=projection
-    if(typeof reason==='string')return {...frame,reason,
+    const candidate:Candidate={...frame,reason:typeof reason==='string'?reason:'结合群内上下文判断是否接话',
       ...(recipient==='self' && {relation:frame.peer+'引用了你已发出的消息。'})}
-    const candidate:Candidate={...frame,reason:'结合群内上下文判断是否接话'}
+    this.arrivals.set(candidate,line)
+    if(typeof reason==='string')return candidate
     candidate.decision=reason.then(route=>{
       if(typeof route==='string') {
         if(profile.call && route==='name')line.to='name'

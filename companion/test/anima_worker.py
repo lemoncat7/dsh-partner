@@ -96,6 +96,54 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(len(self.call("recall")["recent"]), 1)
             writer.rollback()
 
+    def test_idle_snapshot_preselects_authorized_main_prompts_and_keeps_last_contact_time(self):
+        now = MIDNIGHT + 200
+        empty = {"ok": True, "recent": []}
+        self.assertEqual(self.call("idle-context", now=now), empty)
+        self.assertFalse((self.root / "data" / self.scope["namespace"]).exists())
+        for invalid in (0, True, 1.1, "1", 253402272000000):
+            self.call("idle-context", now=invalid, ok=False)
+        self.call("idle-context", now=now, input="不能模拟用户发言", ok=False)
+        self.journal(1, source="main", at=now - 7 * 86400000)
+        self.journal(2, source="main", prompt="长" * 241)
+        self.journal(3, source="main", at=now + 1)
+        self.assertEqual(self.call("idle-context", now=now), {**empty, "lastPrivateAt": MIDNIGHT + 2})
+        self.call("invalidate", text="问题3")
+        for i in range(4, 8):
+            self.journal(i, source="main")
+        native = self.prepare("本人私聊的主会话原话")
+        self.call("commit", turn=native["turn"], reply="助手内容", channel="qq", journalAt=MIDNIGHT+8)
+        self.journal(9, channel="wechat")
+        for i in range(10, 80):
+            self.journal(i, source="group", reply="", channel="qq")
+        self.assertEqual(self.call("idle-context", now=now, namespace=uid()), empty)
+        self.assertEqual(self.call("idle-context", now=now, id="other"), empty)
+        self.assertTrue(all(r["source"] == "group" for r in self.call("recall")["recent"]))
+        private = self.prepare("还在生成中")
+        before = self.rows("SELECT state FROM characters")
+        path = self.root / "data" / self.scope["namespace"] / self.scope["id"] / "brain.sqlite3"
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE dsh_events SET visible=0")
+            snapshot = self.call("idle-context", now=now)
+        self.assertEqual(self.rows("SELECT state FROM characters"), before)
+        self.assertEqual(self.rows("SELECT id FROM turns WHERE status='pending'"), [(private["turn"],)])
+        self.assertEqual(set(snapshot), {"ok", "recent", "lastPrivateAt", "state", "guidance"})
+        self.assertEqual(snapshot["lastPrivateAt"], MIDNIGHT+9)
+        self.assertEqual(snapshot["recent"], [
+            dict(at=MIDNIGHT+6, source="main", prompt="问题6"),
+            dict(at=MIDNIGHT+7, source="main", prompt="问题7"),
+            dict(at=MIDNIGHT+8, source="main", prompt="本人私聊的主会话原话"),
+        ])
+        self.assertIn("Character relationship context", snapshot["guidance"])
+        self.call("commit", turn=private["turn"], reply="没有记录授权")
+        self.call("invalidate", text="本人私聊")
+        self.assertEqual(self.call("idle-context", now=now)["recent"][-1]["prompt"], "问题7")
+        self.call("invalidate")
+        disabled = self.prepare("暂停情绪", emotion=False)
+        self.assertEqual(self.call("idle-context", now=now), empty)
+        self.call("abort", turn=disabled["turn"])
+
     def test_history_paging_and_cursor_revocation(self):
         self.assertEqual(self.call("history"), {"ok": True, "turns": []})
         self.assertEqual(self.call("history", before=1, ok=False)["error"], "conflict")
@@ -232,6 +280,60 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual([v["prompt"] for v in self.call("recall")["recent"]],
                          [f"问题{i}" for i in range(4, 10)])
         self.assertFalse(any("key" in item for item in recent))
+
+    def test_main_clock_survives_a_busy_group_only_while_granted(self):
+        at = int(datetime.now().timestamp() * 1000) - 50000
+        self.journal(1, at=at-1)
+        one = self.prepare("这轮已授权")
+        self.assertNotIn("lastMainAt", one)
+        self.call("commit", turn=one["turn"], reply="只显示在原会话", journalAt=at, channel="qq")
+        ordinary = self.prepare("再聊")
+        self.assertNotIn("lastMainAt", ordinary)
+        self.assertEqual(ordinary["context"]["recent"][-1]["at"], at)
+        self.call("abort", turn=ordinary["turn"])
+        for i in range(2, 52):
+            self.journal(i, at=at+i, source="group", reply="")
+        self.journal(52, at=at+52, channel="wechat")
+        self.journal(53, at=at+86400000, source="main")
+        muted = self.prepare("再聊", policy="review")
+        self.assertNotIn("lastMainAt", muted)
+        self.call("abort", turn=muted["turn"])
+        full = self.prepare("再聊")
+        self.assertEqual(full["lastMainAt"], at)
+        self.assertNotIn("lastMainAt", full["context"])
+        self.assertNotIn("只显示在原会话", json.dumps(full, ensure_ascii=False))
+        self.call("abort", turn=full["turn"])
+        self.call("invalidate", text="这轮已授权")
+        self.assertNotIn("lastMainAt", self.prepare("再聊"))
+
+    def test_main_clock_does_not_regress_when_the_newest_pair_is_too_large(self):
+        now = int(datetime.now().timestamp() * 1000)
+        self.journal(1, at=now-86400000, source="main", prompt="旧", reply="好")
+        self.journal(2, at=now-180000, source="main", prompt="话"*210, reply="答"*200)
+        notes = [dict(id=uid(), text=f"第{i}条" + "笔"*250, kind="boundary") for i in range(10)]
+        result = self.prepare("你好", notes=notes)
+        seen = result["context"].get("recent", [])
+        self.assertEqual(result.get("lastMainAt") or seen[-1]["at"], now-180000)
+        if result.get("lastMainAt"):
+            self.assertEqual(seen, [])
+
+    def test_native_familiarity_moves_by_disclosure_and_cannot_be_seeded_by_the_role(self):
+        persona = "哥哥是我最亲近的人"
+        greeting = self.prepare("嗨", persona=persona)
+        initial = greeting["context"]["axes"]["familiarity"]
+        self.assertIn("barely acquainted", greeting["context"]["relationship_note"])
+        self.call("commit", turn=greeting["turn"], reply="嗨",
+                  appraisal=dict(source_quote="嗨", emotion="warm", intensity=1, disclosure=0))
+        prompt = "我从小就喜欢收集旧车票"
+        turn = self.prepare(prompt, persona=persona)
+        self.assertEqual(turn["context"]["axes"]["familiarity"], initial)
+        args = dict(turn=turn["turn"], reply="攒了很久啦。",
+                    appraisal=dict(source_quote=prompt, emotion="curious", intensity=2, disclosure=2))
+        once = self.call("commit", **args)
+        self.assertGreater(once["axes"]["familiarity"], initial)
+        self.assertTrue(self.call("commit", **args)["assessment"]["replayed"])
+        next_turn = self.prepare("嗯", persona="认识好多年了")
+        self.assertAlmostEqual(next_turn["context"]["axes"]["familiarity"], once["axes"]["familiarity"])
 
     def test_journal_explicit_grant_and_rollover(self):
         # Upgrading does not opt in review/legacy/transient conversations.
@@ -449,6 +551,47 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.rows("SELECT id,status FROM turns"), [(private["turn"], "committed")])
         self.assertEqual(self.call("public-guidance", scoped=False), public)
 
+    def test_trial_and_private_reply_instructions_are_request_local(self):
+        public = self.call("public-guidance", scoped=False)
+        self.assertEqual(self.call("trial-guidance", scoped=False), public)
+        extra = "和我聊书时用短句。"
+        trial = self.call("trial-guidance", scoped=False, replyInstructions=extra)
+        self.assertEqual(trial, dict(ok=True, guidance=public["guidance"] + "\n" + extra))
+        self.call("trial-guidance", replyInstructions=extra, ok=False)
+        self.call("trial-guidance", scoped=False, input="没有会话", ok=False)
+        self.call("public-guidance", scoped=False, replyInstructions=extra, ok=False)
+        self.assertFalse((self.root / "data" / self.scope["namespace"]).exists())
+        private = self.prepare("私人提问", replyInstructions=extra)
+        self.assertEqual(private["guidance"], trial["guidance"])
+        self.assertNotIn(extra, json.dumps(private["context"], ensure_ascii=False))
+        self.assertEqual(self.call("public-guidance", scoped=False), public)
+        full = "短" * 2000
+        self.assertTrue(self.call("trial-guidance", scoped=False, replyInstructions=full)["guidance"].endswith(full))
+        for invalid in ("", "  ", full + "句", 0, None, {}):
+            self.call("trial-guidance", scoped=False, replyInstructions=invalid, ok=False)
+            self.prepare("无效", replyInstructions=invalid, ok=False)
+        self.assertEqual(self.rows("SELECT id,status FROM turns"), [(private["turn"], "pending")])
+        self.assertEqual(self.prepare("恢复默认")["guidance"], public["guidance"])
+
+    def test_result_reads_latest_relationship_without_opening_or_writing_a_turn(self):
+        now = int(datetime.now(timezone.utc).timestamp() * 1000)
+        self.assertEqual(self.call("delivery-context", now=now)["context"], {})
+        self.assertFalse((self.root / "data" / self.scope["namespace"]).exists())
+        self.call("delivery-context", now=now, input="不能模拟用户发言", ok=False)
+        turn = self.prepare("只留在私聊的内容")
+        self.call("commit", turn=turn["turn"], reply="私聊答复")
+        pending = self.prepare("仍未说完")
+        state = self.rows("SELECT state FROM characters")
+        turns = self.rows("SELECT id,status FROM turns")
+        view = self.call("delivery-context", now=now+60000, replyInstructions="别客套")
+        self.assertIn("别客套", view["guidance"])
+        self.assertEqual(set(view["context"]), {"axes","pad","relationship_note"})
+        self.assertNotIn("私聊", str(view["context"]))
+        self.assertEqual(self.call("delivery-context", now=now, id="another")["context"], {})
+        self.assertEqual(self.rows("SELECT state FROM characters"), state)
+        self.assertEqual(self.rows("SELECT id,status FROM turns"), turns)
+        self.call("commit", turn=pending["turn"], reply="聊完了")
+
     def test_group_state_is_read_only_scoped_and_never_exports_private_data(self):
         self.assertEqual(self.call("public-state"), {"ok": True})
         self.assertFalse((self.root / "data" / self.scope["namespace"]).exists())
@@ -468,6 +611,9 @@ class WorkerTest(unittest.TestCase):
                 writer.commit()
                 writer.execute("BEGIN IMMEDIATE")
                 self.assertEqual(self.call("public-state"), {"ok": True, "state": expected})
+                idle = self.call("idle-context", now=int(initial["at"] * 1000))
+                self.assertEqual(idle["state"], expected)
+                self.assertIn("subdued" if expected in ("subdued", "tense") else "steady", idle["guidance"])
                 writer.rollback()
                 self.assertEqual(self.rows("SELECT state FROM characters"), [(raw,)])
         self.assertEqual(self.rows("SELECT id,status FROM turns"), [(private["turn"], "pending")])
@@ -644,23 +790,52 @@ class WorkerTest(unittest.TestCase):
         self.assertNotIn("response_style", self.prepare("继续", notes=[ordinary])["context"])
         self.assertEqual(self.style(), (5, []))
 
+    def test_conditional_style_changes_without_rewriting_source(self):
+        habit = dict(id=uid(), text="接着追问", kind="boundary", style=True)
+        for version, kind in enumerate(("prefer", "avoid", "perception", "response", "intensity", "example"), 1):
+            habit.update(styleKind=kind, styleWhen="我在倾诉时")
+            context = self.prepare("你好", notes=[habit])["context"]
+            value = dict(kind=kind, when=habit["styleWhen"], text=habit["text"])
+            self.assertEqual(context["response_style"], [value])
+            self.assertEqual(context["current_facts"], [])
+            (source,), = self.rows("SELECT memory_id FROM dsh_alias WHERE note_id=?", habit["id"])
+            self.assertEqual(self.style(), (version, [dict(value, sources=[dict(memory_id=source, revision=1)])]))
+        habit["styleWhen"] = "我有疑问时"
+        result = self.prepare("再聊", notes=[habit], policy="review")
+        self.assertEqual(result["context"]["response_style"][0]["when"], habit["styleWhen"])
+        self.assertNotIn("我在倾诉时", json.dumps(result, ensure_ascii=False))
+        self.assertEqual(self.style()[0], 7)
+        habit.pop("styleWhen")
+        context = self.prepare("再聊", notes=[habit])["context"]
+        self.assertEqual(context["response_style"], [dict(kind="example", when="", text=habit["text"])])
+        self.assertEqual(self.style()[0], 8)
+
     def test_response_style_limits_and_validation(self):
         notes = [dict(id=uid(), text=f"相处习惯{i}", kind="boundary", style=True)
-                 for i in range(12)]
+                 for i in range(16)]
         context = self.prepare("聊天", notes=notes)["context"]
-        self.assertEqual(context["response_style"], [note["text"] for note in notes[:8]])
-        for invalid in (dict(notes[0], kind="preference"), dict(notes[0], style="true")):
-            self.prepare("聊天", notes=[invalid], ok=False)
+        self.assertEqual(context["response_style"], [note["text"] for note in notes])
+        for change in (dict(kind="preference"), dict(style="true"), dict(style=False, styleWhen="倾诉时"),
+                       dict(styleKind="unknown"), dict(styleWhen=None), dict(styleWhen="长" * 121),
+                       dict(text="长" * 121)):
+            self.prepare("聊天", notes=[dict(notes[0], **change)], ok=False)
+        self.prepare("聊天", notes=notes + [dict(notes[0], id=uid())], ok=False)
         revision, rules = self.style()
-        self.assertEqual((revision, len(rules)), (1, 8))
-        for note in notes:
-            note["text"] += '"云"' * 130
-        context = self.prepare("聊天", notes=notes)["context"]
+        self.assertEqual((revision, len(rules)), (1, 16))
+        text = "我喜欢白茶"
+        turn = self.prepare(text, notes=notes)
+        fact, = self.call("commit", turn=turn["turn"], reply="好", journalAt=MIDNIGHT, memories=[draft(text)])["facts"]
+        for i, note in enumerate(notes):
+            note.update(text=f"{i:02}" + '"云' * 59, styleKind="avoid", styleWhen="听歌" * 60)
+        ordinary = dict(id=fact["id"], kind="preference", text=text)
+        context = self.prepare("白茶", notes=[*notes, ordinary])["context"]
         payload = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
         self.assertLessEqual(len(payload), 3600)
-        self.assertTrue(0 < len(context["response_style"]) < 8)
+        self.assertTrue(0 < len(context["response_style"]) < 16)
         for i, rule in enumerate(context["response_style"]):
-            self.assertEqual(rule, notes[i]["text"])
+            self.assertEqual(rule, dict(kind="avoid", when=notes[i]["styleWhen"], text=notes[i]["text"]))
+        self.assertEqual(context["evidence"][0]["text"], text)
+        self.assertEqual([item["text"] for item in context["current_facts"]], [text])
 
     def test_pending_recovery_and_isolation(self):
         req = uid()

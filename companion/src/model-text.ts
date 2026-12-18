@@ -33,38 +33,22 @@ export class ConversationFailure extends Error {
 // authoritative, even when the provisional text looked safe to share.
 export async function modelText(llm:Context['llm'],request:Parameters<Context['llm']['stream']>[0],
     signal:AbortSignal,limit:number,onUsage?:(usage:TokenUsage)=>void,
-    responses?:ReadonlyMap<string,(data:Record<string,unknown>)=>string>) {
+    forwardFinish=false) {
   signal.throwIfAborted()
   async function read() {
     const blocks=new Map<number,string>()
-    let done=false, index:number|undefined, name:string|undefined, raw:string|undefined
+    let done=false
     for await (const part of llm.stream({...request,signal})) {
       signal.throwIfAborted()
       if (done) throw Error()
-      // An optional, request-local response format. Never dispatch a tool,
-      // persist its arguments, or surface provisional fields in the session.
       if (part.type==='tool-call-delta' || (part.type==='block-start' && part.blockType==='tool-call') ||
-          (part.type==='block-end' && part.block.type==='tool-call')) {
-        if (!responses || raw!==undefined || (index!==undefined && part.index!==index)) throw Error()
-        index=part.index
-        const next=part.type==='tool-call-delta'?part.name:
-          part.type==='block-end' && part.block.type==='tool-call'?part.block.name:undefined
-        if (next) {
-          if (!responses.has(next) || (name && next!==name)) throw Error()
-          name=next
-        }
-        if (part.type==='block-end' && part.block.type==='tool-call') {
-          if (!name || part.block.name!==name || part.block.arguments.length>8192) throw Error()
-          raw=part.block.arguments
-        }
-        continue
-      }
+          (part.type==='block-end' && part.block.type==='tool-call')) throw Error()
       if(part.type==='usage') onUsage?.(part.usage)
       else if(part.type==='finish') {
-        if (responses && (part.reason.kind==='error' || part.reason.kind==='aborted'))
+        if (forwardFinish && (part.reason.kind==='error' || part.reason.kind==='aborted'))
           throw new ConversationFailure({type:'finish',reason:part.reason})
         if(part.reason.kind==='error') throw temporaryFailure(part.reason.failure)??Error()
-        if(part.reason.kind!=='stop' && !(part.reason.kind==='tool-calls' && raw!==undefined)) throw Error()
+        if(part.reason.kind!=='stop') throw Error()
         done=true
       } else if(part.type==='text-delta') {
         const previous=blocks.get(part.index)??''
@@ -76,14 +60,6 @@ export async function modelText(llm:Context['llm'],request:Parameters<Context['l
     }
     const text=[...blocks.values()].join('').trim()
     if (!done) throw new TemporaryModelFailure()
-    if (index!==undefined) {
-      const handler=name && responses?.get(name)
-      if (!handler || raw===undefined || text) throw Error()
-      let data
-      try {data=JSON.parse(raw)} catch {throw Error()}
-      if (!data || typeof data!=='object' || Array.isArray(data)) throw Error()
-      return handler(data)
-    }
     if (!text) throw new TemporaryModelFailure()
     return text
   }

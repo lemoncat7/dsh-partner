@@ -7,8 +7,9 @@ const bundle=await build({
   entryPoints:[fileURLToPath(new URL('../src/conversation-input.ts',import.meta.url))],
   platform:'node',format:'esm',packages:'external',bundle:true,write:false,
 })
-const {recentTask,smallTalk,greeting,appreciation,resendRequest,withoutNotices,conversational,firstText,spokenHistory}=
+const {taskContext,recentTask:readTask,withoutNotices,spokenHistory}=
   await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
+const recentTask=(messages,id)=>taskContext(undefined,messages,id).text
 const content=text=>[{type:'text',text}]
 const user=(id,text,where='wechat')=>({id,role:'user',content:content(text),
   source:{kind:'user',rpcId:'companions-'+where+'-'+'a'.repeat(64)}})
@@ -26,13 +27,12 @@ const trigger=(summary='已备好 1 份图片',origin='one')=>notice(summary,sum
 
 test('the .70 file receipt survives as a fact with no replay of the instruction, artwork or path',()=>{
   const messages=[...before,legacy,praise]
-  const fact=recentTask(messages,true)
+  const fact=recentTask(messages)
   assert.match(fact,/图片已完成/)
   assert.doesNotMatch(fact,/快看|查看文件|mock|\/data/)
   assert.deepEqual(withoutNotices(messages),[...before,praise])
   const corrected=[...messages,model('等画好了发你。'),user('three','刚才画好了吗？')]
   assert.match(recentTask(corrected),/已完成/)
-  assert.equal(recentTask(corrected,true),undefined)
 })
 
 test('an .68 diagnostic and an ambiguous .70 reply cannot manufacture success or inject instructions',()=>{
@@ -52,11 +52,34 @@ test('a standard assistant completion remains in history and status is bound to 
     ['任务未完成',/未完成/],['任务已返回结果',/以实际答复为准/]]){
     const result=trigger(summary)
     const messages=[...before,result,done,praise]
-    assert.match(recentTask(messages,true),pattern)
+    assert.match(recentTask(messages),pattern)
     assert.deepEqual(withoutNotices(messages),[...before,done,praise])
     assert.equal(recentTask([...before,result,praise]),undefined)
   }
   assert.match(recentTask([...before,user('intervening','在吗'),model('在'),trigger(),done,praise]),/已完成/)
+})
+
+test('a completed receipt still refers to the same request after PTC reflection on a follow-up',()=>{
+  const follow=user('q','怎么又突然能画了')
+  const messages=[input,call,model('画不了。'),trigger(),done,follow,call,{role:'tool',content:content('已暂存')}]
+  const fact=recentTask(messages,'q')
+  assert.deepEqual(readTask(messages,'q'),{来源:'当前消息往前第 1 条本人消息',接手:'后台已接手',结果:'图片已完成，备好 1 份'})
+  assert.match(fact,/仅能确认本次/)
+  assert.doesNotMatch(fact,/画不了|怎么又|错误码/)
+  assert.equal(recentTask(messages,'different'),undefined)
+  assert.equal(recentTask([...messages,user('next','新问题')],'q'),undefined)
+})
+
+test('the receipt is unchanged by earlier questions and does not infer previous attempts',()=>{
+  const after=[...before,trigger(),done,praise]
+  const baseline=readTask(after)
+  const earlier=user('prior',input.content[0].text)
+  for(const history of [[earlier,model('无法执行。')],[earlier,call,model('执行完了。')],[legacy]]) {
+    const messages=[...history,...after]
+    const snapshot=structuredClone(messages)
+    assert.deepEqual(readTask(messages),baseline)
+    assert.deepEqual(messages,snapshot)
+  }
 })
 
 test('unrelated tasks, replaced bindings, guests and other sources never supply a result',()=>{
@@ -79,191 +102,76 @@ test('unrelated tasks, replaced bindings, guests and other sources never supply 
   for(const messages of invalid) assert.equal(recentTask(messages),undefined)
 })
 
-test('colloquial availability checks must be complete greetings',()=>{
-  for (const line of ['在不','在不？','在嘛','还在么','在不在啊','在吗～']) assert.ok(greeting(line),line)
-  for (const line of ['在不同的群','在不远处','在不在家也不知道','在不，帮我查一下']) assert.equal(greeting(line),false,line)
-})
-
-test('greetings and brief appreciation cannot swallow an explicit action',()=>{
-  for (const line of ['你好，画张图','嗨，画完了吗','666 再来一张','太棒了，发我原图','再发一次','好','继续','666元']) {
-    assert.equal(greeting(line),false)
-    assert.equal(appreciation(line),false)
-  }
-  assert.equal(resendRequest('再发一次'),true)
-  for (const line of ['666','６６６！','厉害呀','好看','👍']) assert.ok(appreciation(line))
-  assert.ok(greeting('helo'))
-})
-
-const oneShot=(messages,reply,inspect=()=>{},reaction,custom)=>{
-  const options={messages,signal:new AbortController().signal,toolHistory:[call],tools:[{name:'generate_image'}]}
-  const llm={async *stream(req){
-    inspect(req)
-    if(custom) return yield* custom
-    yield {type:'block-end',index:0,block:{type:'text',text:reply}}
-    yield {type:'finish',reason:{kind:'stop'}}
-  }}
-  return smallTalk(llm,options,'喜欢画漫画',messages.at(-1).content[0].text,recentTask(messages),reaction)
-}
-async function collect(stream){
-  const chunks=[]
-  for await(const chunk of stream) chunks.push(chunk)
-  return chunks
-}
 const hello=user('hello','helo')
 const earlier=user('before','帮我取个名字')
 const oldAnswer=model('晚风。')
 const summary={role:'user',content:content('隐藏的运行环境'),source:{kind:'runtime-context',form:'snapshot'}}
-test('an ordinary greeting retains an attributed pair and does not rewrite the model’s words',async()=>{
-  for(const text of ['等我？我也刚到。','嘿！等我？我也刚到。','想聊会儿画画吗？','在呀！\n\n昨天那幅画你喜欢吗？']){
-    const chunks=await collect(oneShot([earlier,oldAnswer,summary,hello],text,req=>{
-      assert.equal(req.toolHistory,undefined)
-      assert.deepEqual(req.tools,[])
-      assert.ok(req.system.includes('喜欢画漫画'))
-      assert.deepEqual(req.messages.map(m=>[m.role,m.content[0].text]),[['user','帮我取个名字'],['assistant','晚风。'],['user','helo']])
-    }))
-    assert.equal(chunks.find(c=>c.type==='text-delta').text,text)
-  }
-})
-test('private notices, status prose, other speakers and files do not cross the short chat boundary',async()=>{
+
+test('timestamps never use a notice, guest, private file link or a different channel as a spoken pair',()=>{
   const guest={...earlier,source:{...earlier.source,principal:{kind:'share-viewer'}}}
   for(const prior of [[earlier,oldAnswer,legacy],[earlier,call,waiting],[user('q','问','qq'),oldAnswer],
     [guest,oldAnswer],[earlier,model('[查看文件](</data/old>)')],[earlier,model('【DSH 状态】服务繁忙')]]){
-    await collect(oneShot([...prior,hello],'嗨！',req=>{
-      assert.deepEqual(req.messages,[{role:'user',content:content('helo')}])
-    }))
+    const messages=[...prior,hello],view=spokenHistory(messages,'helo')
+    assert.deepEqual(view.pairs,[])
+    assert.deepEqual(view.full(),withoutNotices(messages))
   }
-  const state=recentTask([...before,trigger(),done,praise,summary],true)
-  assert.match(state,/图片已完成/)
-})
-const usage={type:'usage',usage:{inputTokens:9,outputTokens:6}}
-const finish={type:'finish',reason:{kind:'tool-calls'}}
-const tool=(args,name='companions_reply')=>({type:'block-end',index:0,
-  block:{type:'tool-call',id:'fixture',name,arguments:typeof args==='string'?args:JSON.stringify(args)}})
-test('private response data becomes one spoken answer with usage, without any public tool event',async()=>{
-  const staged=[],text='累坏了吧，先靠一会儿。'
-  const data={reply:text,intent:'listen',mood:'tender',intensity:1,trust:3,fact:'未经允许'}
-  const chunks=await collect(oneShot([user('x','累')],'',req=>{
-    assert.deepEqual(req.tools.map(t=>t.name),['companions_reply'])
-    assert.equal(req.toolHistory,undefined)
-  },{emotion:true,stage:d=>staged.push(d)},[
-    {type:'block-start',index:0,blockType:'tool-call'},
-    {type:'tool-call-delta',index:0,name:'companions_reply',argumentsDelta:'{"mood"'},
-    tool(data),usage,finish,
-  ]))
-  assert.deepEqual(staged,[{intent:'listen',mood:'tender',intensity:1}])
-  assert.equal(chunks[2].block.text,text)
-  assert.deepEqual(chunks.at(-2),usage)
-  assert.equal(chunks.at(-1).reason.kind,'stop')
-  assert.doesNotMatch(JSON.stringify(chunks),/tender|listen|trust|companions_reply|未经允许/)
-})
-test('ordinary text works without an assessment and disabled emotion never stages a mood',async()=>{
-  const staged=[]
-  const response={emotion:false,stage:d=>staged.push(d)}
-  const chunks=await collect(oneShot([hello],'嗨！',()=>{},response))
-  assert.equal(chunks[1].text,'嗨！')
-  assert.equal(staged.length,0)
-  await collect(oneShot([hello],'',req=>assert.equal(req.tools[0].parameters.properties.mood,undefined),
-    response,[tool({reply:'嗨',intent:'playful',mood:'sad',intensity:3}),finish]))
-  assert.deepEqual(staged,[{intent:'playful'}])
-})
-test('interrupted or mixed response formats cannot expose partial data or run operations',async()=>{
-  const staged=[]
-  const choice=tool({reply:'嗨',intent:'playful'})
-  for (const stream of [[tool('{'),finish],[tool({},'generate_image'),finish],[choice,choice,finish],
-     [choice],[choice,{type:'finish',reason:{kind:'max-tokens'}}],[choice,finish,usage],
-     [{type:'text-delta',index:2,text:'草稿'},choice,finish],
-     [{type:'text-delta',index:0,text:'{"intent":"practical"'},{type:'finish',reason:{kind:'stop'}}]]){
-    const visible=[]
-    await assert.rejects(async()=>{
-      for await(const c of oneShot([hello],'',()=>{},{emotion:true,stage:d=>staged.push(d)},stream))visible.push(c)
-    })
-    assert.deepEqual(visible,[])
-  }
-  assert.deepEqual(staged,[])
+  assert.match(recentTask([...before,trigger(),done,praise,summary]),/图片已完成/)
 })
 
-test('a matched private reflection pair never hides the prior spoken exchange or leaks arguments',async()=>{
-  const reflect={...model(''),content:[{type:'tool-call',name:'companions_reflect',id:'one',arguments:'private'}]}
-  const result={role:'tool',toolCallId:'one',content:content('private')}
-  await collect(oneShot([earlier,reflect,result,oldAnswer,hello],'嗨！',req=>{
-    assert.equal(req.messages.length,3)
-    assert.doesNotMatch(JSON.stringify(req),/private/)
-  }))
-  await assert.rejects(collect(oneShot([hello],'早呀！\nintent: playful\nmood: warm\nintensity: 1')))
-})
-
-test('only the first plain owner text is eligible for conversation',()=>{
-  const msg=user('now','你愿意吗')
+test('the original DSH request retains its instructions, skills, tools and PTC registry',()=>{
+  const host={role:'system',source:{kind:'system-prompt'},content:content('工具手册')}
+  const skill={role:'user',source:{kind:'skill-invocation',form:'instructions'},content:content('技能内容')}
   const update={role:'developer',source:{kind:'tool-registry'},content:[{type:'tool-addition'}]}
-  assert.ok(firstText([msg,summary,update],'你愿意吗'))
-  for (const data of [[msg,call],[msg,legacy],[msg,{...update,content:content('instructions')}],
-    [msg,{role:'tool',content:content('ok')}],[{...msg,content:[...msg.content,{type:'image'}]}],
-    [{...msg,source:{kind:'user',principal:{kind:'share-viewer'}}}], [msg, user('other','下一句')]])
-    assert.equal(firstText(data,'你愿意吗'),false)
-  assert.deepEqual(spokenHistory([earlier,oldAnswer,msg,update],'你愿意吗').pairs,[{prompt:'帮我取个名字',reply:'晚风。'}])
-  for(const line of ['那就不必了','你知道我是谁吗，','你知道你是谁吗','你愿意吗','真的假的','想你了','好累啊。','在干嘛'])
-    assert.ok(conversational(line),line)
-  for(const line of ['画个图给我看看','画一张我们俩的合影','嗨，刚才的合影画好了没？','再发一次','/forecast','查一下天气','记一下我喜欢草莓','我家猫现在叫年糕','纠正，我家猫叫年糕','忘掉这件事','发给我文档','继续','https://example.org'])
-    assert.equal(conversational(line),false,line)
-  for(const line of ['持续关注桂花花期','关注 example 在 GitHub 的 dsh 插件的新 Issue','跟进群公告','看看我的订阅'])
-    assert.equal(conversational(line),false,line)
+  const reflect={...model(''),content:[{type:'tool-call',name:'companions_reflect',id:'one',arguments:'{}'}]}
+  const result={role:'tool',toolCallId:'one',content:content('已暂存')}
+  const messages=[host,skill,earlier,reflect,result,oldAnswer,update,summary,hello]
+  const view=spokenHistory(messages,'helo')
+  assert.deepEqual(view.pairs,[{prompt:'帮我取个名字',reply:'晚风。'}])
+  assert.deepEqual(view.full(),messages)
+  assert.deepEqual(spokenHistory([earlier,reflect,{...result,toolCallId:'other'},oldAnswer,hello],'helo').pairs,[])
 })
 
-test('chat keeps host instructions and actual pairs, omitting only attributed inactive executable documentation', async()=>{
-  const sections=['harness:identity','tools:ptc-only','tools:sdk','policy'].map((name,contentIndex)=>({state:'active',name,contentIndex}))
-  const system={role:'system',source:{kind:'system-prompt',sections},
-    content:['身份规则','只能用 run_code','执行工具手册','宿主要求'].map(text=>({type:'text',text}))}
-  const reqs=[system,earlier,oldAnswer,hello]
-  const saved=JSON.stringify(reqs)
-  await collect(oneShot(reqs,'嗯',req=>{
-    assert.match(req.system,/身份规则[\s\S]*宿主要求[\s\S]*喜欢画漫画/)
-    assert.doesNotMatch(req.system,/run_code|执行工具手册/)
-    assert.deepEqual(req.messages.map(m=>m.role),['user','assistant','user'])
-  }))
-  for(const source of [{kind:'system-prompt'},{...system.source,complete:true},
-      {...system.source,sections:[...sections,{name:'other',contentIndex:2,state:'active'}]}]){
-    await collect(oneShot([{...system,source},hello],'嗯',req=>assert.match(req.system,/执行工具手册/)))
-  }
-  assert.equal(JSON.stringify(reqs),saved)
+test('a verified activity notice cannot sever a completed pair or be a speaker in it',()=>{
+  const activity={...notice('一条活动'),id:'companions-activity-123'}
+  const get=messages=>spokenHistory(messages,'helo').pairs.flatMap(p=>[p.prompt,p.reply])
+  assert.deepEqual(get([earlier,oldAnswer,activity,hello]),['帮我取个名字','晚风。'])
+  assert.deepEqual(get([earlier,activity,oldAnswer,hello]),[])
+  for(const fields of [{qqPrivate:true},{taskOrigin:'old'},{principal:{kind:'owner'}},{rpcId:'old'}])
+    assert.deepEqual(get([earlier,oldAnswer,{...activity,source:{...activity.source,...fields}},hello]),[])
 })
 
-const routeForm=tool({},'companions_use_dsh')
-const routed=(events,host,valid=()=>true,signal=new AbortController().signal)=>{
-  const input='真的可以吗'
-  const llm={async *stream(req) {
-    assert.deepEqual(req.tools.map(t=>t.name),['companions_reply','companions_use_dsh'])
-    yield* events
-  }}
-  return smallTalk(llm,{messages:[user('id',input)],signal},'虚构角色',input,undefined,
-    {emotion:true,stage:()=>assert.fail('no appraisal for a handover'),valid},host)
-}
-test('only a completed empty handover can invoke the host, once, with no generated input',async()=>{
-  let count=0
-  async function* original(...args) {
-    count++
-    assert.deepEqual(args,[])
-    yield {type:'usage',usage:{inputTokens:11,cacheReadTokens:4,outputTokens:10}}
-    yield {type:'finish',reason:{kind:'stop'}}
+test('the model sees timestamps on completed history only, even on handover; raw messages stay unchanged',()=>{
+  const when=Date.parse('2026-12-17T22:21:35+08:00')
+  const previous={...oldAnswer,id:'a'}, messages=[earlier,previous,hello]
+  const snapshot=structuredClone(messages)
+  const times=new Map([['before',when-36*60000],['a',when-35*60000],['hello',when]])
+  const view=spokenHistory(messages,'helo',times,[],'Asia/Shanghai',when)
+  {
+    const history=view.full()
+    assert.deepEqual(history[0].content,content('〔2026-12-17 21:45 → 回复 2026-12-17 21:46〕\n帮我取个名字'))
+    assert.deepEqual(history[1].content,previous.content)
   }
-  const rows=await collect(routed([routeForm,usage,finish],original))
-  assert.equal(count,1)
-  assert.deepEqual(rows[0].usage,{inputTokens:20,outputTokens:16,cacheReadTokens:4})
-  assert.doesNotMatch(JSON.stringify(rows),/companions_use_dsh/)
-  async function* noUsage(){yield {type:'finish',reason:{kind:'stop'}}}
-  assert.deepEqual((await collect(routed([routeForm,usage,finish],noUsage)))[0],usage)
-  for(const events of [[routeForm],[routeForm,routeForm,finish],[tool({prompt:'改写'},'companions_use_dsh'),finish],
-    [{type:'text-delta',index:2,text:'暂存回复'},routeForm,finish],
-    [{type:'tool-call-delta',index:0,name:'companions_reply',argumentsDelta:''},routeForm,finish],
-    [tool({},'run_code'),finish],[routeForm,{type:'finish',reason:{kind:'max-tokens'}}]])
-    await assert.rejects(collect(routed(events,original)))
-  await assert.rejects(collect(routed([routeForm,finish],original,()=>false)))
-  assert.equal(count,1)
+  assert.equal(view.full().at(-1),hello)
+  assert.deepEqual(messages,snapshot)
+  assert.deepEqual(spokenHistory(messages,'helo',new Map([['before',NaN],['a',when+1]]),[],'UTC',when).full(),messages)
 })
-test('a cancelled or revoked conversation cannot hand over or surface stale text, and DSH receives provider failures',async()=>{
-  const host=()=>assert.fail('provider failure cannot authorize a task')
-  const done={type:'finish',reason:{kind:'stop'}}
-  await assert.rejects(collect(routed([{type:'text-delta',index:0,text:'旧设定'},done],host,()=>false)))
-  await assert.rejects(collect(routed([routeForm,finish],host,()=>true,AbortSignal.abort())))
-  const failure={type:'finish',reason:{kind:'error',failure:{code:'RATE_LIMIT'}}}
-  assert.deepEqual(await collect(routed([routeForm,failure],host)),[failure])
+
+test('the same authorized history survives a tool step only for its original input ID',()=>{
+  const now=Date.parse('2026-12-17T22:21:35+08:00')
+  const previous={...oldAnswer,id:'old'}
+  const times=new Map([['old',now-35*60000]])
+  const brain=[{source:'main',at:now-35*60000,prompt:'帮我取个名字',reply:'晚风。'}]
+  const answer={...model(''),content:[{type:'tool-call',name:'read',id:'tool1',arguments:'{}'}]}
+  const result={role:'tool',toolCallId:'tool1',content:content('只给真实工具使用')}
+  const first=[earlier,previous,hello]
+  const step=spokenHistory([...first,answer,result],'helo',times,brain,'Asia/Shanghai',now,'hello')
+  const start=spokenHistory(first,'helo',times,brain,'Asia/Shanghai',now)
+  assert.deepEqual(step.full(),[...start.full(),answer,result])
+  assert.deepEqual(step.pairs,start.pairs)
+  assert.equal(step.aligned.recent,undefined)
+  assert.doesNotMatch(JSON.stringify(step.pairs),/真实工具/)
+  for(const tail of [[user('another','helo')],[legacy],[user('guest','你好','qq')]]){
+    const other=spokenHistory([...first,...tail,answer,result],'helo',times,brain,'UTC',now,'hello')
+    assert.deepEqual(other.pairs,[])
+  }
 })

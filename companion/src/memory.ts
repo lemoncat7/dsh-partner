@@ -4,6 +4,8 @@ import { httpError } from './http.js'
 
 export const kinds = ['fact', 'preference', 'relationship', 'event', 'boundary'] as const
 export type Kind = typeof kinds[number]
+export const styleKinds = ['prefer', 'avoid', 'perception', 'response', 'intensity', 'example'] as const
+export type StyleKind = typeof styleKinds[number]
 export type Policy = 'automatic' | 'review' | 'paused'
 export type Note = {
   id: string
@@ -15,6 +17,8 @@ export type Note = {
   importance: number
   pinned: boolean
   style?: true
+  styleKind?: StyleKind
+  styleWhen?: string
   groupAllowed?: true
   repetitions?: number
   quote?: string
@@ -26,6 +30,7 @@ export type Note = {
 const nor = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[\s。！!，,、;；.]+/gu, '')
 const day = 86_400_000
 export const maxNotes = 256
+export const maxHabits = 16
 export const current = (n: Note, at: number) => n.expiresAt === undefined || n.expiresAt > at
 export const byPriority = (a: Note,b: Note) => Number(b.pinned)-Number(a.pinned) ||
   (b.revised ?? b.at)-(a.revised ?? a.at) || a.id.localeCompare(b.id)
@@ -56,9 +61,21 @@ function keyOf(s: string): string | undefined {
 }
 // Derive replacement links from the current snapshot. Editing, expiry and
 // approval may all invalidate an old target without changing a proposal.
-function previous(notes: Note[], text: string) {
-  const key = keyOf(text)
-  return key ? notes.find(n => n.status === 'active' && keyOf(n.text) === key) : undefined
+function previous(notes: Note[], next: Pick<Note,'text'|'style'>) {
+  // A sample reply can look like the user's own name or preference.
+  const key = !next.style && keyOf(next.text)
+  return key ? notes.find(n => !n.style && n.status === 'active' && keyOf(n.text) === key) : undefined
+}
+
+function duplicate(a: Note, b: Note) {
+  return nor(a.text) === nor(b.text) && (!a.style || !b.style ||
+    ((a.styleKind ?? 'prefer') === (b.styleKind ?? 'prefer') && nor(a.styleWhen ?? '') === nor(b.styleWhen ?? '')))
+}
+
+// Keep the original wire format for unconditional preferences. Only the
+// confirmed rule reaches the model, never its source quote or identifiers.
+export function styleValue({text,styleKind:kind='prefer',styleWhen:when=''}: Pick<Note,'text'|'styleKind'|'styleWhen'>) {
+  return kind === 'prefer' && !when ? text : {kind,when,text}
 }
 
 export type GroupIdentity = { address?: string; initialRelation?: string }
@@ -86,6 +103,10 @@ function groupFilter(identity:GroupIdentity,commands:RegExp) {
   }
 }
 
+export function sharedNoteAllowed(note: {text:string; kind:string; styleWhen?:string}, allowed: ReturnType<typeof groupCheck>) {
+  return allowed(note.text,note.kind) && (note.styleWhen === undefined || allowed(note.styleWhen,note.kind))
+}
+
 export function presentNotes(valid: Note[], session?:string, identity?:GroupIdentity) {
   const allowed = groupCheck(identity)
   return valid.map(({turn, ...n}) => {
@@ -93,20 +114,32 @@ export function presentNotes(valid: Note[], session?:string, identity?:GroupIden
     // private storage identifier or accept one supplied by the browser.
     const seq = session && turn?.startsWith(session+':') ? Number(turn.slice(session.length+1)) : NaN
     const entry = Number.isSafeInteger(seq) && seq>0 ? {...n,turnSeq:seq} : n
-    if (n.status !== 'pending') return allowed(n.text,n.kind) ? entry : {...entry,groupEligible:false}
-    const prior = previous(valid, n.text)
+    if (n.status !== 'pending') return sharedNoteAllowed(n,allowed) ? entry : {...entry,groupEligible:false}
+    const prior = previous(valid, n)
     return { ...entry, groupEligible:false, ...(prior && {replaces:prior.id}) }
   })
 }
 
-function note(kind: unknown, text: unknown, at: number): Note {
+function note(kind: unknown, text: unknown, at: number, {styleKind,styleWhen}: Record<string,unknown> = {}): Note {
   const style = kind === 'style'
   if (style) kind = 'boundary'
   if (!kinds.includes(kind as Kind)) throw httpError(400, '不支持的记忆类型。')
   const value = validate(text)
-  if (style && value.length > 120) throw httpError(400, '每条相处习惯最多 120 字。')
-  return { id: randomUUID(), kind: kind as Kind, text: value, at, source: 'manual', ...(style && {style:true}),
+  const entry: Note = { id: randomUUID(), kind: kind as Kind, text: value, at, source: 'manual',
     status: 'active', importance: kind === 'boundary' ? 10 : kind === 'event' ? 6 : 8, pinned: false }
+  if (style) {
+    if (value.length > 120) throw httpError(400, '每条相处习惯最多 120 字。')
+    entry.style = true
+    if (styleKind !== undefined && styleKind !== 'prefer') {
+      if (!styleKinds.includes(styleKind as StyleKind)) throw httpError(400, '不支持的相处习惯类型。')
+      entry.styleKind = styleKind as StyleKind
+    }
+    if (styleWhen !== undefined) {
+      if (typeof styleWhen !== 'string' || styleWhen.length > 120) throw httpError(400, '适用条件最多 120 字。')
+      if (styleWhen.trim()) entry.styleWhen = validate(styleWhen.trim())
+    }
+  } else if (styleKind !== undefined || styleWhen !== undefined) throw httpError(400, '只有相处习惯可以设置习惯类型和适用条件。')
+  return entry
 }
 
 export function importedNotes(data: unknown, now: number): Note[] {
@@ -119,14 +152,14 @@ export function importedNotes(data: unknown, now: number): Note[] {
       item.importance < 1 || item.importance > 10 || typeof item.pinned !== 'boolean' ||
       (item.expiresAt !== undefined && !Number.isSafeInteger(item.expiresAt))) throw httpError(400, '导入记忆的来源或时间无效。')
     if (item.kind !== 'style' && !kinds.includes(item.kind)) throw httpError(400, '不支持的导入记忆类型。')
-    const n = note(item.kind, item.text, item.at)
+    const n = note(item.kind, item.text, item.at, item)
     if (item.expiresAt !== undefined) n.expiresAt = item.expiresAt
-    if (!current(n, now) || result.some(v => nor(v.text) === nor(n.text))) continue
+    if (!current(n, now) || result.some(v => duplicate(v,n))) continue
     if (item.quote) n.quote = validate(item.quote).slice(0, 180)
     n.source = 'import'
     n.importance = item.importance
-    n.status = previous(result, n.text) ? 'pending' : item.status
-    if (n.style && n.status === 'active' && ++habits > 8) throw httpError(400, '最多启用 8 条相处习惯。')
+    n.status = previous(result, n) ? 'pending' : item.status
+    if (n.style && n.status === 'active' && ++habits > maxHabits) throw httpError(400, `最多启用 ${maxHabits} 条相处习惯。`)
     n.pinned = n.status === 'active' && item.pinned
     result.push(n)
   }
@@ -163,7 +196,7 @@ export function learn(notes: Note[], policy: Policy, input: string, turn: string
   next.quote = quote
   // Changes to an existing preference need explicit review. Never let an
   // unconfirmed correction evict a pinned or previously verified entry.
-  if (previous(valid, text) || policy === 'review' || (!explicit && (kind === 'event' || kind === 'relationship' || kind === 'fact')))
+  if (previous(valid, next) || policy === 'review' || (!explicit && (kind === 'event' || kind === 'relationship' || kind === 'fact')))
     next.status = 'pending'
   if (next.status === 'pending' && valid.filter(n => n.status === 'pending').length >= 40) return notes
   return [next, ...valid]
@@ -182,9 +215,9 @@ export function changeNote(notes: Note[], input: Record<string, unknown>, at: nu
   const entries = notes.filter(n => current(n, at))
   if (input.op === 'add') {
     if (entries.length >= maxNotes) throw httpError(409, '记忆已满，请先整理旧记录。')
-    const n = withExpiry(note(input.kind, input.text, at), input.lifetime, at)
-    if (entries.some(x => nor(x.text) === nor(n.text))) throw httpError(409, '这条记忆已经存在。')
-    if (previous(entries, n.text)) throw httpError(409, '已有相关记录，请直接编辑原来的记忆。')
+    const n = withExpiry(note(input.kind, input.text, at, input), input.lifetime, at)
+    if (entries.some(x => duplicate(x,n))) throw httpError(409, '这条记忆已经存在。')
+    if (previous(entries, n)) throw httpError(409, '已有相关记录，请直接编辑原来的记忆。')
     return [n, ...entries]
   }
   const old = entries.find(n => n.id === input.noteId)
@@ -192,7 +225,7 @@ export function changeNote(notes: Note[], input: Record<string, unknown>, at: nu
   const rest = entries.filter(n => n.id !== old.id)
   if (input.op === 'remove') return rest
   if (input.op === 'group' && old.status === 'active' && typeof input.enabled === 'boolean') {
-    if (input.enabled && !groupCheck(identity)(old.text,old.kind)) throw httpError(400,'这条记忆含有私密内容，无法开放给群聊。')
+    if (input.enabled && !sharedNoteAllowed(old,groupCheck(identity))) throw httpError(400,'这条记忆含有私密内容，无法开放给群聊。')
     if (!!old.groupAllowed === input.enabled) return notes
     const {groupAllowed, ...privateNote} = old
     return [{...privateNote,...(input.enabled && {groupAllowed:true})}, ...rest]
@@ -202,23 +235,24 @@ export function changeNote(notes: Note[], input: Record<string, unknown>, at: nu
     return [{ ...old, pinned: !old.pinned }, ...rest]
   }
   if (input.op === 'edit') {
-    const {kind, text, style} = note(input.kind, input.text, at)
-    if (rest.some(n => nor(n.text) === nor(text))) throw httpError(409, '这条记忆已经存在。')
+    const replacement = note(input.kind, input.text, at, input)
+    if (rest.some(n => duplicate(n,replacement))) throw httpError(409, '这条记忆已经存在。')
     const timed = withExpiry(old, input.lifetime, at)
-    if (old.text === text && old.kind === kind && old.style === style) {
+    if (old.text === replacement.text && old.kind === replacement.kind && old.style === replacement.style &&
+        (old.styleKind ?? 'prefer') === (replacement.styleKind ?? 'prefer') && old.styleWhen === replacement.styleWhen) {
       if (timed.expiresAt === old.expiresAt) return notes
       const {groupAllowed, ...privateNote} = timed
       return [privateNote, ...rest]
     }
-    if (old.status === 'active' && previous(rest, text)) throw httpError(409, '已有相关记录，请先整理原来的记忆。')
+    if (old.status === 'active' && previous(rest, replacement)) throw httpError(409, '已有相关记录，请先整理原来的记忆。')
     // A human edit owns the revised text. Do not misattribute it to a quote.
-    const revised: Note = { id: old.id, text, kind, status: old.status, source: 'manual',
-      importance: old.importance, at: old.at, pinned: old.pinned, revised: at, ...(style && {style}),
+    const revised: Note = { ...replacement, id: old.id, status: old.status,
+      importance: old.importance, at: old.at, pinned: old.pinned, revised: at,
       ...(timed.expiresAt === undefined ? {} : { expiresAt: timed.expiresAt }) }
     return [revised, ...rest]
   }
   if (input.op === 'confirm' && old.status === 'pending') {
-    const prior = previous(rest, old.text)
+    const prior = previous(rest, old)
     if (prior && input.replace !== true) throw httpError(409, '请先确认这条记忆要替换的内容。')
     return [{ ...old, status: 'active', pinned: prior?.pinned ?? false },
       ...rest.filter(n => n !== prior)]
@@ -322,6 +356,10 @@ export function recall(notes: Note[], input: string, now: number): string {
   return lines.join('\n')
 }
 
+// Keep the space in “卡特 别记录” significant when checking consent.
+// In “特别喜欢收集”, 别 belongs to the adverb, not a storage opt-out.
+const declinesRecording = /(?:不要|不用|不许|不准|不可以|不必|禁止|(?<!特)别|勿|无需|不能|不需要|不想|不希望|请勿).{0,24}(?:记|存|留|收集|学习)|忘掉|忘记|清除记忆|保密|不留痕|不.{0,6}写入|(?:don['’]?t|donot|never)(?:remember|save|store|record)/u
+
 // Check the entire exchange before handing either side to the local SDK.
 export function canStoreExchange(text: string): boolean {
   return exchangeAllowed(text,commandText)
@@ -332,7 +370,7 @@ function exchangeAllowed(text:string,commands:RegExp) {
   if (/不(?:记录|留档|保存|存档)/u.test(normalized) || /\boff\s+the\s+record\b/iu.test(text)) return false
   if (/^(?:请|帮忙|帮我)?(?:记住|记一下|记下来|记好了|你要记住)/u.test(normalized) && /^[a-z0-9_+/@=.!#$%-]{5,}$/iu.test(normalized.replace(/^(?:请|帮忙|帮我)?(?:记住|记一下|记下来|记好了|你要记住)[啊哦吧,、:]*/u,'')) ||
       /[a-z]{2,}[0-9]{4,}/iu.test(normalized)) return false
-  if (/(?:不要|不用|不许|不准|不可以|不必|禁止|别|勿|无需|不能|不需要|不想|不希望|请勿).{0,24}(?:记|存|留|收集|学习)|忘掉|忘记|清除记忆|保密|不留痕|不.{0,6}写入|(?:don['’]?t|donot|never)(?:remember|save|store|record)/u.test(normalized)) return false
+  if (declinesRecording.test(normalized) || (normalized.includes('特别') && declinesRecording.test(text))) return false
   return !privateText.test(text) && !privateText.test(normalized) && !commands.test(text) && !commands.test(normalized)
 }
 

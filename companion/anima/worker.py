@@ -95,7 +95,8 @@ KINDS = {"fact": "identity", "preference": "preference", "relationship": "relati
          "event": "event", "boundary": "boundary"}
 UI_KIND = {"identity": "fact", "emotional": "fact", "style": "preference",
            "goal": "event", "date": "event"}
-STYLE_LIMIT = 8
+STYLE_LIMIT = 16
+STYLE_KINDS = ("prefer", "avoid", "perception", "response", "intensity", "example")
 ZONE = timezone(timedelta(hours=8))
 try:
     SDK_ZONE = zoneinfo.ZoneInfo("Asia/Shanghai").key
@@ -107,8 +108,15 @@ REPLY_STYLE = BrainConfig().reply_instructions
 CHANNELS = ("qq", "wechat", "matrix", "mattermost")
 
 
-def reply_guidance(guidance):
-    return guidance + "\n" + REPLY_STYLE
+def reply_guidance(guidance, data):
+    instructions = REPLY_STYLE
+    if "replyInstructions" in data:
+        extra = data["replyInstructions"]
+        require(isinstance(extra, str) and extra.strip() and len(extra) <= 2000)
+        # Request-local only. A private preference must never change the
+        # shared runtime or the defaults used by public conversations.
+        instructions = BrainConfig(reply_instructions=REPLY_STYLE + "\n" + extra).reply_instructions
+    return guidance + "\n" + instructions
 
 
 def init_journal(db):
@@ -124,6 +132,9 @@ def init_journal(db):
                "prompt TEXT,reply TEXT,visible INTEGER NOT NULL)")
     db.execute("CREATE INDEX IF NOT EXISTS dsh_day_events ON dsh_events(day,at,key) WHERE visible=1")
     db.execute("CREATE INDEX IF NOT EXISTS dsh_recent ON dsh_events(at,key) WHERE visible=1")
+    # Seek directly past a busy room. Keep room traffic out of this index.
+    db.execute("CREATE INDEX IF NOT EXISTS dsh_private_recent ON dsh_events(source,at,key) "
+               "WHERE visible=1 AND (source='main' OR source='direct')")
     db.execute("CREATE INDEX IF NOT EXISTS dsh_pending ON dsh_days(day) WHERE status='pending'")
     # Keep the event layout compatible with older workers. Only new channel
     # events have a display label. No account identifiers or transcript copy.
@@ -349,8 +360,9 @@ def recall(engine, context=None):
     recent = []
     # Raw private messages can cross into DSH only through its separately
     # authorized, time-limited continuity window. Summaries are per character.
-    scope = "AND e.source!='direct' " if context is not None else ""
-    for row in db.execute(EVENTS + scope + "ORDER BY e.at DESC,e.key DESC LIMIT ?", (engine.recent_turns,)):
+    scope = "AND e.source!='direct' AND e.at<=? " if context is not None else ""
+    params = (int(time.time() * 1000),) if context is not None else ()
+    for row in db.execute(EVENTS + scope + "ORDER BY e.at DESC,e.key DESC LIMIT ?", (*params, engine.recent_turns)):
         # Cross-check the SDK's actual recent window for native turns. Its
         # public recent_turns entries omit IDs, so text alone cannot grant access.
         if context is not None and row["turn_id"] and not any(
@@ -375,8 +387,15 @@ def sync(engine, character, notes):
     for note in notes:
         require(note["kind"] in KINDS and isinstance(note["text"], str)
                 and 1 <= len(note["text"]) <= 400 and note["text"].strip() == note["text"])
-        require(type(note.get("style", False)) is bool
-                and (not note.get("style") or note["kind"] == "boundary"))
+        require(type(note.get("style", False)) is bool)
+        if note.get("style"):
+            when = note.get("styleWhen", "")
+            require(note["kind"] == "boundary" and len(note["text"]) <= 120
+                    and note.get("styleKind", "prefer") in STYLE_KINDS
+                    and isinstance(when, str) and len(when) <= 120 and when.strip() == when)
+        else:
+            require("styleKind" not in note and "styleWhen" not in note)
+    require(sum(note.get("style", False) for note in notes) <= STYLE_LIMIT)
     active = {uuid(note["id"]): note for note in notes}
     require(len(active) == len(notes))
     aliases, retired, origins = {}, [], set()
@@ -426,10 +445,8 @@ def sync_style(engine, character, aliases, notes):
     rules = []
     for note in notes:
         if note.get("style"):
-            rules.append({"kind": "prefer", "when": "", "text": note["text"],
-                          "sources": [sources[note["id"]]]})
-            if len(rules) == STYLE_LIMIT:
-                break
+            rules.append({"kind": note.get("styleKind", "prefer"), "when": note.get("styleWhen", ""),
+                          "text": note["text"], "sources": [sources[note["id"]]]})
     current = engine.continuity.style(character)
     # The SDK hides stale sources when reading. Remove them from storage as well.
     if current["stale_rules"] or current["rules"] != rules:
@@ -448,11 +465,11 @@ def compact(engine, ctx, aliases, rules):
         result.update(relationship_note=ctx.relationship_note, axes=axes(ctx.character_state),
                       pad=ctx.character_state["pad"])
 
-    def add(field, item, limit):
+    def add(field, item, limit, budget=3600):
         items = result[field]
         if len(items) < limit:
             items.append(item)
-            if len(encode(result)) > 3600:
+            if len(encode(result)) > budget:
                 items.pop()
 
     # The SDK links explicit feedback in this message to the last committed turn.
@@ -462,8 +479,13 @@ def compact(engine, ctx, aliases, rules):
         result["reaction_feedback"] = label
     if rules and ctx.response_style.get("rules") == rules:
         result["response_style"] = []
+        # Leave room for evidence and facts. Keep a condition attached to its
+        # rule, and never forward the SDK's memory IDs or source revisions.
         for rule in ctx.response_style["rules"]:
-            add("response_style", rule["text"], STYLE_LIMIT)
+            value = rule["text"] if rule["kind"] == "prefer" and not rule["when"] else {
+                key: rule[key] for key in ("kind", "when", "text")
+            }
+            add("response_style", value, STYLE_LIMIT, budget=2400)
 
     # SDK order prioritizes pinned boundaries, corrections and lexical matches.
     facts = {m.id: {"key": m.key, "text": m.text, "revision": m.revision} for m in ctx.memories}
@@ -507,7 +529,12 @@ def compact(engine, ctx, aliases, rules):
         for key, values in recall(engine, ctx).items():
             result[key] = []
             for value in reversed(values):
+                size = len(result[key])
                 add(key, value, len(values))
+                # Keep a chronological suffix. An older, shorter answer
+                # cannot take a newer, omitted answer's place on the clock.
+                if key == "recent" and len(result[key]) == size:
+                    break
             if result[key]:
                 result[key].reverse()
             else:
@@ -522,6 +549,13 @@ def abort(engine, character, turn):
     engine.db.execute("DELETE FROM reaction_links WHERE turn_id=?", (turn,))
     engine.db.execute("UPDATE turns SET user_message='' WHERE owner=? AND character_id=? "
                       "AND id=? AND status='aborted'", (engine.owner, character, turn))
+
+
+def last_visible_time(db, source, now):
+    row = db.execute("SELECT e.at " + VISIBLE_EVENTS +
+                     "AND e.source=? AND e.at<=? ORDER BY e.at DESC,e.key DESC LIMIT 1",
+                     (source, now)).fetchone()
+    return row[0] if row else 0
 
 
 def prepare(runtime, character, data):
@@ -545,10 +579,18 @@ def prepare(runtime, character, data):
             engine.update_character(spec)
     aliases, rules = sync(engine, character, data["notes"])
     ctx = runtime.prepare(character, data["input"], request)
-    # This static SDK guidance does not compete with the bounded evidence
+    # SDK guidance and reply preferences do not compete with the bounded evidence
     # budget. Never forward the full context (including pending_analysis).
-    return {"turn": ctx.turn_id, "context": compact(engine, ctx, aliases, rules),
-            "guidance": reply_guidance(ctx.response_guidance)}
+    context = compact(engine, ctx, aliases, rules)
+    result = {"turn": ctx.turn_id, "context": context, "guidance": reply_guidance(ctx.response_guidance, data)}
+    # A busy group or the context budget can displace the main conversation.
+    # Recover its clock only, never a transcript outside the SDK window.
+    if spec.memory_policy == "automatic" and not any(
+            r["source"] == "main" for r in context.get("recent", ())):
+        at = last_visible_time(engine.db, "main", int(time.time() * 1000))
+        if at:
+            result["lastMainAt"] = at
+    return result
 
 
 def commit(runtime, character, data):
@@ -608,25 +650,60 @@ def commit(runtime, character, data):
     return result
 
 
-def public_state(path, namespace, character):
-    # Never prepare/tick for a group or switch the worker's active private turn.
-    # Project only the two mood bands used by the SDK's emotion.note().
-    if not path.exists():
-        return {}
+def state_snapshot(db, namespace, character, now, private, delivery=False):
     from companion_engine import emotion
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
-        row = db.execute(
-            "SELECT state FROM characters WHERE owner=? AND id=? "
-            "AND json_extract(spec,'$.relationship_enabled')=1 "
-            "AND json_extract(spec,'$.memory_policy') IN ('automatic','review')",
-            (namespace, character),
-        ).fetchone()
+    row = db.execute(
+        "SELECT state FROM characters WHERE owner=? AND id=? "
+        "AND json_extract(spec,'$.relationship_enabled')=1 "
+        "AND json_extract(spec,'$.memory_policy') IN ('automatic','review')",
+        (namespace, character),
+    ).fetchone()
     if not row:
         return {}
-    pad = emotion.decayed(json.loads(row[0]), time.time())["pad"]
+    raw = json.loads(row[0])
+    current = emotion.decayed(raw, now)
+    pad = current["pad"]
     if pad[0] < -0.15:
-        return {"state": "tense" if pad[1] > 0.25 else "subdued"}
-    return {"state": "energized" if pad[1] > 0.25 else "steady"}
+        state = "tense" if pad[1] > 0.25 else "subdued"
+    else:
+        state = "energized" if pad[1] > 0.25 else "steady"
+    result = {"state": state}
+    if private:
+        guidance = emotion.note(raw, now, romance_enabled=False)
+        if len(guidance) <= 640:
+            result["guidance"] = guidance
+        if delivery:
+            return {"axes": axes(current), "pad": pad, "relationship_note": result.get("guidance", "")}
+    return result
+
+
+def read_snapshot(path, namespace, character, idle_at=None, *, delivery=False):
+    # Neither a group nor an idle moment is a user turn. Do not open an SDK
+    # Engine, run migrations, switch the live conversation or advance state.
+    private = idle_at is not None
+    if not path.exists():
+        return {"recent": []} if private and not delivery else {}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        db.execute("BEGIN")
+        result = state_snapshot(db, namespace, character, idle_at / 1000 if private else time.time(), private, delivery)
+        if delivery or not private:
+            return result
+        result["recent"] = []
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dsh_events'").fetchone():
+            return result
+        # Only a timestamp can cross from a channel-only exchange. Native
+        # private turns with a main journal grant are eligible as main.
+        latest = max(last_visible_time(db, source, idle_at) for source in ("main", "direct"))
+        if latest:
+            result["lastPrivateAt"] = latest
+        rows = db.execute(
+            "SELECT e.at,coalesce(t.user_message,e.prompt) AS prompt " + VISIBLE_EVENTS +
+            "AND e.source='main' AND e.at>? AND e.at<=? AND length(coalesce(t.user_message,e.prompt)) BETWEEN 1 AND 240 "
+            "ORDER BY e.at DESC,e.key DESC LIMIT 3",
+            (idle_at - 7 * 86400000, idle_at),
+        ).fetchall()
+        result["recent"] = [dict(source="main", at=at, prompt=prompt) for at, prompt in reversed(rows)]
+        return result
 
 
 class Worker:
@@ -640,15 +717,30 @@ class Worker:
             self.runtime = None
 
     def handle(self, data):
-        if data == {"op": "public-guidance"}:
-            # A prepared context may contain private, per-character additions.
-            # Use the installed SDK's static guidance before touching any DB.
+        if data == {"op": "public-guidance"} or data["op"] == "trial-guidance":
+            # Trial allows only this draft's preferences. Neither operation
+            # opens a database or looks at another pending, private turn.
+            require(set(data) <= {"op", "replyInstructions"})
             from companion_engine.guidance import RESPONSE_GUIDANCE
-            return {"guidance": reply_guidance(RESPONSE_GUIDANCE)}
+            return {"guidance": reply_guidance(RESPONSE_GUIDANCE, data)}
         op, character, namespace = data["op"], data["id"], data["namespace"]
         if op == "public-state":
             require(set(data) == {"op", "id", "namespace"})
-            return public_state(database(self.root, namespace, character, False)[0], namespace, character)
+            return read_snapshot(database(self.root, namespace, character, False)[0], namespace, character)
+        if op == "delivery-context":
+            # No user input or journal read. A receipt must not reserve a
+            # turn, re-score a relationship or replay a private transcript.
+            from companion_engine.guidance import RESPONSE_GUIDANCE
+            require(set(data) <= {"op", "id", "namespace", "now", "replyInstructions"})
+            now = data.get("now")
+            require(type(now) is int and 0 < now < 253402272000000)
+            path = database(self.root, namespace, character, False)[0]
+            return {"context": read_snapshot(path, namespace, character, now, delivery=True),
+                    "guidance": reply_guidance(RESPONSE_GUIDANCE, data)}
+        if op == "idle-context":
+            require(set(data) == {"op", "id", "namespace", "now"})
+            require(type(data["now"]) is int and 0 < data["now"] < 253402272000000)
+            return read_snapshot(database(self.root, namespace, character, False)[0], namespace, character, data["now"])
         require(op in ("prepare", "commit", "abort", "delete", "days", "sources", "save",
                        "invalidate", "recall", "record", "history"))
         if op in ("record", "commit") and "channel" in data:
@@ -751,6 +843,9 @@ def check():
             notes = []
             for revision, text in enumerate(("我喜欢红茶", "现在我喜欢绿茶"), 1):
                 turn = start(text, notes)
+                if revision == 1:
+                    snapshot = worker.handle(dict(scope, op="idle-context", now=int(time.time() * 1000)))
+                    require(snapshot["guidance"] and snapshot["recent"] == [])
                 draft = dict(key="tea", text=text, source_quote=text, category="preference")
                 changes = {"memories": [draft]}
                 if notes:

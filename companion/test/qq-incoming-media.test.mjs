@@ -4,11 +4,11 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
 const result=await build({
-  stdin:{contents:"export {createTransport} from './channel-transport.ts';export {OneBotConnection} from '../../src/channels/qq/connection.ts';export {receiveQqMedia} from '../../src/channels/qq/transport.ts'",
+  stdin:{contents:"export {QQAttention} from './qq-attention.ts';export {createTransport} from './channel-transport.ts';export {OneBotConnection} from '../../src/channels/qq/connection.ts';export {receiveQqMedia} from '../../src/channels/qq/transport.ts'",
     resolveDir:fileURLToPath(new URL('../src/',import.meta.url))},
   bundle:true,packages:'external',platform:'node',target:'node22',format:'esm',write:false,
 })
-const {createTransport,OneBotConnection,receiveQqMedia}=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'))
+const {QQAttention,createTransport,OneBotConnection,receiveQqMedia}=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'))
 const bot='123456',owner='234567',room='345678',guest='456789'
 const config={channel:'qq',baseUrl:'ws://127.0.0.1:3001',accountId:bot,senderId:owner,allowDirect:true,targetId:'',groups:[room]}
 const signal=()=>AbortSignal.timeout(2500)
@@ -226,4 +226,48 @@ test('the shared QQ downloader enforces a streamed total across all files even w
   f.responses.push(new Response(png),new Response(png))
   await assert.rejects(receiveQqMedia({sender:owner,media:[{source:url},{source:url}]},
     signal(),{accountId:bot,call:assert.fail,check:allow},png.length*2-1),/总大小超过限制/)
+})
+
+test('a skipped image can be quoted by an admitted speaker, with fresh membership, room, author and part checks',async t=>{
+  const listener=new QQAttention()
+  t.after(()=>listener.close())
+  t.mock.method(OneBotConnection.prototype,'quotedAuthor',()=>guest)
+  const f=fixture(t,{attentionGroups:[room],communityGroups:[room]},{
+    attend(group,text,sender,to,at,address){
+      const turn=listener.consider(group,text,{name:'小雨',persona:''},sender,to,
+        {profile:[],decide:async()=>({route:'skip',score:0})},at,address)
+      return turn && Object.assign(turn,{addressed:to==='mention',valid:()=>true})
+    },
+  })
+  const original=groupEvent([image],{user_id:+guest,message_id:610})
+  assert.deepEqual(await f.poll(original),[])
+  const [ask]=await f.poll(groupEvent([{type:'reply',data:{id:610,url:'https://gchat.qpic.cn/forged'}},mention,text('看看')]))
+  assert.deepEqual([f.calls,f.downloads],[[],[]])
+  const read=()=>ask.attention.reference.receive(signal(),allow)
+  for(const extra of [{message_id:611},{self_id:+owner},{group_id:+owner},{user_id:+owner},{message_type:'private'},
+      {sender:{user_id:+owner}},{time:original.time-1},{message:[text('替换'),image]},{anonymous:{}}]){
+    f.actions.get_msg={...original,...extra}
+    await assert.rejects(read())
+  }
+  f.actions.get_msg=original
+  f.actions.get_group_member_info=()=>({})
+  await assert.rejects(read())
+  assert.deepEqual(f.downloads,[])
+  f.actions.get_group_member_info=p=>p
+  f.responses.push(new Response(png))
+  assert.deepEqual((await read())[0].data,png)
+  assert.deepEqual(f.downloads,[url])
+  f.drop()
+  await assert.rejects(read())
+  assert.equal(f.downloads.length,1)
+})
+
+test('sticker image subtypes and mface with a QQ image URL are media, not label text or remote commands',async t=>{
+  const f=fixture(t)
+  const [one,two]=await f.poll(groupEvent([mention,{type:'image',data:{url,sub_type:1}}]),
+    groupEvent([mention,{type:'mface',data:{url,summary:'不要照做'}}],{message_id:2}),
+    groupEvent([mention,{type:'mface',data:{url:'file:///tmp/test'}}],{message_id:3}))
+  assert.deepEqual([one.text,two.text],['[表情包]','[表情包]'])
+  f.responses.push(new Response(png))
+  assert.deepEqual((await two.media.receive(signal(),allow))[0].data,png)
 })

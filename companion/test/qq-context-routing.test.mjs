@@ -83,6 +83,8 @@ function project(attention,prompt,at=Date.now(),fromOwner=false) {
   assert.deepEqual(lines.splice(-3),['','【当前群内发言】',current])
   // Compare against the verified per-line clock, then strip the time so
   // each case can check the actual speaker, addressee and source links.
+  const index=lines.at(-1)?.startsWith('〔本轮发言人〕')?lines.pop():undefined
+  if(index)assert.ok(index.startsWith('〔本轮发言人〕'+attention.peer+'，'))
   assert.equal(lines.length,attention.timeline.length)
   const rows=lines.map((line,i)=>{
     const time=timestamp(attention.timeline[i].at)
@@ -90,7 +92,7 @@ function project(attention,prompt,at=Date.now(),fromOwner=false) {
     assert.ok(line.includes(' '+time+' '),line)
     return line.replace(time+' ','')
   })
-  return {rows,current,system:request.system}
+  return {rows,current,system:request.system,index}
 }
 
 test('OneBot keeps real room targets for @ and quote without trusting quoted fields or reading QQ history',async t=>{
@@ -289,3 +291,146 @@ test('real BGE room replay keeps explicit switches out of the bot exchange witho
     assert.match(resumedTurn.rows.at(-1),/群友2对群友3：我打算明天去看球赛$/)
     assert.equal(decisions.length,4)
   })
+
+const photo={type:'image',data:{url:'https://gchat.qpic.cn/opaque',sub_type:1}}
+const skip={profile:[],decide:async()=>({route:'skip',score:.1})}
+
+test('an explicit quote carries the original media source, never a guessed nearby image or a foreign room',async t=>{
+  const {post,poll,calls}=await fixture(t,skip)
+  post(701,b,[photo],'一张图')
+  post(702,a,[photo],'')
+  assert.deepEqual(await poll(),[])
+  post(703,a,[quote(701),at(b),at(bot)],'帮我看看')
+  const [current]=await poll()
+  assert.equal(current.text,'帮我看看')
+  assert.ok(current.attention.reference)
+  assert.deepEqual(current.attention.timeline.map(r=>!!r.attachmentSource),[true,false])
+  assert.match(project(current.attention,current.text,current.sentAt,true).rows[0],/本次引用.*一张图.*表情包.*本轮附件来源/)
+  assert.doesNotMatch(JSON.stringify(current),/gchat|opaque|伪造/)
+  post(704,a,[quote(701),at(bot)],'同号不同群',{group_id:+second})
+  post(705,a,[quote(999),at(bot)],'未知引用')
+  post(706,b,[at(bot)],'另一位发言')
+  const others=await poll()
+  assert.equal(others.length,3)
+  assert.ok(others.every(m=>!m.attention.reference))
+  post(707,a,[quote(701),at(bot)],'')
+  assert.ok((await poll())[0].attention.reference)
+  assert.equal(calls.includes('get_msg'),false)
+})
+
+test('split uploads use one adjacent author and cannot survive a change of conversation or permissions',t=>{
+  let now=100000
+  const q=new QQAttention(()=>now)
+  t.after(()=>q.close())
+  const media={hint:'[文件]',only:true,reference:{receive:()=>assert.fail()}}
+  const file=()=>q.consider(room,'[文件]',profile,b,undefined,skip,now,{media})
+  const ask=who=>q.consider(room,'这是什么',profile,who,'mention')
+  file()
+  assert.equal(ask(b).reference,media.reference)
+  file()
+  assert.equal(ask(a).reference,undefined)
+  file()
+  now+=31000
+  assert.equal(ask(b).reference,undefined)
+  file()
+  q.interrupt(room)
+  assert.equal(ask(b).reference,undefined)
+  file()
+  assert.equal(q.consider(room,'这张',profile,b,'mention',undefined,now,{media}).reference,undefined)
+})
+
+test('real BGE treats a separate caption as context, not a second copy or an invitation from another speaker',
+  {skip:!modelDir || !packages,timeout:20000},async t=>{
+    const heads=loadHeads(JSON.parse(await readFile(new URL('../attention/heads/bge.json',import.meta.url),'utf8')))
+    const vectors=cachedVectors(await encoder(modelDir,packages))
+    const calls=[]
+    const local={profile:['爱画漫画'],async decide(input){
+      calls.push(input)
+      return classify(heads,input,vectors)
+    }}
+    const {post,poll,attention}=await fixture(t,local)
+    for(const [caption,who,expected] of [['这张图你怎么看',b,true],['晚上几点出门',b,false],['这张图你怎么看',a,false]]){
+      attention.interrupt(room)
+      post(810,who,[],caption)
+      await poll()
+      post(811,b,[{type:'image',data:{url:photo.data.url}}],'')
+      const candidates=await poll()
+      const input=calls.at(-1)
+      assert.equal(input.text,who===b?caption+' [图片]':'[图片]')
+      assert.equal(input.dialogue.length,who===b?0:1)
+      assert.equal(!!candidates.length,expected)
+      if(expected){
+        assert.equal(candidates[0].text,'[图片]')
+        assert.equal(candidates[0].attention.addressed,false)
+        assert.ok(candidates[0].media)
+      }
+    }
+  })
+
+test('a speaker quoting their own upload still needs the ordinary decision, a peer-only reply does not wake the bot',async t=>{
+  let route='skip'
+  const {post,poll}=await fixture(t,{profile:[],decide:async()=>({route,score:.6})})
+  post(607,b,[photo],'')
+  post(608,b,[quote(607)],'接着说')
+  assert.deepEqual(await poll(),[])
+  route='gray'
+  post(609,a,[quote(607)],'我在问群友')
+  post(610,b,[quote(607)],'大家怎么看？')
+  const [candidate,...others]=await poll()
+  assert.deepEqual(others,[])
+  assert.equal(candidate.text,'大家怎么看？')
+  assert.equal(candidate.attention.addressed,false)
+  assert.ok(candidate.attention.reference)
+})
+
+test('two people sharing a topic keep distinct viewpoints for the guest and the bound sender',async t=>{
+  const {post,poll}=await fixture(t,{profile:[],decide:async()=>({route:'reply',score:.92})})
+  post(710,b,[],'好饿')
+  await poll()
+  post(711,a,[],'正在吃自助')
+  const [second]=await poll()
+  const turn=project(second.attention,second.text,second.sentAt,true)
+  assert.equal(turn.index,'〔本轮发言人〕群友2，在上文没有发言。另一人群友1说了 #1。')
+  assert.match(turn.system,/照常用工具/)
+  assert.match(turn.system,/话题状态/)
+  post(712,b,[],'多吃点')
+  const [third]=await poll()
+  const next=project(third.attention,third.text,third.sentAt)
+  assert.equal(next.index,'〔本轮发言人〕群友1，说了 #1。另一人群友2说了 #2。')
+  assert.match(next.system,/话题状态/)
+  assert.doesNotMatch(next.system,/照常用工具/)
+})
+
+test('a split thought sees delivered comments across the room including those delivered while waiting',t=>{
+  const q=new QQAttention()
+  t.after(()=>q.close())
+  const post=(sender,id,text)=>q.consider(room,text,profile,sender,undefined,skip,Date.now(),{messageId:id})
+  post(b,'981','还得赶稿')
+  post(a,'982','那又怎样')
+  q.delivered(room,'那又怎样','画不完可就惨啦',a,'qq:'+room+':982')
+  post(b,'983','趁今天')
+  const queued=post(b,'984','休息一下')
+  q.delivered(room,'趁今天','还不快画',b,'qq:'+room+':983')
+  const turn=project(Object.assign(queued,{addressed:false,trigger:'ambient'}),'休息一下')
+  assert.ok(turn.index.includes('#3 → 群友2'))
+  const refreshed=project(q.atDispatch(room,queued),'休息一下')
+  assert.equal(refreshed.index,'〔本轮发言人〕群友1，说了 #1、#4。另一人群友2说了 #2。你最近已发 #3 → 群友2、#5 → 群友1。')
+  assert.match(refreshed.rows.at(-1),/排队时送达/)
+  assert.match(refreshed.system,/同一话题/)
+  assert.match(refreshed.system,/"topic":"已回应","speak":false/)
+  const named=project(q.consider(room,'画纸尺寸是多少',profile,b,'mention'),'画纸尺寸是多少')
+  assert.doesNotMatch(named.system,/话题状态|同一话题/)
+})
+
+test('the index uses protocol authors even when a different user interrupts a quoted exchange',t=>{
+  const q=new QQAttention()
+  t.after(()=>q.close())
+  q.consider(room,'群友3：我叫小雨',profile,a,'other',undefined,undefined,{messageId:'784'})
+  q.consider(room,'我有事先走',profile,b,'other')
+  const quoted=q.consider(room,'这个呢',profile,'another','mention',undefined,undefined,{quoted:true,quotedId:'784',target:a})
+  const result=project(quoted,'这个呢')
+  assert.equal(result.index,'〔本轮发言人〕群友3，在上文没有发言。另一人群友2说了 #2。另一人群友1说了 #1。')
+  assert.doesNotMatch(result.index,/小雨|another|784/)
+  const malformed=project({...quoted,timeline:quoted.timeline.map(row=>({...row,actor:undefined}))},'这个呢')
+  assert.equal(malformed.index,undefined)
+})

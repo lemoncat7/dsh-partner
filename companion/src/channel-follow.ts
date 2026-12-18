@@ -119,8 +119,8 @@ export class QQFollowups {
     slot.context=Object.freeze(context)
     slot.timer=this.expire(key)
   }
-  // The next real room event consumes the window, even if its sender,
-  // mentions, format or text make it ineligible. Never scan group history.
+  // Only the bound sender's next event consumes their follow-up window.
+  // Other people's conversations never take it away.
   take(config:ChannelConfig,link:object,group:string,received:number,time:number) {
     const key=config.senderId+'/'+group
     const slot=this.pending.get(key)

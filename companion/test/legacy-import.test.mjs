@@ -159,9 +159,9 @@ test('rejects foreign paths, symlinks, invalid manifests, unverified revisions, 
 })
 
 test('style entries keep the same limits during import as manual entries',()=>{
-  const notes=Array.from({length:9},(_,i)=>({kind:'style',text:'习惯'+i,at:1,status:'active',importance:8,pinned:false}))
-  assert.equal(importedNotes(notes.slice(0,8),2).length,8)
-  assert.throws(()=>importedNotes(notes,2),/8 条/)
+  const notes=Array.from({length:17},(_,i)=>({kind:'style',text:'习惯'+i,at:1,status:'active',importance:8,pinned:false}))
+  assert.equal(importedNotes(notes.slice(0,16),2).length,16)
+  assert.throws(()=>importedNotes(notes,2),/16 条/)
   assert.throws(()=>importedNotes([{...notes[0],text:'长'.repeat(121)}],2),/120/)
 })
 

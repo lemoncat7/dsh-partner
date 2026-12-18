@@ -20,7 +20,7 @@
 }
 #profile[data-space-theme=olive]{--cast:-66deg;--ocean:#254653;--soft:#cfd7c9;--accent-light:#fff1bc}
 #profile[data-space-theme=blue]{--cast:-19deg;--ocean:#283f5a;--soft:#cbcfd5;--accent-light:#ffe1ab}
-#profile .profile-background{inset:0;height:100%;background:var(--ocean);overflow:hidden;pointer-events:none;}
+#profile .profile-background{inset:0;height:100%;overflow:hidden;pointer-events:none;}
 
 .shore{position:relative;display:flex;flex-direction:column;margin:auto;width:min(100%,1520px);min-height:100svh;padding:0 var(--space) clamp(14px,3.4svh,48px);}
 .shore button{font-family:var(--sans);padding:0;color:inherit;background:transparent;-webkit-tap-highlight-color:transparent;touch-action:manipulation;user-select:none;}
@@ -517,40 +517,18 @@
  #profile .hero-controls{padding-right:0;}
  #profile #home-timeline{margin-right:17%;}
 }
-/* The entrance artwork is shared by both views. Only a trace of water
-   should remain behind the shortcuts. */
-#profile .profile-background{
- z-index:0;
- background:radial-gradient(ellipse 80% 70% at 22% 7%,#5574928f,transparent 79%),
- linear-gradient(155deg,var(--ocean) 20%,#344d68 55%,#21354c);
-}
-#profile .profile-background:before{
- content:'';position:absolute;inset:56% 0 0;opacity:.36;
- background:var(--slate) center bottom/100% 230% no-repeat;
- mask-image:linear-gradient(transparent,#000 61%,#0006)
-}
+/* Keep the light behind the figure. Leave the reading side and actions quiet. */
+#profile .profile-background{z-index:0;--wash:41% 54%;--light:76% 33%}
 #profile .vista{
- inset:0 -34% 0 1%;
- background-image:var(--slate);
- mask-image:linear-gradient(90deg,transparent 0%,#0008 25%,#000 44%);
+ position:absolute;inset:0;
+ background:linear-gradient(119deg,transparent 50%,#deedff12 63%,transparent 63.1%);
 }
 #profile .profile-background:after{
- background:linear-gradient(180deg,#172b41af,transparent 20%,transparent 39%,var(--ocean) 75%,transparent),
- linear-gradient(90deg,#142d4747 0%,color-mix(in srgb,var(--ocean) 55%,transparent) 35%,transparent 69%);
+ background:linear-gradient(180deg,#172b415c,transparent 16%,transparent 40%,var(--ocean) 68%,#1c3048);
 }
-/* A narrow seam at the lower edge blends the portrait into the same stone surface. */
 #profile .bank{
- background:linear-gradient(180deg,transparent 45%,color-mix(in srgb,var(--ocean) 86%,transparent) 63%,var(--ocean) 69%,#21354c);
- mask-image:linear-gradient(90deg,transparent 38%,#000 63%);
-}
-#profile .bank:after{
- content:'';position:absolute;inset:0;
- transform:scaleX(-1);
- background:var(--slate) left top/80% 95% no-repeat;
- opacity:.77;
- mask-image:linear-gradient(180deg,transparent 40%,#000 54%,transparent 65%),
- linear-gradient(90deg,#000 0%,#0005 25%,transparent 49%);
- mask-composite:intersect;
+ background:linear-gradient(180deg,transparent 43%,var(--ocean) 68%,#1c3048);
+ mask-image:linear-gradient(90deg,transparent 35%,#000 57%);
 }
 #profile[data-photo] .bank{display:none}
 #profile #home-timeline{
@@ -563,32 +541,21 @@
  box-shadow:inset 0 1px #ffffff09,0 7px 26px #112e4a36;
 }
 @media(max-width:740px){
- #profile .vista{inset:-1% -51% 33% 4%}
+ #profile .profile-background{--wash:60% 31%;--light:78% 21%}
  #profile .profile-background:after{
-  background:linear-gradient(90deg,var(--ocean) -3%,color-mix(in srgb,var(--ocean) 53%,transparent) 37%,transparent 67%),
-  linear-gradient(180deg,#192e46bd,transparent 16%,transparent 25%,var(--ocean) 48%,transparent)
+  background:linear-gradient(180deg,#12263f70,transparent 15%,transparent 27%,var(--ocean) 45%,#1c3048);
  }
  #profile .bank{
-  background:linear-gradient(180deg,transparent 26%,color-mix(in srgb,var(--ocean) 95%,transparent) 37.5%,var(--ocean) 44%,var(--ocean) 68%,#21354c);
+  background:linear-gradient(180deg,transparent 26%,var(--ocean) 44%,#1c3048);
   mask-image:linear-gradient(90deg,transparent 31%,#000 55%);
- }
- #profile .bank:after{
-  background-size:113% 62%;
-  mask-image:linear-gradient(180deg,transparent 26%,#000 35%,transparent 43%),
-  linear-gradient(90deg,#000 0%,#0005 27%,transparent 47%);
  }
  #profile #home-timeline{background:linear-gradient(108deg,#7e95a767,#2a425db8)}
 }
-
-/* Reserve a clear reading area where the activity line can run under the sleeve. */
 @media(max-width:740px) and (max-height:740px){
- #profile .bank{background:linear-gradient(180deg,transparent 25%,var(--ocean) 38%,var(--ocean) 44%,var(--ocean) 68%,#21354c)}
- #profile .bank:after{mask-image:linear-gradient(180deg,transparent 26%,#000 34%,transparent 42%),linear-gradient(90deg,#000,transparent 32%)}
+ #profile .bank{background:linear-gradient(180deg,transparent 25%,var(--ocean) 38%,#1c3048)}
 }
 @media(min-width:741px) and (max-height:451px){
- #profile .bank{background:linear-gradient(180deg,transparent 40%,var(--ocean) 60%,#21354c)}
- #profile .bank:after{opacity:.5}
- #profile .vista{inset:0 -44% 0 25%}
+ #profile .bank{background:linear-gradient(180deg,transparent 40%,var(--ocean) 60%,#1c3048)}
 }
 
 /* Bound edited text without moving the character or the shortcuts. */

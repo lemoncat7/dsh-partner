@@ -8,7 +8,7 @@ import { receiveMedia, stageMedia } from './channel-runtime/incoming-media.js'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { channelReply } from './channel-reply.js'
-import { mayListen } from './group-dialogue.js'
+import { mayListen, publicGroupPrompt } from './group-dialogue.js'
 import { TemporaryModelFailure } from './model-text.js'
 import { createTransport } from './channel-transport.js'
 import { ChannelDeliveryError, deliveryText } from './channel-files.js'
@@ -21,7 +21,8 @@ import { canStoreExchange, groupCheck, groupReplyCheck } from './memory.js'
 import { reportedInput } from './attunement.js'
 import type { AccountJournal } from './journal.js'
 import { parseRelay, validMentionName } from './room-mention.js'
-import { groupStickers } from './qq-expression.js'
+import { StickerChoice, StickerCollection } from './qq-collect.js'
+import { collectionEnabled, groupStickers } from './qq-expression.js'
 import { presentation, replyContext } from './channel-runtime/reply-context.js'
 import { QQFollowups, leadingCall, tracksGroup, type QQListener } from './channel-follow.js'
 import type { Roster } from './roster.js'
@@ -72,14 +73,14 @@ export class ChannelRuntime {
   private pendingPrivate:{mind:number}|undefined
   private directSequence=0
   private transport:Transport | undefined
-  private groupServing:Promise<void> | undefined
+  private readonly groupServing=new Map<string,{event:Incoming;task:Promise<void>}>()
   private directServing:Promise<void> | undefined
   private readonly outbox:ChannelOutbox
   private readonly services:typeof channelServices
   private readonly live:ReadonlyMap<string,ChannelRuntime>
   private readonly followups:QQFollowups
   private readonly recovery:QQGroupRecovery|undefined
-  get serving() {return this.groupServing??this.directServing}
+  get serving() {return this.groupServing.values().next().value?.task??this.directServing}
   private cursor:string | undefined
   readonly state:LiveStatus={status:'starting',message:'正在验证账号'}
   constructor(private readonly ctx:Context,private readonly roster:Roster,private config:Connection,
@@ -92,6 +93,20 @@ export class ChannelRuntime {
   }
 
   private readonly attention=new QQAttention()
+  private readonly stickers=new StickerCollection()
+
+  private offerCollection({config,profile,digest,safe,link}:Accepted,signal:AbortSignal){
+    if(!collectionEnabled(config) || !link.qqCall || !link.qqLease)return
+    const lease=this.qqLease()
+    const collection=new StickerChoice(safe)
+    const guard=()=>{
+      if(!lease() || this.config!==config || this.roster.channelProfile(config.partner).version!==profile.version)
+        throw Error('收藏授权已变化')
+    }
+    const submit=()=>this.stickers.submit(collection,{config,store:this.roster.channels,workspace:'',
+      call:(...args)=>this.qqCall(config.version,...args)},digest,signal,guard)
+    return {collection,submit}
+  }
   notificationIssue(config:Connection) {
     if(this.controller.signal.aborted || this.state.status!=='running' || !this.transport?.notify ||
       this.config.version!==config.version || notificationTarget(this.config)?.binding!==notificationTarget(config)?.binding)
@@ -162,7 +177,8 @@ export class ChannelRuntime {
     const {persona,interests}=groupCharacter(identity),{model}=this.options
     const result=memory ? this.attention.consider(group,text,{name:entry.name,persona,...(call&&{call})},
       sender,target,
-      !target && model ? {decide:input=>model.decide(input,this.roster.attention.active(c.partner,interests)),profile:interests} : undefined,sentAt,address) : {context:[],reason:'明确点名'}
+      !target && model ? {decide:input=>model.decide(input,this.roster.attention.active(c.partner,interests)),profile:interests} : undefined,
+      sentAt,address,this.groupServing.get(group)?.event.attention) : {context:[],reason:'明确点名'}
     if(!result || named==='other' || !safeGroupContext(result,safe))return
     const valid=()=>{
       if(this.controller.signal.aborted || this.groupEpoch!==epoch)return false
@@ -242,6 +258,7 @@ export class ChannelRuntime {
     }
     this.config=next
     this.directEpoch++
+    delete this.state.directResult
     this.sharedAt=Date.now()
     this.history.length=0
   }
@@ -312,8 +329,8 @@ export class ChannelRuntime {
         const actual=await link.validate(AbortSignal.any([signal,AbortSignal.timeout(24000)]),true)
         signal.throwIfAborted()
         if (actual!==config.accountId) throw Error()
-        const inbox=new ChannelInbox(config,connectedSignal,state,()=>({
-          config:this.config,allowedAt:this.allowedAt,groupEpoch:this.groupEpoch,groupServing:this.groupServing,
+        const inbox=new ChannelInbox(config,connectedSignal,state,group=>({
+          config:this.config,allowedAt:this.allowedAt,groupEpoch:this.groupEpoch,groupServing:group?this.groupServing.get(group)?.task:undefined,
         }))
         if (!capabilities.bindOnFirstMessage) this.connected()
         else state.message='正在核对微信登录，请用本人微信发一条文字后刷新'
@@ -359,12 +376,16 @@ export class ChannelRuntime {
   }
 
   private async respond(link:Transport,event:Incoming,signal:AbortSignal,dispatch:Dispatch) {
-    const lane=event.groupId?'groupServing':'directServing'
-    const task=this[lane]=this.handle(link,event,signal,dispatch)
+    const group=event.groupId
+    const task=this.handle(link,event,signal,dispatch)
+    if(group)this.groupServing.set(group,{event,task})
+    else this.directServing=task
     try { await task } finally {
-      if (this[lane]===task) {
-        this[lane]=undefined
-        if (!event.groupId) this.pendingPrivate=undefined
+      if(group){
+        if(this.groupServing.get(group)?.task===task)this.groupServing.delete(group)
+      } else if (this.directServing===task) {
+        this.directServing=undefined
+        this.pendingPrivate=undefined
       }
     }
   }
@@ -413,7 +434,7 @@ export class ChannelRuntime {
       if (names.has(name.toLowerCase())) duplicates.add(name.toLowerCase())
       names.add(name.toLowerCase())
     }
-    return result.filter(p=>!used.includes(p.runtime.config.accountId) && !p.runtime.groupServing &&
+    return result.filter(p=>!used.includes(p.runtime.config.accountId) && !p.runtime.groupServing.has(group) &&
       !duplicates.has(p.name.toLowerCase())).slice(0,24)
   }
 
@@ -437,15 +458,30 @@ export class ChannelRuntime {
     try {
       if(!this.options.native || !event.receivedAt || event.senderId===c.accountId)throw Error()
       const batch=await receiveMedia(event,active,guard)
+      const favorite=batch.inbound?.some(f=>f.kind==='image') && this.offerCollection(accepted,active)
+      if(favorite)batch.collection=favorite.collection
       const turn=await this.options.native({...batch,partner:c.partner,channel:c.channel,digest,text:event.text,signal:active,
         guard,status,voice:this.outbox.voice(accepted,this.options.tts),...(qqStyle && {qqStyle})})
       if (turn.completion) turn.guard()
       const target=turn.completion && link.reserveCompletion?.(event)
       sending=true
       const route={link,event,signal:active,guard:turn.guard,segmented:profile.identity.segmentedReplies}
-      if (!turn.alreadyDelivered) await this.outbox.send(route,turn)
-      if (turn.completion && target)
-        this.outbox.finishLater({...route,event:target},turn.completion,status)
+      // The OneBot result has its own one-use permit. A lost receipt for
+      // the initial text must not discard a finished task or retry the text.
+      let acknowledged=false
+      try {
+        if (!turn.alreadyDelivered) await this.outbox.send(route,turn)
+        acknowledged=true
+        if(favorite)void favorite.submit()
+      } finally {
+        if (target && turn.completion && (acknowledged || c.channel==='qq')) {
+          const resultStatus=c.channel!=='qq'?status:(message:string)=>{
+            if (active.aborted || directEpoch!==this.directEpoch || this.transport!==link) return
+            this.state.directResult=new Date().toLocaleTimeString('zh-CN',{hour12:false})+' · '+message
+          }
+          this.outbox.finishLater({...route,event:target},turn.completion,resultStatus)
+        }
+      }
       status(turn.completion && !target?'后台结果请在 DSH 主会话中查看':'主会话回复已送达')
     } catch (error) {
       if (!active.aborted)status(error instanceof ChannelDeliveryError?error.message:
@@ -477,6 +513,8 @@ export class ChannelRuntime {
       paused:()=>{this.history.length=0;state.message='角色设定已暂停，不回复消息'},
     })
     if (!accepted) return
+    if(event.groupId && accepted.attention && !handoff)
+      accepted.attention=this.attention.atDispatch(event.groupId,accepted.attention)
     const {owner,delivery,audience,member,profile,safe,attention,spontaneous,follow,digest}=accepted
     const segmented=profile.identity.segmentedReplies
     const style=presentation(c,event,!!handoff)
@@ -508,11 +546,21 @@ export class ChannelRuntime {
       ? roster.privateHistory(c,owner,delivery) : undefined
     const mirror=privateChat && c.channel==='qq' && c.mirrorDirect && this.options.directFeed &&
       (event.receivedAt??0)>=mirrorAt ? this.roster.linkedSession(c.partner) : undefined
+    let shared:ReplyInput['notes']|undefined
+    const stillShared=()=>{
+      if(!shared?.length)return true
+      const allowed=roster.accountNotes(c.partner,owner,delivery)
+      return shared.every(note=>allowed.includes(note))
+    }
     const guard=()=>{
       signal.throwIfAborted()
       handoff?.guard()
       const latest=roster.channelProfile(c.partner)
-      if ((attention && !handoff && !attention.valid()) || this.transport!==link || latest.version!==profile.version || latest.mind!==profile.mind ||
+      // Other groups and private conversations can advance mood while a
+      // reply runs. Only disclosure grants used by this turn can revoke it.
+      if ((attention && !handoff && !attention.valid()) || this.transport!==link || latest.version!==profile.version ||
+          latest.policyEpoch!==profile.policyEpoch || latest.identity.enabled===false ||
+          (latest.mind!==profile.mind && (audience==='direct' || !stillShared())) ||
           (audience==='direct' ? this.directEpoch!==directEpoch || (continuity && !continuity.valid()) :
             this.groupEpoch!==groupEpoch)) throw Error()
     }
@@ -537,6 +585,13 @@ export class ChannelRuntime {
     let sending=false,delivered=false,changed=false,retried=false
     try {
       if(event.archivedGroup)guard()
+      if(origin && this.options.nativeGroup){
+        // A rejected group event must not fall back to a hidden default-model call.
+        if(!publicGroupPrompt(event.text,!member && !handoff,safe) || !safe(profile.entry.name,'fact')){
+          state.message='群消息不适合写入会话，已跳过'
+          return
+        }
+      }
       const used=[...handoff?.used??[],c.accountId]
       const peers=event.groupId && !event.ordinary && !member && !spontaneous && !event.mentions && !event.named && !follow && safe(event.text,'fact') && safe(profile.entry.name) ?
         this.peers(event.groupId,used) : []
@@ -546,36 +601,26 @@ export class ChannelRuntime {
         history:privateChat?(c.shareDirect?continuity?.history??[]:this.history.slice()):[],
         journal:privateChat?journal:undefined,
       })
+      if(audience==='group')shared=input.notes
       guard()
       let reply:string
       let nativeTurn:Awaited<ReturnType<NativeGroup>>|undefined
       let background=false
-      // A skill gesture is a valid request from the bound owner. Keep it
-      // out of memory, and still check its full argument text for privacy.
-      const publicInput=!member && !handoff ? event.text.replace(/^\/([a-z0-9-]+)(?=\s|$)/u,'技能 $1') : event.text
-      const publicTurn=!origin || (safe(publicInput,'fact') && safe(profile.entry.name,'fact'))
-      const native=origin && this.options.nativeGroup && publicTurn
-      const batch=handoff || !publicTurn?{}:await receiveMedia(event,signal,guard)
+      const native=origin && this.options.nativeGroup
+      const media=event.media ?? attention?.reference
+      const batch=handoff || !media?{}:await receiveMedia({media},signal,guard)
+      const favorite=batch.inbound?.some(f=>f.kind==='image') && this.offerCollection(accepted,signal)
+      if(favorite)batch.collection=favorite.collection
       const optional=mayListen(input)
-      if (batch.inbound && (!native || (member && optional))) {
-        // This model has no DSH session of its own. A positive ambient
-        // answer reuses the downloaded bytes and never runs a second model.
+      if (batch.inbound && !native) {
         const {projection}=await stageMedia(this.ctx,batch,signal,guard)
         Object.assign(input,projection)
-        if(!native)batch.inbound.length=0
       }
-      if (native && origin && this.options.nativeGroup) {
-        // Local attention already filtered the owner's message. A topical
-        // match and an anchored reply both enter the same DSH session.
-        let prepared:string|undefined
-        if (member && optional) {
-          prepared=await this.services.channelReply(this.ctx,input,signal)
-          guard()
-          if (!prepared) {state.message='已判断本轮适合旁听';return}
-        }
+      if (native && origin) {
+        // Admission precedes generation, even for a guest who may stay silent.
         const group=origin.groupId
-        nativeTurn=await this.options.nativeGroup({...batch,input,digest,signal,status,origin,...(prepared&&{prepared}),
-          ...(!handoff && !prepared && {voice:this.outbox.voice(accepted,this.options.tts)}),
+        nativeTurn=await native({...batch,input,digest,signal,status,origin,
+          ...(!member && !handoff && {voice:this.outbox.voice(accepted,this.options.tts)}),
           guard:()=>{
             if (!background) {
               guard()
@@ -611,6 +656,7 @@ export class ChannelRuntime {
       } else reply=await this.services.channelReply(this.ctx,input,signal)
       guard()
       if(optional && !reply) {
+        if(favorite)void favorite.submit()
         state.message='已判断本轮适合旁听'
         return
       }
@@ -622,7 +668,7 @@ export class ChannelRuntime {
         if (!recipient) return false
         const {runtime}=recipient
         const current=roster.channelProfile(runtime.config.partner)
-        return !runtime.groupServing && runtime.participates(c.senderId,event.groupId!)===recipient.link &&
+        return !runtime.groupServing.has(event.groupId!) && runtime.participates(c.senderId,event.groupId!)===recipient.link &&
           current.version===recipient.version && current.mind===recipient.mind
       }
       const next=recipient && checkRecipient() ? recipient : undefined
@@ -640,6 +686,7 @@ export class ChannelRuntime {
       }},{reply:text},{next:next?.link,sticker})
       signal.throwIfAborted()
       delivered=true
+      if(favorite)void favorite.submit()
       if (completion && target && nativeTurn) {
         background=true
         this.outbox.finishLater({link,event:target,signal,guard:nativeTurn.guard,segmented},completion,status,

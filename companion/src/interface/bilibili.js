@@ -64,7 +64,7 @@ function bilibiliSettings({show,body,run,note,back}) {
 
     const enabled=directorySwitch('启用 B 站','主会话、直连私聊和本人参与的 QQ 群会话按下方授权使用 B 站。',data.enabled);
     const privateActions=directorySwitch('允许登录后操作','需要单独扫码。评论、发布与投稿会使用当前账号。',data.privateActions);
-    const autonomous=directorySwitch('允许自主活动','沿用主动活动间隔浏览热门。已授权的点赞、评论也可能自动发出。',data.autonomousActions);
+    const autonomous=directorySwitch('允许自主活动','闲时可浏览热门，并按授权点赞、评论。视频搜索在「主动活动」单独开启。',data.autonomousActions);
     const policy=stack('service-policy',enabled.label,privateActions.label,autonomous.label);
     const summary=make('span','service-meter');
     const choices=stack('service-categories');
@@ -76,8 +76,8 @@ function bilibiliSettings({show,body,run,note,back}) {
         const total=group.querySelectorAll('input').length;
         group.querySelector('small').textContent=group.querySelectorAll(':checked').length+' / '+total;
       }
-      advice.textContent=autonomous.input.checked && !checks.some(n=>n.value==='hot'&&n.checked)?
-        '自主活动需要在「浏览与发现」中选中热门视频。':privateActions.input.checked&&!linked?
+      advice.textContent=autonomous.input.checked && !checks.some(n=>['hot','search'].includes(n.value)&&n.checked)?
+        '请授权热门或搜索。只有逛热门时才可自动互动。':privateActions.input.checked&&!linked?
         '尚未登录。需要账号的能力将在扫码登录后生效。':'';
     }
     for(const category of data.categories) {

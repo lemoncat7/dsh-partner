@@ -24,7 +24,7 @@ const ack=job=>({reply:'转到后台了。',completion:job.promise})
 
 // Use a real roster and channel supervisor. Only the transport and the DSH
 // turns are simulated, with a new workspace and inbox for each case.
-async function fixture(t,{channel='wechat',messages=[first],answers,fail,onSend,audio,host={},channelReply}){
+async function fixture(t,{channel='wechat',messages=[first],answers,fail,onSend,audio,host={},channelReply,nextBatch}){
   const root=await mkdtemp(join(tmpdir(),'companions-runtime-'))
   const image=join(root,'generated','春雨 (1).png'),note=join(root,partner,'笔记.txt')
   await mkdir(join(root,'generated'))
@@ -44,7 +44,11 @@ async function fixture(t,{channel='wechat',messages=[first],answers,fail,onSend,
   const transport={
     async validate(){return config.accountId},
     async poll(_,signal){
-      if(polled){await once(signal,'abort');throw Error('closed')}
+      if(polled){
+        if(!nextBatch){await once(signal,'abort');throw Error('closed')}
+        messages=await nextBatch
+        nextBatch=undefined
+      }
       polled=true
       return {cursor:'seen',messages:messages.map(event=>Object.freeze({receivedAt:Date.now(),senderId:owner,...event}))}
     },
@@ -126,7 +130,6 @@ test('only admitted group turns consume the download, including owner ambient an
   assert.deepEqual(reads,['one','two'])
   assert.deepEqual(calls.map(c=>c.input.group.trigger),['ambient','continuation'])
   for(const call of calls){
-    assert.equal(call.prepared,undefined)
     assert.equal(call.inbound[0].name,'a.zip')
     assert.equal(JSON.stringify(call.input).includes('a.zip'),false)
   }
@@ -146,11 +149,12 @@ test('a member volunteering candidate gets its image once, with no owner context
     answers:()=>[{reply:'我喜欢蓝色。'}]})
   await idle(1)
   assert.equal(reads,1)
-  assert.equal(asked.length,1)
-  assert.equal(asked[0].attachments[0].attachment.attachmentId,'image-ref')
-  assert.deepEqual(asked[0].notes,[])
-  assert.deepEqual(asked[0].history,[])
-  assert.equal(calls[0].prepared,'我喜欢蓝色。')
+  assert.deepEqual(asked,[])
+  assert.equal(calls.length,1)
+  assert.deepEqual(calls[0].input.notes,[])
+  assert.deepEqual(calls[0].input.history,[])
+  assert.equal(calls[0].input.attachments,undefined)
+  assert.equal(calls[0].inbound.length,1)
   assert.equal(calls[0].origin.member,true)
   assert.equal(calls[0].voice,undefined)
   assert.deepEqual(calls[0].inbound[0].data,png)
@@ -174,7 +178,6 @@ test('an admitted ambient owner turn uses the original prompt and native voice w
   const {idle,calls,attempts}=await fixture(t,{channel:'qq',messages:[{...first,groupId,text,attention}],audio:'早安。'})
   await idle(1)
   assert.equal(calls.length,1)
-  assert.equal(calls[0].prepared,undefined)
   assert.equal(calls[0].input.prompt,text)
   assert.ok(calls[0].voice)
   assert.equal(attempts[0].audio.data.toString(),'早安。')
@@ -290,12 +293,68 @@ for(const reason of ['archived','revoked','rebound','stopped','failed','ack fail
   })
 }
 
-test('QQ DMs do not receive WeChat attachments or local links',async t=>{
-  const {idle,attempts}=await fixture(t,{channel:'qq',answers:({image})=>[{reply:'![照片](<'+image+'>)',files:[image]}]})
+test('QQ sends the verified native image without its local path, leaving other outputs in DSH',async t=>{
+  const {idle,attempts}=await fixture(t,{channel:'qq',messages:[first,second],answers:({image,note})=>[
+    {reply:'![照片](<'+image+'>)',files:[image]},
+    {reply:'一起看。[笔记](<'+note+'>)',files:[image,note]},
+  ]})
+  await idle(2)
+  assert.equal(attempts[0].text,'')
+  assert.match(attempts[1].text,/DSH/)
+  for(const attempt of attempts){
+    assert.deepEqual(attempt.data,[png])
+    assert.doesNotMatch(attempt.text,/generated|春雨|笔记|\.txt/)
+  }
+})
+
+test('QQ only sends a background image to the reserved DM after the foreground has replied',async t=>{
+  const job=task()
+  const {idle,attempts,reserved,image}=await fixture(t,{channel:'qq',messages:[first,second],
+    answers:()=>[ack(job),{reply:'还在呢。'}]})
+  await idle(2)
+  job.resolve({reply:'给你看。',files:[image]})
+  await idle(3)
+  assert.equal(attempts[0].files.length,0)
+  assert.equal(attempts[1].files.length,0)
+  assert.equal(attempts[2].event,reserved[0])
+  assert.deepEqual(attempts[2].data,[png])
+})
+
+test('a pending QQ photo receipt does not block later chat or lose its own failure status',async t=>{
+  const job=task(),started=task(),resume=task(),incoming=task()
+  t.after(()=>{resume.resolve();incoming.resolve([])})
+  const {idle,attempts,runtime,image,config}=await fixture(t,{channel:'qq',nextBatch:incoming.promise,
+    answers:()=>[ack(job),{reply:'还在呢。'}],onSend:async text=>{
+      if (text!=='画好啦。') return
+      started.resolve()
+      await resume.promise
+      throw new ChannelDeliveryError('文字已送达，附件未确认，未自动重发。',1)
+    }})
   await idle(1)
-  assert.deepEqual(attempts[0].files,[])
-  assert.match(attempts[0].text,/DSH/)
-  assert.doesNotMatch(attempts[0].text,/generated|春雨/)
+  job.resolve({reply:'画好啦。',files:[image]})
+  await started.promise
+  incoming.resolve([second])
+  await idle(3)
+  assert.deepEqual(attempts.map(a=>a.text),['转到后台了。','画好啦。','还在呢。'])
+  assert.match(runtime.state.directMessage,/主会话回复已送达/)
+  resume.resolve()
+  await t.waitFor(()=>assert.match(runtime.state.directResult,/附件未确认/))
+  assert.match(runtime.state.directMessage,/主会话回复已送达/)
+  runtime.updateSharing({...config,nativeDirect:false})
+  assert.equal(runtime.state.directResult,undefined)
+})
+
+test('QQ still uses the original reserved permit once if the acknowledgement receipt is lost',async t=>{
+  const job=task()
+  const {idle,attempts,runtime,image,reserved}=await fixture(t,{channel:'qq',answers:()=>[ack(job)],
+    onSend:text=>{if(text==='转到后台了。') throw Error('receipt lost')}})
+  await idle(1)
+  job.resolve({reply:'画好啦。',files:[image]})
+  await t.waitFor(()=>assert.match(runtime.state.directResult,/后台任务结果已送达/))
+  assert.equal(attempts.length,2)
+  assert.equal(attempts[1].event,reserved[0])
+  assert.deepEqual(attempts[1].data,[png])
+  assert.match(runtime.state.directMessage,/未确认/)
 })
 
 test('QQ group result uses the original sender and group even after the next message updates memory',async t=>{

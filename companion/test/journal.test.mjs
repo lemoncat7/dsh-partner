@@ -49,13 +49,13 @@ async function fixture(t) {
     store.change('save',{entry:{id,name:'小舟',group:'child'},creating:true,seed:{score:0,policy:'automatic',notes:[]}},'')
     assert.equal(store.automaticMemory(id),true)
   }
-  async function restart(){
+  async function restart({schedule=true}={}){
     journal?.close()
     engine?.close()
     engine=await api.AnimaRuntime.load(root,store.database)
     assert.equal(engine.enabled,true)
     journal=new api.DailyJournal(ctx,store,engine,()=>state.now)
-    journal.start()
+    if (schedule) journal.start()
     return journal
   }
   const policy=policy=>store.change('mind',{id,op:'policy',version:store.mindVersion(id),policy},'')
@@ -70,6 +70,65 @@ test('midnight and the single daily digest timer are tied to Beijing time',async
   assert.equal(nextDigest(tick-1),tick)
   assert.equal(nextDigest(tick),time(16,'00:10:00'))
   assert.equal(nextDigest(tick+1),time(16,'00:10:00'))
+})
+
+test('private idle context checks live consent, current mood and a narrow prompt projection',async t=>{
+  const {DailyJournal,ctx,requests}=await fixture(t)
+  let enabled=true,version=1,expression={manual:false}
+  const now=time(15),pending=Promise.withResolvers()
+  const store={automaticMemory:()=>enabled,mindVersion:()=>version,groupExpression:()=>expression}
+  const recent=[
+    {...entry('a',14,'秘密私聊'),source:'direct'},
+    {...entry('b',14,'群聊'),source:'group'},
+    {...entry('c',14,'约好看海'),source:'main',channel:'qq'},
+  ]
+  const data={recent,state:'steady',guidance:'SDK mood',lastPrivateAt:time(14)}
+  const calls=[]
+  const engine={enabled:true,async journal(partner,query){
+    calls.push({partner,query})
+    return pending.promise
+  }}
+  const journal=new DailyJournal(ctx,store,engine,()=>now)
+  const loading=journal.idleContext(id)
+  version++
+  pending.resolve(data)
+  assert.deepEqual(await loading,{recent:[]})
+  assert.deepEqual(calls,[{partner:id,query:{op:'idle-context',now}}])
+  const projected={recent:[{at:time(14),source:'main',prompt:'约好看海'}],lastPrivateAt:time(14)}
+  assert.deepEqual(await journal.idleContext(id),{...projected,state:'steady',guidance:'SDK mood'})
+  expression={manual:true}
+  assert.deepEqual(await journal.idleContext(id),projected)
+  expression=undefined
+  assert.deepEqual(await journal.idleContext(id),projected)
+  recent[2].prompt='不要记录这句话'
+  data.lastPrivateAt=now+1
+  assert.deepEqual(await journal.idleContext(id),{recent:[]})
+  enabled=false
+  assert.deepEqual(await journal.idleContext(id),{recent:[]})
+  assert.equal(calls.length,5)
+  assert.deepEqual(requests,[])
+})
+
+test('idle memory survives group traffic without replaying raw channel messages or deleted days',{skip},async t=>{
+  const {restart,requests,policy,state}=await fixture(t)
+  // An unrelated startup digest of yesterday's entry can fire on a slow worker.
+  const j=await restart({schedule:false})
+  assert.deepEqual(await j.idleContext(id),{recent:[]})
+  await j.record(id,{...entry('a',14,'周六一起去海边吧'),source:'main',channel:'qq'},()=>true)
+  await j.record(id,entry('b',15,'其他私聊'),()=>true)
+  for (let i=1;i<=8;i++)
+    await j.record(id,{...entry(String(i),15,'群友聊天'),at:state.now+i,source:'group',reply:''},()=>true)
+  state.now+=10
+  assert.ok((await j.recall(id)).recent.every(e=>e.source==='group'))
+  assert.deepEqual(await j.idleContext(id),{
+    recent:[{at:time(14),source:'main',prompt:'周六一起去海边吧'}],lastPrivateAt:time(15),
+  })
+  const [,day]=(await j.view(id)).days
+  await j.manage(id,{...day,op:'delete'},'')
+  assert.deepEqual(await j.idleContext(id),{recent:[],lastPrivateAt:time(15)})
+  policy('paused')
+  assert.deepEqual(await j.idleContext(id),{recent:[]})
+  assert.deepEqual(requests,[])
 })
 
 test('an explicit catch-up joins the startup scan through its final save',async t=>{

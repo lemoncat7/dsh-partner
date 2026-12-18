@@ -143,14 +143,33 @@ async function fixture(t, withTools = false, runtime) {
     const exec = { agent: agent(key), signal: new AbortController().signal }
     const admitted = pipeline ? pipeline.ToolStep.capture(ctx.tools, exec.agent) : await ctx.tools.resolve(exec)
     try {
-      const tool = pipeline ? ctx.tools.get('companions_reflect', exec.agent)
-        : ctx.tools.executable('companions_reflect', exec.agent, admitted)
-      if (pipeline) assert.equal(admitted.declarations.find(d => d.name === 'companions_reflect'), tool)
+      const lookup = name => pipeline ? ctx.tools.get(name, exec.agent)
+        : ctx.tools.executable(name, exec.agent, admitted)
+      const tool = lookup('companions')
+      assert.equal(lookup('companions_reflect'), undefined)
+      if (pipeline) assert.equal(admitted.declarations.find(d => d.name === 'companions'), tool)
       if (checkPrompt) checkPrompt(await assemble(key, admitted))
-      if (check) {
-        assert.ok(tool)
-        await check(data => tool.execute(data, exec))
-      } else assert.equal(tool, undefined)
+      if (!tool) {
+        assert.equal(check, undefined)
+        return
+      }
+      const invoke = args => tool.execute(args, { ...exec, arguments: args })
+      const describe = { action: 'describe', tool: 'reflect' }
+      const run = data => invoke({ action: 'call', tool: 'reflect', arguments: data })
+      if (!check) {
+        // The work operations can declare the entry, but this fixture has
+        // no signed model step to grant them execution privileges.
+        await assert.rejects(invoke({ action: 'list' }), /没有这项授权/)
+        await assert.rejects(invoke(describe), /没有这项授权/)
+        await assert.rejects(run({ quote: '天气不错', mood: 'curious' }), /只能用于当前伙伴的主会话/)
+        return
+      }
+      const { operations } = await invoke({ action: 'list' })
+      assert.ok(operations.some(op => op.name === 'reflect'))
+      const spec = await invoke(describe)
+      assert.equal(spec.name, 'reflect')
+      assert.ok(spec.parameters.required.includes('quote'))
+      await check(run, invoke)
     } finally {
       if (!pipeline) admitted.dispose()
     }
@@ -718,8 +737,8 @@ test('the real DSH tools registry scopes reflection to one active turn and verif
   }
   const staged = () => step(session, async run => {
     await assert.rejects(run({ ...hint, quote: '家门口有一片森林' }))
-    await run(hint)
-    await run({ ...hint, mood: 'hurt', quote: '每年春天都会抽芽' })
+    assert.deepEqual(await run(hint), { text: '已暂存，本轮完成后处理。记忆提议须用户确认后才能引用。' })
+    assert.deepEqual(await run({ ...hint, mood: 'hurt', quote: '每年春天都会抽芽' }), { text: '本轮已有记录。' })
     assert.equal(dataVersion(), before)
   })
   await claim(session, input)({ aborted: true, afterInput: staged })
@@ -734,6 +753,30 @@ test('the real DSH tools registry scopes reflection to one active turn and verif
   const paused = await change(muted, { op: 'policy', policy: 'paused' })
   await claim(session, input)({ afterInput: () => step(session) })
   assert.deepEqual(await details(), paused)
+})
+
+test('a previously captured entry cannot reflect for another principal or after the owner turn', async t => {
+  const { step, create, claim, details } = await fixture(t, true)
+  const session = await create()
+  const quote = '我家有两只花猫'
+  let captured
+  await claim(session, quote)({ aborted: true, afterInput: () => step(session, async (run, invoke) => {
+    captured = invoke
+    await assert.rejects(invoke({ action: 'list', tool: 'reflect' }))
+    await assert.rejects(invoke({ action: 'describe', tool: 'reflect', arguments: {} }))
+    await run({ quote, kind: 'fact' })
+  }) })
+  const before = await details()
+  const denied = async () => {
+    await assert.rejects(captured({ action: 'list' }), /没有这项授权/)
+    await assert.rejects(captured({ action: 'describe', tool: 'reflect' }), /没有这项授权/)
+    await assert.rejects(captured({ action: 'call', tool: 'reflect', arguments: { quote, kind: 'fact' } }),
+      /只能用于当前伙伴的主会话/)
+  }
+  await denied()
+  const guest = { kind: 'share-viewer', shareId: 'shared', actor: { providerId: 'qa', tenantId: 't', subjectId: 'v' } }
+  await claim(session, quote, { kind: 'user', principal: guest })({ afterInput: denied })
+  assert.deepEqual(await details(), before)
 })
 
 test('a shared session never gives another principal private context or learns from their messages', async t => {
@@ -1202,14 +1245,14 @@ test('habit limits, conversion to and from a regular note, and a paused care ite
   const session=await create()
   let m=await details()
   await change(m,{op:'add',kind:'style',text:'长'.repeat(121)},400)
-  for(let i=0;i<8;i++) m=await change(m,{op:'add',kind:'style',text:'表达偏好'+i})
-  await change(m,{op:'add',kind:'style',text:'第九个要求'},409)
+  for(let i=0;i<16;i++) m=await change(m,{op:'add',kind:'style',text:'表达偏好'+i})
+  await change(m,{op:'add',kind:'style',text:'第十七个要求'},409)
   const rule=m.notes[0]
   const edit={op:'edit',noteId:rule.id,text:rule.text}
   m=await change(m,{...edit,kind:'boundary'})
-  assert.equal(m.summary.habits,7)
+  assert.equal(m.summary.habits,15)
   m=await change(m,{...edit,kind:'style'})
-  assert.equal(m.summary.habits,8)
+  assert.equal(m.summary.habits,16)
   m=await change(m,{op:'add',kind:'event',text:'明天要去参加合唱排练'})
   const noteId=m.notes.find(n=>n.kind==='event').id
   m=await change(m,{op:'care',noteId,days:0})
@@ -1223,7 +1266,7 @@ test('habit limits, conversion to and from a regular note, and a paused care ite
   assert.equal((await details()).summary.version,m.summary.version)
   const prompt=await query(session)
   assert.match(prompt,/已到期的惦记/)
-  for(let i=0;i<8;i++) assert.ok(prompt.includes('表达偏好'+i))
+  for(let i=0;i<16;i++) assert.ok(prompt.includes('表达偏好'+i))
   assert.equal(dataVersion(),before)
   m=await change(m,{op:'policy',policy:'paused'})
   assert.doesNotMatch(await query(session),/合唱排练|惦记|表达偏好/)
@@ -1331,4 +1374,32 @@ test('automatic mode excludes one-off guidance and unreviewed habits from SDK ev
   assert.doesNotMatch(before,/以后回复短一点|"response_style"|日常聊天时简短一些/)
   await change(m,{op:'remove',noteId:m.notes[0].id})
   assert.doesNotMatch(await query(session,'篇幅'),/以后回复短一点|"response_style"|日常聊天时简短一些/)
+})
+
+test('private Brain reply instructions are reversible and conditional examples are distinct from history', {
+  skip: !process.env.DSH_ANIMA_TEST_ROOT && 'Set DSH_ANIMA_TEST_ROOT to an installed runtime',
+},async t=>{
+  const {call,create,details,change,query,mount}=await fixture(t,true,process.env.DSH_ANIMA_TEST_ROOT)
+  const session=await create()
+  const chatStyle='优先说自己最在意的那半句'
+  await call('save',{entry,version:1,identity:{chatStyle}})
+  const first=await change(await details(),{op:'add',kind:'style',styleKind:'example',styleWhen:'收到点心',text:'给我留一颗呀'})
+  const prompt=await query(session,'来看看')
+  assert.equal(prompt.split(chatStyle).length,2)
+  assert.equal(prompt.split('给我留一颗呀').length,2)
+  assert.match(prompt,/"kind":"example","when":"收到点心","text":"给我留一颗呀"/)
+  await call('save',{entry,version:2,identity:{chatStyleEnabled:false}})
+  const off=await query(session)
+  assert.ok(!off.includes(chatStyle))
+  assert.ok(off.includes('给我留一颗呀'))
+  assert.equal((await call('state')).preferences[id].identity.chatStyle,chatStyle)
+  await call('save',{entry,version:3,identity:{chatStyleEnabled:true}})
+  await change(await details(),{op:'remove',noteId:first.notes[0].id})
+  await mount()
+  const again=await query(session)
+  assert.equal(again.split(chatStyle).length,2)
+  assert.ok(!again.includes('给我留一颗呀'))
+  await change(await details(),{op:'policy',policy:'paused'})
+  assert.equal((await query(session)).split(chatStyle).length,2)
+  assert.equal(await query('ordinary'),'host')
 })

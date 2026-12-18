@@ -152,10 +152,11 @@ export function CompanionsPanel({
           }
           if (m.action==='trial') {
             if (trial && !trial.signal.aborted) throw Error('已有正在进行的试聊。')
-            const {name,group,bio,role,prompt,audience,identity}=m
+            const {name,group,bio,role,prompt,audience,identity,habitsFor}=m
             const controller=trial=new AbortController()
             try {
-              return await writeState('trial',{name,group,bio,role,prompt,audience,identity},
+              return await writeState('trial',{name,group,bio,role,prompt,audience,identity,
+                ...(audience==='direct' && isPartnerId(habitsFor) && {habitsFor})},
                 AbortSignal.any([signal,controller.signal]))
             } finally { if (trial===controller) trial=undefined }
           }
@@ -196,7 +197,7 @@ export function CompanionsPanel({
             const {id,op,version,channel,baseUrl,token,targetId,senderId,allowDirect,mirrorDirect,mentionSender,groupReplies,
               groups,relayGroups,followGroups,respondGroups,attentionGroups,communityGroups,shareDirect,loginId}=m
             const qq=channel==='qq' && ['save','test','policy'].includes(op)?{
-              allGroups:m.allGroups,facesEnabled:m.facesEnabled,groupStickersEnabled:m.groupStickersEnabled,replyVoiceEnabled:m.replyVoiceEnabled,
+              allGroups:m.allGroups,facesEnabled:m.facesEnabled,groupStickersEnabled:m.groupStickersEnabled,collectStickers:m.collectStickers,replyVoiceEnabled:m.replyVoiceEnabled,
               replyVoiceGroupId:m.replyVoiceGroupId,voiceCharacter:m.voiceCharacter,
               autonomousActions:m.autonomousActions,enabledActions:m.enabledActions,qzoneVisibility:m.qzoneVisibility,
             }:{}
@@ -228,7 +229,7 @@ export function CompanionsPanel({
           }
           if (m.action === 'change-mind' && typeof m.id === 'string') {
             const {id, op, version, text, kind, noteId, mood, enabled, policy, replace, lifetime: noteLifetime, sleep, wake, zone, days, letter} = m
-            return writeState('mind', {id, op, version, text, kind, noteId, mood, enabled, policy, replace, lifetime: noteLifetime, sleep, wake, zone, days, letter, brief:m.brief===true,
+            return writeState('mind', {id, op, version, text, kind, styleKind:m.styleKind, styleWhen:m.styleWhen, noteId, mood, enabled, policy, replace, lifetime: noteLifetime, sleep, wake, zone, days, letter, brief:m.brief===true,
               action:m.activityAction, activityVersion:m.activityVersion, minutes:m.minutes, watchId:m.watchId, subject:m.subject, modes:m.modes, qqGrant:m.qqGrant, toSession:m.toSession,
               mode:m.mode, targets:m.targets, interval:m.interval, auto:m.auto, notify:m.notify, pinned:m.pinned}, signal)
           }

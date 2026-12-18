@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentDefaultModelConfig } from '@deepseek-ai/dsh-agent-default-model'
-import type { AnimaRuntime } from './anima-runtime.js'
+import type { AnimaRuntime, PublicState } from './anima-runtime.js'
 import type { Roster } from './roster.js'
 import type { JournalPage, JournalTurn } from './shared-state.js'
 import { canStoreExchange } from './memory.js'
@@ -12,11 +12,18 @@ type Entry = Omit<JournalTurn,'seq'|'noteIds'> & {key?:string}
 type Summary = {date:string;text:string}
 type Day = Summary & {status:'pending'|'ready'|'failed'|'running';version:number;count:number}
 type Backend = Pick<AnimaRuntime,'enabled'|'journal'>
-type RosterView = Pick<Roster,'automaticMemory'|'journalIds'|'journalChanged'|'listeners'|'mind'>
+type RosterView = Pick<Roster,'automaticMemory'|'journalIds'|'journalChanged'|'listeners'|'mind'|'mindVersion'|'groupExpression'>
+export type IdleContext = {
+  recent:{at:number;source:'main';prompt:string}[]
+  lastPrivateAt?:number
+  state?:PublicState
+  guidance?:string
+}
 export interface AccountJournal {
   readonly available?:boolean
   record(id:string,data:Entry & {key:string},valid:()=>boolean):Promise<void>
   recall(id:string):Promise<{recent:Entry[];summaries:Summary[]}>
+  idleContext?(id:string):Promise<IdleContext>
 }
 const dayMs=86_400_000, offset=8*3_600_000, afterMidnight=600_000
 export const localDate=(ms:number)=>new Date(ms+offset).toISOString().slice(0,10)
@@ -137,6 +144,31 @@ export class DailyJournal implements AccountJournal {
       summaries:Array.isArray(data.summaries)?(data.summaries as Summary[]).slice(-2)
         .filter(s=>s && validDate(s.date) && safeSummary(s.text)):[],
     }
+  }
+  // Filter by grant in Brain before applying the small recall budget. Do not
+  // fall back to an unfiltered journal page or replay the assistant's words.
+  async idleContext(id:string):Promise<IdleContext> {
+    const snapshot:IdleContext={recent:[]}
+    if (!this.enabled(id)) return snapshot
+    const now=this.now(), version=this.store.mindVersion(id)
+    const data=await this.engine!.journal(id,{op:'idle-context',now})
+    if (!this.enabled(id) || this.store.mindVersion(id)!==version) return snapshot
+    const valid=(at:unknown):at is number=>typeof at==='number' && Number.isSafeInteger(at) && at>0 && at<=now
+    if (valid(data.lastPrivateAt)) snapshot.lastPrivateAt=data.lastPrivateAt
+    if (Array.isArray(data.recent)) for (const row of data.recent.slice(-3)) {
+      if (row?.source==='main' && valid(row.at) && now-row.at<7*dayMs && safeText(row.prompt) && row.prompt.length<=240)
+        snapshot.recent.push({at:row.at,source:'main',prompt:row.prompt})
+    }
+    // The live switch and a manually selected mood take precedence over the
+    // SDK character spec, which is refreshed only when a user turn begins.
+    const expression=this.store.groupExpression(id)
+    if (expression && !expression.manual) {
+      const {state,guidance}=data
+      if (state==='steady' || state==='energized' || state==='subdued' || state==='tense') snapshot.state=state
+      if (typeof guidance==='string' && guidance.trim() && guidance.length<=640 &&
+          !/[\p{Cc}\p{Bidi_Control}]/u.test(guidance)) snapshot.guidance=guidance
+    }
+    return snapshot
   }
   private async days(id:string,before?:string,pending=false) {
     const data=await this.engine!.journal(id,{op:'days',before,pending})

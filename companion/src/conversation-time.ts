@@ -49,7 +49,7 @@ export function lastMainExchange(context:unknown,now:number) {
 // the in-memory tail once per turn, retain no text, and only use the IDs of
 // messages that independently passed the request's speaker/channel checks.
 type LiveSession=Session & { readEvents?(start:number,end:number):Promise<readonly SessionEvent[]> }
-export async function replyTimes(session:LiveSession) {
+export async function messageTimes(session:LiveSession) {
   const times=new Map<string,number>()
   const end=session.seq
   if (!session.readEvents || !Number.isSafeInteger(end) || end<=0) return times
@@ -57,9 +57,10 @@ export async function replyTimes(session:LiveSession) {
   if (start>=end) return times
   const events=await session.readEvents(start,end)
   for (const e of events) {
-    if (e.type!=='assistant/message' || e.seq<start || e.seq>=end || e.surfaceOp!=='append' ||
-        e.data.interrupted || e.data.message.source?.kind!=='model') continue
-    const id=e.data.message.id
+    if (e.seq<start || e.seq>=end || e.surfaceOp!=='append') continue
+    const id=e.type==='assistant/message' && !e.data.interrupted && e.data.message.source?.kind==='model'
+      ? e.data.message.id : e.type==='user/message' && e.data.source?.kind==='user' &&
+        (!('principal' in e.data.source) || e.data.source.principal?.kind==='owner') ? e.data.id : undefined
     if (id) times.set(id,times.has(id)?NaN:e.time)
   }
   return times
@@ -70,12 +71,12 @@ export function localStamp(zone:string|undefined,at:number) {
   return date+' '+time
 }
 
-// The clock index contains no quoted text. It follows the exact order of
-// the spoken pairs even if Brain de-duplicated their separate records.
-export function historyTimes(zone:string|undefined,turns:readonly {at?:number}[],now:number) {
-  if (!turns.length || !turns.some(t=>valid(t.at,now))) return ''
-  return '前面最近 '+turns.length+' 轮对话的回复时间（从早到晚）'+
-    turns.map(t=>valid(t.at,now)?localStamp(zone,t.at):'时间未知').join('、')+'。'
+// Only old, complete exchanges receive this metadata. Keep the current
+// input verbatim. A journal time is a reply time, never an arrival time.
+export function datedPrompt(text:string,reply:string|undefined,sent?:string) {
+  if (!reply && !sent) return text
+  const stamp=sent ? sent+(reply && sent!==reply?' → 回复 '+reply:'') : '回复于 '+reply
+  return '〔'+stamp+'〕\n'+text
 }
 
 const origins={main:'主会话最近可见的一轮结束于',direct:'这段私聊最近可见的一轮结束于',
@@ -91,7 +92,7 @@ export function conversationTime(zone:string|undefined,scope:keyof typeof origin
     text+=origins[scope]+' '+previous.date+' '+previous.time+'，距今'+elapsed(now-at)+
       (previous.date!==current.date?'，已跨日。':'。')
   } else if (scope!=='task' && scope!=='group') text+='没有可核实的上一轮时间，不猜间隔。'
-  text+='对话时间按角色当地时区显示。历史中的报时和“刚才、今天、明天”都对应当时那一轮。不要例行报时、催促或猜测对方的行踪和心情。'
+  text+='历史时间按角色当地时区标记，只用于理解先后和间隔。不要例行报时、催促或猜测对方的行踪和心情。'
   return {date:current.date,text}
 }
 

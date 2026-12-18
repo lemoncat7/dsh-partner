@@ -17,6 +17,7 @@ import { cleanupStack } from './cleanup.js'
 import { registerActivity } from './activity-runtime.js'
 import { DailyJournal } from './journal.js'
 import { nativeDirect } from './native-direct.js'
+import { styleValue } from './memory.js'
 import { createTrial } from './trial.js'
 import { legacyImport } from './legacy-import.js'
 import { recentConversation } from './recent-conversation.js'
@@ -48,7 +49,10 @@ export function registerRoster(
     store.publicGuidance=()=>engine.publicGuidance()
     store.publicState=id=>engine.publicState(id)
   }
-  const trial=createTrial(ctx,store.publicGuidance)
+  const trial=createTrial(ctx,engine && (instructions=>engine.trialGuidance(instructions)),id=>{
+    activePartner(partnerId(id))
+    return store.brainProfile(id)?.notes.filter(n=>n.style).map(styleValue) ?? []
+  })
   const recent = recentConversation(ctx)
   const pending = new Map<string, Promise<{ session: SessionId }>>()
   const streams = new Set<ServerResponse>()

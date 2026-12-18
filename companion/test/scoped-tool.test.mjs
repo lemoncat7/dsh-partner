@@ -8,29 +8,34 @@ const bundle=await build({
     "export * from './scoped-tool.ts';export * from './tools/names.ts';export * from './cleanup.ts'"},
   bundle:true,platform:'node',format:'esm',write:false,
 })
-const {SessionTools,scopedTool,toolNames,parentTools,cleanupStack}=await import(
+const {SessionTools,scopedTool,toolNames,cleanupStack}=await import(
   'data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'))
 const owner={session:{id:'one'}},other={session:{id:'one'}}
-const call={agent:owner,signal:new AbortController().signal}
+const call={agent:owner,signal:new AbortController().signal,callId:'original-1'}
+const invoke=(tool,args={})=>({action:'call',tool,arguments:args})
 function fixture() {
   const group=new SessionTools()
-  let receipt=true,invocations=0,declarations=0
+  let receipt=true,invocations=0,executed=0
   const read=(agent,phase)=>{
     if (agent!==owner) return
     if (phase==='execute') {
       invocations++
       if (!receipt) return
-    } else declarations++
+    }
     return {name:agent.session.id}
   }
-  const base={title:'测试',description:'测试',parameters:{type:'object',properties:{}},denied:'没有授权'}
-  group.add(scopedTool(read,{...base,name:toolNames.concerns,guidance:'使用关注工具',output:'object',execute:grant=>grant}))
-  group.add(scopedTool(read,{...base,name:toolNames.background,output:'string',execute:grant=>grant.name}))
-  return {group,revoke:()=>{receipt=false},counts:()=>[declarations,invocations]}
+  const base={title:'测试',description:'说明',parameters:{type:'object',properties:{},additionalProperties:false},denied:'没有授权'}
+  group.add(scopedTool(read,{...base,name:toolNames.concerns,guidance:'使用关注工具',execute:(grant,_,exec)=>{
+    assert.equal(exec,call)
+    executed++
+    return grant
+  }}))
+  group.add(scopedTool(read,{...base,name:toolNames.background,execute:grant=>grant.name}))
+  group.add(scopedTool(()=>undefined,{...base,name:toolNames.qq,description:'未授权说明',guidance:'未授权提示',execute:()=>assert.fail()}))
+  return {group,revoke:()=>{receipt=false},counts:()=>[invocations,executed]}
 }
 
-test('one DSH 0.3 source owns declarations and prompt hints, with fresh execution checks and revocable handles',async()=>{
-  const {group,counts,revoke}=fixture()
+function setup(group) {
   let attach,detach,registry,removed=0
   const ctx={inject(keys,start){
     assert.deepEqual(keys,['tools'])
@@ -38,46 +43,81 @@ test('one DSH 0.3 source owns declarations and prompt hints, with fresh executio
     return {dispose(){detach()}}
   }}
   const stop=group.mount(ctx)
+  return {stop,attach:()=>{attach();return registry},detach:()=>detach(),removed:()=>removed}
+}
+
+test('DSH 0.3 registers one stable tool, only scoped discovery, fresh execution checks and revocable handles',async()=>{
+  const {group,counts,revoke}=fixture()
+  const host=setup(group)
   assert.equal(group.guidance(owner),undefined)
-  attach()
+  const registry=host.attach()
   assert.deepEqual(registry.getAll(),[])
   assert.deepEqual(registry.getAll(other),[])
   assert.equal(group.guidance(other),'')
-  assert.equal(registry.get(toolNames.concerns,other),undefined)
-  assert.equal(registry.get('unrelated',owner),undefined)
-  const [tool,bg]=registry.getAll(owner)
-  assert.deepEqual([tool.name,bg.name],['companions_concerns','companions_background'])
-  assert.equal(registry.get(tool.name,owner),tool)
-  assert.equal(group.guidance(owner),'使用关注工具')
-  assert.deepEqual(counts(),[4,0])
-  await assert.rejects(tool.execute({},{...call,agent:other}),/没有授权/)
-  await assert.rejects(tool.execute({},{...call,signal:AbortSignal.abort()}),{name:'AbortError'})
-  assert.deepEqual(counts(),[4,0])
-  assert.deepEqual(await tool.execute({},call),{name:'one'})
-  assert.equal((await bg.execute({},call)),'one')
-  assert.deepEqual(counts(),[4,2])
-  const stale=registry
-  detach()
-  assert.deepEqual(stale.getAll(owner),[])
-  assert.equal(group.guidance(owner),undefined)
-  attach()
-  assert.equal(group.guidance(owner),'使用关注工具')
-  await assert.rejects(tool.execute({},call),/重新加载/)
-  const current=registry.get(tool.name,owner)
-  revoke()
-  await assert.rejects(current.execute({},call),/没有授权/)
-  stop()
-  assert.equal(removed,2)
+  for(const name of ['companions_background','companions_qq','unrelated','concerns'])
+    assert.equal(registry.get(name,owner),undefined)
+  const [tool]=registry.getAll(owner)
+  assert.deepEqual(registry.getAll(owner).map(t=>t.name),['companions'])
+  assert.equal(registry.get('companions',owner),tool)
+  assert.match(group.guidance(owner),/使用关注工具/)
+  assert.doesNotMatch(group.guidance(owner),/未授权提示/)
+  assert.deepEqual(counts(),[0,0])
+  await assert.rejects(tool.execute(invoke('concerns'),{...call,agent:other}),/没有授权/)
+  await assert.rejects(tool.execute(invoke('concerns'),{...call,signal:AbortSignal.abort()}),{name:'AbortError'})
+  assert.deepEqual(counts(),[0,0])
+  const {operations}=await tool.execute({action:'list'},call)
+  assert.deepEqual(operations.map(o=>o.name),['concerns','background'])
+  const info=await tool.execute({action:'describe',tool:'concerns'},call)
+  assert.equal(info.description,'说明')
+  assert.equal(info.parameters.additionalProperties,false)
+  info.parameters.properties.extra={type:'string'}
+  await assert.rejects(tool.execute(invoke('concerns',{extra:'value'}),call))
+  await assert.rejects(tool.execute({action:'describe',tool:'qq'},call),/授权/)
+  await assert.rejects(tool.execute(invoke('qq'),call),/授权/)
+  assert.equal(counts()[1],0)
+  assert.deepEqual(await tool.execute(invoke('concerns'),call),{name:'one'})
+  assert.deepEqual(await tool.execute(invoke('background'),call),{text:'one'})
+  assert.equal(counts()[1],1)
+  host.detach()
   assert.deepEqual(registry.getAll(owner),[])
   assert.equal(group.guidance(owner),undefined)
+  const again=host.attach()
+  assert.match(group.guidance(owner),/使用关注工具/)
+  await assert.rejects(tool.execute(invoke('concerns'),call),/重新加载/)
+  const current=again.get(tool.name,owner)
+  revoke()
+  for(const args of [{action:'list'},{action:'describe',tool:'concerns'},invoke('concerns')])
+    await assert.rejects(current.execute(args,call),/授权/)
+  host.stop()
+  assert.equal(host.removed(),2)
+  assert.deepEqual(again.getAll(owner),[])
 })
 
-test('legacy DSH uses per-tool when, removes both registrations, and rolls back failed registration',async()=>{
+test('invalid, inherited or nested envelopes never dispatch or silently become discovery',async()=>{
+  const {group,counts}=fixture()
+  const host=setup(group)
+  const entry=host.attach().get('companions',owner)
+  for(const raw of [null,[],{}, {action:'list',arguments:{}},{action:'list',tool:'concerns'},
+      {action:'describe',tool:'concerns',arguments:{}},{action:'call',tool:'concerns'},
+      invoke('companions',invoke('concerns')),invoke('companions_concerns'),invoke('constructor'),invoke('__proto__'),
+      invoke('concerns',null), invoke('concerns',[]), {...invoke('concerns'),extra:true},
+      Object.create(invoke('concerns')),invoke('concerns',Object.create({x:1}))]){
+    await assert.rejects(entry.execute(raw,call))
+    assert.equal(entry.isConcurrencySafe(raw),false)
+  }
+  assert.equal(entry.isConcurrencySafe({action:'list'}),true)
+  assert.equal(entry.isConcurrencySafe({action:'describe',tool:'background'}),true)
+  assert.equal(entry.isConcurrencySafe(invoke('concerns')),false)
+  assert.deepEqual(counts(),[0,0])
+  host.stop()
+})
+
+test('legacy DSH registers only companions, honours when, and clears the handle on registration failure',async()=>{
   for(const fail of [false,true]) {
     const {group}=fixture()
     const registered=new Map()
     const tools={register(tool,{when}){
-      if (fail && registered.size) throw Error('host unavailable')
+      if (fail) throw Error('host unavailable')
       registered.set(tool.name,{tool,when})
       return ()=>registered.delete(tool.name)
     }}
@@ -85,27 +125,17 @@ test('legacy DSH uses per-tool when, removes both registrations, and rolls back 
     if (fail) assert.throws(()=>group.mount(ctx),/host unavailable/)
     else {
       const stop=group.mount(ctx)
-      assert.equal(registered.size,2)
-      for(const {tool,when} of registered.values()){
-        assert.equal(when({agent:owner}),true)
-        assert.equal(when({agent:other}),false)
-        await assert.rejects(tool.execute({},{...call,agent:other}),/没有授权/)
-      }
+      assert.deepEqual([...registered.keys()],['companions'])
+      const {tool,when}=registered.get('companions')
+      assert.equal(when({agent:owner}),true)
+      assert.equal(when({agent:other}),false)
+      await assert.rejects(tool.execute(invoke('background'),{...call,agent:other}),/授权/)
       stop()
     }
     assert.equal(registered.size,0)
     assert.equal(group.guidance(owner),undefined)
   }
 })
-
-test('one parent-only tool policy is shared by foreground accounting and child dispatch',()=>{
-  assert.deepEqual(new Set(Object.values(toolNames)),new Set([
-    'companions_reflect','companions_background','companions_concerns','companions_qq',
-    'companions_bilibili','companions_voice_reply',
-  ]))
-  assert.deepEqual([...parentTools].sort(),['companions_background','companions_concerns','companions_reflect','companions_voice_reply'])
-})
-
 test('a partial host can start without tools and attach them later without duplicate listeners',()=>{
   const {group}=fixture()
   let attach,off,removed=0
@@ -116,7 +146,7 @@ test('a partial host can start without tools and attach them later without dupli
   }})
   assert.equal(group.guidance(owner),undefined)
   off=attach({tools:{include(){return ()=>{removed++}}}})
-  assert.equal(group.guidance(owner),'使用关注工具')
+  assert.match(group.guidance(owner),/使用关注工具/)
   stop()
   stop()
   assert.equal(attach({tools:{include(){assert.fail('closed registry reattached')}}}),undefined)
@@ -129,7 +159,7 @@ test('direct effect disposers are supported and revoked exactly once',()=>{
   let removed=0
   const tools={include(){return ()=>{removed++}}}
   const stop=group.mount({inject(_,bind){return bind({tools})}})
-  assert.equal(group.guidance(owner),'使用关注工具')
+  assert.match(group.guidance(owner),/使用关注工具/)
   stop()
   stop()
   assert.equal(removed,1)

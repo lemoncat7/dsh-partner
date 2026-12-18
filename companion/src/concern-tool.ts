@@ -51,7 +51,10 @@ function npmTarget(work:Work,subject:string) {
 }
 
 export function manageConcern(store:Roster,work:Work,args:Record<string,unknown>) {
-  if (!work.valid() || !expectsConcern(work.prompt)) throw Error('请在已授权的本人会话中明确提出关注需求。')
+  // Private owners may inspect their list with the ordinary DSH tools.
+  // The session grant also checks the speaker and request in public groups.
+  if (!work.valid() || (args.action!=='list' && !expectsConcern(work.prompt)))
+    throw Error('请在已授权的本人会话中明确提出关注需求。')
   const {partner:id,prompt}=work
   const {action,kind,subject,watchId,version}=args
   if (typeof action!=='string' || !operations.includes(action)) throw Error('不支持的关注操作。')
@@ -105,9 +108,9 @@ export function manageConcern(store:Roster,work:Work,args:Record<string,unknown>
 
 export function concernTool(store:Roster,access:ToolAccess<Work>) {
   return scopedTool(access,{
-    name:toolNames.concerns,title:'持续关注',output:'object',
+    name:toolNames.concerns,title:'持续关注',
     denied:'请在已授权的本人会话中管理持续关注。',
-    guidance:'本人要求持续关注时，先调用 '+toolNames.concerns+'，不能用 web_fetch 或一次查询代替。GitHub Issue 和 PR 用 kind=issues，subject 为 owner/repo 或明确要求的仓库前缀（如 owner/dsh-*）。npm 下载量用 kind=npm，subject 填包名或 @scope/dsh-*，默认每天查一次。其他外部关注默认由模型自动计划检查时间。只有工具成功返回且列表确认了对应事项，才能说已安排。',
+    guidance:'持续关注用 tool='+toolNames.concerns+'，不能用 web_fetch 代替。新建直接传 arguments={action:"add",kind:"issues",subject:"owner/repo"}，GitHub Issue/PR 也支持 owner/dsh-*。npm 下载用 kind="npm" 和包名或 @scope/dsh-*，默认每日查。其他外部来源由模型自动计划。已有项先用 arguments.action=list，调整传 version、watchId。以工具成功返回的列表为准。',
     description:'list 查列表，add 新建。subject 只填具体对象。issues 查 GitHub Issue 和 PR，填 owner/repo 或 owner/dsh-*。github 只查正式版。npm 查公开包下载量和发版时间，填包名、英文逗号分隔的包名或 @scope/dsh-*，按 UTC 日统计，不能得出独立用户数。topic 只记本人日后提及的原文关键词，file 为同伴目录内相对路径，qzone 为 QQ 空间，notice 为已授权群号。外部来源首次建立基准，interval 可指定固定小时数，变化通知沿用已有去向。暂停、结束或立即检查时先 list，再传 version 与 watchId。只按本人原话授权，返回列表确认前不能说已记下。',
     parameters:{type:'object',required:['action'],additionalProperties:false,properties:{
       action:{type:'string',enum:operations},kind:{type:'string',enum:Object.keys(watchSources)},interval:{type:'integer',enum:[6,12,24,48]},

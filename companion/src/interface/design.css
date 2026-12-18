@@ -295,20 +295,27 @@ h1, h2, p { margin: 0; }
 @media(max-width:680px){
  .gallery-note{height:3.9rem;}
 }
-/* Static stone and a single contact shadow keep the selection stage still during drag. */
-.cove {position:absolute;inset:0;z-index:-1;overflow:hidden;pointer-events:none;background:#243951}
-.cove,#profile .vista,#profile .bank{--slate:url("media/slate.webp")}
-.cove::before,#profile .vista {
- content:'';position:absolute;inset:0;
- background:center / 100% 100% no-repeat;
-}
+/* Shared, static stage. The card track and portrait animate independently. */
 .card-art .card-frame::before{background-image:url("media/gate.webp")}
-.cove::before{
- background-image:var(--slate);
+.cove,#profile .profile-background{
+ background:
+  linear-gradient(117deg,transparent 22%,#bfdfff0b 39%,transparent 39.15%),
+  radial-gradient(ellipse var(--wash) at var(--light),#99bed4a6,#648dab55 51%,transparent),
+  linear-gradient(146deg,#192c43,var(--ocean) 50%,#1a2b40);
 }
-.cove .beam{position:absolute;inset:0;
- background:linear-gradient(0deg,#13263c5c,transparent 19%,transparent 73%,#142b469e),
- radial-gradient(ellipse 38% 50% at 87% 35%,#1a324e68,transparent),radial-gradient(ellipse 50% 56% at 0% 10%,#122744b8,transparent);
+.cove{
+ position:absolute;inset:0;z-index:-1;overflow:hidden;pointer-events:none;
+ --ocean:#344d69;--wash:51% 71%;--light:55% 43%;
+}
+.cove .beam{
+ position:absolute;inset:0;
+ background:linear-gradient(180deg,#0e203545,transparent 20%,transparent 62%,#14263d63 83%,#1626399e),
+ radial-gradient(ellipse 57% 8% at 50% 76%,#95bfdc55,transparent);
+}
+.cove:after{
+ content:"";position:absolute;inset:69% -8% -12%;
+ background:linear-gradient(180deg,#b7ddf024,transparent 41%);
+ border-top:1px solid #c8e6ff24;mask-image:linear-gradient(90deg,transparent,#000 46%,#000 54%,transparent);
 }
 #gallery-portrait{inset:0;width:auto;opacity:.41;mask:none}
 #gallery-portrait .gallery-portrait-layer{
@@ -347,10 +354,7 @@ h1, h2, p { margin: 0; }
  #gallery-portrait .gallery-portrait-layer{inset:-2% -10% auto auto;width:75%;height:72%;
  mask-image:linear-gradient(90deg,transparent 29%,#000 69%),linear-gradient(0deg,transparent 36%,#000 67%,#000 89%,transparent 99%)}
  #gallery-view .deck-ground{width:130%;height:calc(var(--card-w) * .422);top:calc(50% + var(--card-h) * .352)}
- .cove{background:var(--slate) center/167% 100% no-repeat}
- .cove::before{background-size:152% 69%;background-position:left top;mask-image:linear-gradient(#000 36%,transparent 51%)}
- .cove .beam{background:linear-gradient(180deg,#0e243ac0,transparent 53%,transparent 76%,#1a314c99),
- radial-gradient(ellipse 52% 34% at 25% 18%,#172d4785,transparent)}
+ .cove{--light:61% 45%;--wash:86% 58%}
 }
 /* Keep the setting separate from the deck when space is tight. */
 #gallery-view.gallery-leaving .gallery-portrait-layer{transition:none}
@@ -361,7 +365,6 @@ h1, h2, p { margin: 0; }
  #gallery-view .gallery-intro{font-size:14px;line-height:1.56;-webkit-line-clamp:2}
 }
 @media(min-width:681px) and (max-aspect-ratio:1/1){
- .cove::before{background-size:119% 86%;background-position:15% 0;mask-image:linear-gradient(#000 55%,transparent 84%)}
  #gallery-view .gallery-note{top:4px;width:32vw}
  #gallery-portrait .gallery-portrait-layer[data-form=child]:not([data-photo]){right:-13%}
 }

@@ -19,7 +19,7 @@ export const missingMedia='【渠道提示】有附件未能接收，请勿当�
 
 // No source URL, decryption key, transport callback or raw error is passed
 // beyond this boundary. An empty batch means failure, no batch means text.
-export async function receiveMedia(event:Incoming,signal:AbortSignal,guard:()=>void):Promise<InboundBatch> {
+export async function receiveMedia(event:Pick<Incoming,'media'>,signal:AbortSignal,guard:()=>void):Promise<InboundBatch> {
   if(!event.media)return {}
   guard()
   try {
@@ -49,8 +49,8 @@ async function* chunks(bytes:Uint8Array,signal:AbortSignal) {
   }
 }
 
-type Projection=Pick<ReplyInput,'attachments'|'mediaFailed'>
-export async function stageMedia(ctx:Context,{inbound}:InboundBatch,signal:AbortSignal,guard:()=>void,agent?:Agent) {
+type Projection=Pick<ReplyInput,'attachments'|'mediaFailed'|'collection'>
+export async function stageMedia(ctx:Context,{inbound,collection}:InboundBatch,signal:AbortSignal,guard:()=>void,agent?:Agent) {
   const parts:Upload[]=[], attachments:InboundBlock[]=[], projection:Projection={}
   if(!inbound)return {parts,attachments,projection}
   const check=()=>{signal.throwIfAborted();guard()}
@@ -87,6 +87,7 @@ export async function stageMedia(ctx:Context,{inbound}:InboundBatch,signal:Abort
           attachments.push({type:'image',attachment:image})
         }
         count++
+        collection?.offer(count,data)
         bytes+=data.length
         check()
         continue
@@ -106,8 +107,8 @@ export async function stageMedia(ctx:Context,{inbound}:InboundBatch,signal:Abort
   }
   if(!attachments.length)projection.mediaFailed=true
   else projection.attachments=attachments
-  // A tool-free ambient pre-reply may still need its original bytes to
-  // post the same message to DSH. A native turn only needs the receipts.
-  if(agent)inbound.length=0
+  // A native turn and its model request share the same session receipts.
+  if(collection?.prompt())projection.collection=collection
+  inbound.length=0
   return {parts,attachments,projection}
 }

@@ -140,7 +140,7 @@ export function createTransport(input:ChannelConfig,token:string,options:Transpo
         if (rejected?.has(event) || seen.has(event.id)) return false
         if (event.groupId && reset.has(event.groupId) && event.attention) {
           if (!event.attention.addressed || event.attention.trigger==='continuation') return false
-          const {peer:_peer,relation:_relation,...rest}=event.attention
+          const {peer:_peer,relation:_relation,reference:_reference,...rest}=event.attention
           event.attention = {...rest, context: [], timeline: [], reason: '明确点名'}
         }
         seen.add(event.id)
@@ -213,7 +213,9 @@ export function createTransport(input:ChannelConfig,token:string,options:Transpo
       const used=permits.get(event)
       if (!used || !permits.delete(event) || !senderId || !authorized(event) || (!plain(reply) && !(attachments.length && reply==='')))
         throw Error('没有可用的本人来信，已停止发送。')
-      if (attachments.length && (!adapter.attachments || !transport.attachments))
+      if (attachments.length && (!adapter.attachments || !transport.attachments ||
+          event.groupId!==undefined || !config.allowDirect || event.senderId!==senderId ||
+          (adapter.attachments==='images' && attachments.some(file=>file.kind!=='image'))))
         throw new ChannelDeliveryError('当前渠道暂不支持发送附件。')
       const group=event.groupId
       if (next && (reserved.has(event) || event.senderId!==senderId || !peer || !adapter.groups ||

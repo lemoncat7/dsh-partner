@@ -2,18 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
-
-const image=/\.(?:png|webp|jpe?g|gif)$/i
-const video=/\.(?:mp4|webm|mov)$/i
-const audio=/\.(?:mp3|wav|ogg|opus|m4a|flac)$/i
-const document=/\.(?:pdf|docx?|xlsx?|pptx?|txt|md|csv|json|zip)$/i
-const generators=new Map([
-  ['generate_image',image],['edit_image',image],
-  ['generate_video',video],['render_video',video],
-  ['generate_music',audio],['generate_audio',audio],['generate_voice',audio],['text_to_speech',audio],
-  ['generate_document',document],['generate_pdf',/\.pdf$/i],['generate_spreadsheet',/\.(?:xlsx?|csv)$/i],
-  ['generate_presentation',/\.pptx?$/i],['generate_archive',/\.zip$/i],
-])
+import { generatorFor, imageGenerator, documentFile } from './tools/execution.js'
 
 type Output={kind:'image'|'generated'|'write'|'presented'; stamp:Promise<string|undefined>}
 type Fields=Record<string,unknown>
@@ -104,7 +93,7 @@ export class TurnFiles {
 
   record(name:string,value:unknown) {
     if (!this.root) return
-    const generator=generators.get(name)
+    const generator=generatorFor(name)
     if (generator && typeof value==='string') {
       try {value=JSON.parse(value)} catch {return}
     }
@@ -114,8 +103,8 @@ export class TurnFiles {
       const files=Array.isArray(value.files)?value.files:[value.outputPath??value.file??value.path]
       for (const file of files.slice(0,64)) {
         const local=this.local(fields(file)?file.path:file)
-        if (!local || !generator.test(local) || (!/^generated\/[^/]+$/u.test(local) && !local.startsWith(this.folder+'/'))) continue
-        this.add(local,generator===image?'image':'generated')
+        if (!local || !generator.files.test(local) || (!/^generated\/[^/]+$/u.test(local) && !local.startsWith(this.folder+'/'))) continue
+        this.add(local,imageGenerator(generator)?'image':'generated')
       }
       return
     }
@@ -132,7 +121,7 @@ export class TurnFiles {
     if ((name==='document_convert' || name==='document_recalculate') && value.operation===name.slice(9) &&
         typeof value.format==='string' && typeof value.bytes==='number' && value.bytes>0) {
       const local=this.local(value.file)
-      if (local?.startsWith(this.folder+'/') && document.test(local) && local.endsWith('.'+value.format) &&
+      if (local?.startsWith(this.folder+'/') && documentFile.test(local) && local.endsWith('.'+value.format) &&
           local!==this.local(value.path)) this.add(local,'generated',true)
       return
     }

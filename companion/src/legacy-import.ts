@@ -8,7 +8,7 @@ import { normalizeCharacterCard, roleTextForCard } from '../../src/character/dom
 import type { Companion, ChannelSession } from '../../src/domain.js'
 import { httpError } from './http.js'
 import { identityFields } from './identity.js'
-import { canStoreExchange, importedNotes, maxNotes, type Kind } from './memory.js'
+import { canStoreExchange, importedNotes, maxHabits, maxNotes, type Kind } from './memory.js'
 import type { Roster } from './roster.js'
 import { isPlatform } from './channel-adapters/definition.js'
 
@@ -170,7 +170,7 @@ function habits({person:c,sessions}:Source,now:number,warnings:string[]):Seed[] 
       const expiresAt=item.updatedAt+30*86400000
       if (item.scope!==scope || item.kind!=='expression' || item.status!=='active' || item.baseline!==baseline ||
         !Number.isSafeInteger(item.updatedAt) || item.updatedAt<=0 || item.updatedAt>now || expiresAt<=now ||
-        !item.text?.trim() || item.text.length>120 || !canStoreExchange(item.text) || result.length>=8) continue
+        !item.text?.trim() || item.text.length>120 || !canStoreExchange(item.text) || result.length>=maxHabits) continue
       result.push({kind:'style',text:item.text,at:item.updatedAt,status:'active',importance:10,pinned:false,expiresAt})
     }
   }

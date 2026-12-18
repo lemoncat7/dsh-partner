@@ -278,7 +278,7 @@ function qqCapabilities({root,catalog,connection,writable,readHistory,voice,open
 }
 
 function qqDestination(query) {
-  if(query.includes('表情包'))return 'media';
+  if(/表情包|自动收藏|整理表情|改标签|删除表情/.test(query))return 'media';
   if(/snow|能力|权限|授权|空间|群管理|说说|最近操作|群相册|收藏表情|聊天互动|拍一拍|群资料|群公告|群文件|好友资料/i.test(query))return 'capabilities';
   if(/表情|语音|音色/.test(query))return 'media';
   if(/群|接话|追问|喊名|@|BGE|训练|识别|下载|模型|恢复内置/i.test(query))return 'groups';
@@ -456,7 +456,7 @@ function openChannels(channel,query='') {
   }
   function directOptions(target=root) {
     const enabled=!!connection?.nativeDirect;
-    const delivery=channel==='wechat'?'微信私聊可直接发图片、视频和文件，也能收到本轮生成的图片和明确引用的新文件。':channel==='qq'?'QQ 私聊可直接发图片、视频和文件。表情和语音按 QQ 设置处理。':'此渠道仅回传最终文字。';
+    const delivery=channel==='wechat'?'微信私聊可直接发图片、视频和文件，也能收到本轮生成的图片和明确引用的新文件。':channel==='qq'?'QQ 私聊可发图片、视频和文件，也能收到本轮生成的图片。其他成品请在 DSH 查看。表情和语音按 QQ 设置处理。':'此渠道仅回传最终文字。';
     const offline=!state.available || connection?.status!=='running' || !connection.allowDirect || !connection.senderId;
     function option(key,style,title,description) {
       const input=make('input');
@@ -749,6 +749,7 @@ function openChannels(channel,query='') {
     account.append(make('p','subtle','只绑定你自己的账号。'+(connection?'修改本人号码会重置群接话、互相 @ 和私聊回执。换绑账号或地址会清除 SnowLuma 授权。':'')));
 
     if(connection?.directMessage)direct.append(make('p','channel-direct-message',connection.directMessage));
+    if(connection?.directResult)direct.append(make('p','channel-direct-message','最近后台交付 · '+connection.directResult));
     const allow=toggle(direct,'allowDirect','允许本人私聊（需加好友）',true);
     const grantHint=make('p','channel-direct-message');
     direct.append(grantHint);
@@ -908,14 +909,26 @@ function openChannels(channel,query='') {
     const countStickers=button('sticker-count','查看可用数量',readStickerCount,'text-action');
     const stickerHelp=stack('channel-group-heading channel-header',stickerHint,grantStickers,countStickers);
     media.append(stickerInfo,stickerHelp);
+    const collect=toggle(media,'collectStickers','自动收藏和整理表情包');
+    const collectInfo=make('p','subtle');
+    collectInfo.id='channel-collect-info';
+    collect.setAttribute('aria-describedby',collectInfo.id);
+    media.append(collectInfo);
     const savedStickers=connection?.groupStickersEnabled && connection.autonomousActions && connection.enabledActions?.includes('fetch_custom_face_detail');
     let checkingStickers=false,stickerCount='';
     function syncStickers() {
       const granted=snow.allows('fetch_custom_face_detail');
+      const writableFaces=granted && snow.allows('add_custom_face') && snow.allows('modify_custom_face');
+      collect.disabled=!writable || !writableFaces;
+      if(!writableFaces)collect.checked=false;
+      collectInfo.textContent=writableFaces?
+        '同伴会从看到的图片里挑选表情包，存入当前 QQ 收藏。自主活动时可以改标签'+
+        (snow.allows('delete_custom_face')?'，也可以删除不再需要的表情包。':'。尚未授权删除。'):
+        '需要在「收藏表情」中授权获取详情、添加收藏和修改备注。';
       stickers.disabled=!writable || !granted;
       if(!granted)stickers.checked=false;
-      stickerHelp.hidden=granted && !stickers.checked;
-      grantStickers.hidden=granted || !writable || rebinding();
+      stickerHelp.hidden=writableFaces && !stickers.checked;
+      grantStickers.hidden=writableFaces || !writable || rebinding();
       countStickers.hidden=!stickers.checked;
       countStickers.disabled=checkingStickers || !stickers.checked || !running || !savedStickers;
       stickerHint.textContent=rebinding()?'更换连接后，请先保存，再为新账号授权。':
@@ -1009,7 +1022,7 @@ function openChannels(channel,query='') {
     function settings() {
       const groups=groupIds();
       const values={allowDirect:allow.checked,groupReplies:reply.checked,mentionSender:mention.checked,
-        groups,facesEnabled:faces.checked,groupStickersEnabled:stickers.checked,replyVoiceEnabled:voice.checked,replyVoiceGroupId:source.value,
+        groups,facesEnabled:faces.checked,groupStickersEnabled:stickers.checked,collectStickers:collect.checked,replyVoiceEnabled:voice.checked,replyVoiceGroupId:source.value,
         voiceCharacter:character.value.trim(),...snow.settings()};
       if(mirror)values.mirrorDirect=allow.checked && mirror.checked;
       for(const key of keys)values[key]=[];
@@ -1049,7 +1062,7 @@ function openChannels(channel,query='') {
       hints.account.textContent=connection?'本人 QQ · '+sender.value:'连接机器人并绑定本人 QQ';
       hints.direct.textContent=allow.checked?directMode:'本人私聊已关闭';
       hints.groups.textContent=(reply.checked?'':'已暂停 · ')+(count?count+' 个指定群':'未选择群')+(mention.checked?' · @ 发言人':'');
-      hints.media.textContent=[faces.checked&&'系统表情',stickers.checked&&'群聊表情包',voice.checked&&'应邀语音'].filter(Boolean).join(' · ')||'纯文字';
+      hints.media.textContent=[faces.checked&&'系统表情',stickers.checked&&'群聊表情包',collect.checked&&'自动收藏',voice.checked&&'应邀语音'].filter(Boolean).join(' · ')||'纯文字';
       hints.capabilities.textContent=snow.sync();
     }
     function submit(op) {

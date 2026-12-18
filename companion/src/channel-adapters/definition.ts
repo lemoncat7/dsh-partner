@@ -6,7 +6,7 @@ const direct={
 } as const
 
 export const channelDefinitions={
-  qq:{...direct,scheme:'websocket',tokenRequired:false,groups:true,audio:true,notify:true,noticeLabel:'QQ 私聊',
+  qq:{...direct,scheme:'websocket',tokenRequired:false,groups:true,attachments:'images',audio:true,notify:true,noticeLabel:'QQ 私聊',
     pollIntervalMs:150,reconnectLimit:Infinity},
   wechat:{...direct,bindOnFirstMessage:true,attachments:true,audio:true,notify:true,noticeLabel:'微信私聊'},
   matrix:direct,

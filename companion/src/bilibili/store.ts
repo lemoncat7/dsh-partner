@@ -7,6 +7,12 @@ import { httpError } from '../http.js'
 export type Binding=BiliSettings & {
   partner:string;key:string;revision:number;accountId:string;enabled:boolean
 }
+export function idleActions(c?:Binding) {
+  if (!c?.enabled || !c.autonomousActions) return []
+  const allowed=['hot','search']
+  if (c.enabledActions.includes('hot') && c.privateActions && c.accountId) allowed.push('like','comment')
+  return c.enabledActions.filter(id=>allowed.includes(id))
+}
 export const stale=()=>httpError(409,'B 站设置已变化，请刷新后重试。')
 export function history(rows:unknown) {
   if (!Array.isArray(rows)) return []

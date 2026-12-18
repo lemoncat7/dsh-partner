@@ -1,19 +1,10 @@
-import { toolNames } from './tools/names.js'
+import { isReflection } from './tools/names.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { isPlatform, type Platform } from './channel-adapters/definition.js'
-
-// A display label only. This marker never grants channel access or
-// permission to record a message, and the identifier itself stays local.
-export function channelLabel(source:SessionEvent<'user/message'>['data']['source']):Platform|undefined {
-  if (source.kind==='user' && 'rpcId' in source) return requestPlatform(source.rpcId)
-}
-export function requestPlatform(requestId:unknown):Platform|undefined {
-  if (typeof requestId!=='string') return
-  const kind=/^companions-([a-z0-9-]+)-[a-f0-9]{64}$/.exec(requestId)?.[1]
-  return isPlatform(kind)?kind:undefined
-}
+import type { Platform } from './channel-adapters/definition.js'
+import { channelLabel } from './channel-request.js'
+export { channelLabel, requestPlatform } from './channel-request.js'
 
 export interface ObservedTurn {
   channel?: Platform
@@ -60,7 +51,7 @@ export function registerTurnObserver<T = undefined>(
   onInput?: (sessionId: string, prompt: string) => void,
   staged?: (sessionId: string, shareable:boolean) => T | undefined,
   abandoned?: (value: T) => void,
-  admitted?: (sessionId: string, prompt: string) => void
+  admitted?: (sessionId: string, prompt: string, messageId: string) => void
 ): () => void {
   const sessions = new Map<string, { seq: number; turn?: PendingTurn }>()
   let stopped = false
@@ -133,7 +124,7 @@ export function registerTurnObserver<T = undefined>(
       // A step can claim several messages before appending them individually.
       // Keep the prepared context until the full matching batch is admitted.
       if (!pending.input.startsWith(pending.prompt + '\n')) setInput(id, pending, pending.prompt)
-      if (pending.prompt && pending.input === pending.prompt) admitted?.(id, pending.prompt)
+      if (pending.prompt && pending.input === pending.prompt) admitted?.(id, pending.prompt, event.data.id)
       pending.reply = ''
       return
     }
@@ -143,7 +134,7 @@ export function registerTurnObserver<T = undefined>(
       // reflection tool only annotates the owner's current text in memory.
       if (event.surfaceOp!=='append' || event.data.interrupted || event.data.message.source?.kind!=='model' ||
           event.data.message.content.some(p=>p.type!=='reasoning' && p.type!=='text' &&
-            !(p.type==='tool-call' && p.name===toolNames.reflect))) pending.localOnly=true
+            !(p.type==='tool-call' && isReflection(p)))) pending.localOnly=true
       if (event.surfaceOp !== 'append') return
       const parts = event.data.message.content
       pending.reply = event.data.interrupted || parts.some(part => part.type === 'tool-call') ? '' : textOf(parts)

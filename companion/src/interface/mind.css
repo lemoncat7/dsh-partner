@@ -54,7 +54,23 @@ dialog .choice:hover{color:#fff}
 .note-actions .subtle{margin-right:auto}
 .note-actions .outline,.note-actions .primary{min-width:84px}
 .empty-note{font-size:13px;line-height:1.8;padding:21px 6px;color:var(--muted)}
-.memory-form{display:grid;gap:10px}
+.memory-form{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.habit-options{display:grid;grid-template-columns:minmax(0,1fr);gap:13px}
+.memory-form .habit-guide{margin-top:0}
+.habit-pair{display:grid;gap:7px;margin:10px 0}
+.habit-line{display:grid;grid-template-columns:4em minmax(0,1fr);align-items:baseline;gap:10px;padding:8px 10px;border-radius:10px;background:#162a426b}
+.habit-line:last-child{background:#ffe1aa10}
+.habit-line small{color:var(--muted);font-size:12px}
+.habit-line:last-child small{color:var(--gold)}
+.habit-line .note-text{margin:0;overflow-wrap:anywhere;line-height:1.6}
+.memory-item[data-kind=style]{overflow-wrap:anywhere}
+.habit-options label{margin:0}
+.habit-options label:last-child{margin-bottom:-4px}
+.habit-options textarea{margin-top:6px}
+.habit-kinds .choice{min-height:40px;padding-inline:2px}
+.memory-item[data-kind=style] .note-meta{flex-wrap:wrap;gap:4px 10px}
+.memory-item>.habit-when{white-space:pre-wrap;margin-top:9px;padding-left:9px;border-left:2px solid #f4d09b87;color:var(--muted);font-size:12px;line-height:1.6}
+.habit-when+.note-text{margin-top:5px}
 .memory-form .habit-limit{text-align:right;margin-top:-6px;font-variant-numeric:tabular-nums}
 .memory-form textarea:invalid+.habit-limit{color:#ffb6af}
 .mind-error{margin-bottom:10px}
@@ -163,8 +179,11 @@ dialog .choice:hover{color:#fff}
 .activity-schedule .routine-actions{gap:8px;margin:12px 0 8px}
 .activity-schedule .routine-actions .outline{padding:0 20px;color:var(--gold)}
 .activity-schedule input:disabled{opacity:.5;cursor:default}
+.activity-status{display:grid;gap:3px;min-width:0}
+.activity-status .subtle{margin:0;font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+.notify-settings>.activity-status{padding:10px 14px;border-inline-start:2px solid var(--line);background:#ffffff04}
 #inspect #activity-minutes{padding:8px}
-.activity-tabs,.watch-kinds,.notify-modes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-radius:11px;padding:4px;gap:4px;background:#12273b66}
+.activity-tabs,.watch-kinds,.notify-modes,.habit-kinds{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-radius:11px;padding:4px;gap:4px;background:#12273b66}
 .activity-tabs{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:14px}
 .activity-tabs [data-unread]::after{content:'';position:absolute;top:5px;right:5px;width:5px;height:5px;background:#86f1da;border-radius:50%}
 .activity-tabs .choice,.watch-kinds .choice,.watch-list .choice,.notify-modes .choice{min-height:40px}

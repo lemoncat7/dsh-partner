@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto'
+import { imageType, readOutboundMedia } from '../../../src/channels/direct/media.js'
 import { OneBotConnection } from '../../../src/channels/qq/connection.js'
+import { ChannelDeliveryError } from '../channel-files.js'
 import { QQ_ACTION_MAP } from '../../../src/channels/qq/action-catalog.js'
 import { QQStickers } from '../qq-stickers.js'
 import { QQVoice, voiceUnsupported } from '../qq-voice.js'
@@ -41,6 +44,7 @@ function copyPolicy(input: ChannelConfig) {
     attentionGroups: selected(input.attentionGroups), communityGroups: selected(input.communityGroups),
     allGroups: selected(input.allGroups), facesEnabled: input.facesEnabled===true,
     groupStickersEnabled: input.groupStickersEnabled===true,
+    collectStickers: input.collectStickers===true,
     excludedStickerIds: [...input.excludedStickerIds??[]],
     autonomousActions: input.autonomousActions===true, enabledActions: [...input.enabledActions??[]],
     qzoneVisibility: input.qzoneVisibility??4,
@@ -242,6 +246,7 @@ export const qqProtocol:ProtocolFactory=({config,token,check,followups=new QQFol
         if (scoped && action!=='get_msg' && proof && proof.until<Date.now()) throw Error('QQ 消息归属核验已过期。')
       })
       current()
+      if(spec.category==='stickers' && spec.effect!=='read')stickers.invalidate()
       if (action==='get_msg') {
         if (String(result?.message_id)!==String(id) || !belongs(config,result,params,false))
           throw Error('无法确认 QQ 消息归属。')
@@ -312,7 +317,7 @@ export const qqProtocol:ProtocolFactory=({config,token,check,followups=new QQFol
         const inGroup=raw?.message_type==='group' || groupUpload(raw)
         if (received <= (inGroup ? groupsChanged : directChanged)) continue
         const group=inGroup && qqId(raw.group_id)
-        const follow=group && tracksGroup(config,group) && qqId(raw.user_id)!==account ?
+        const follow=group && tracksGroup(config,group) && qqId(raw.user_id)===senderId ?
           followups.take(config,connection,group,received,raw.time) : undefined
         const event=qqEvent(raw,account,config,since,followups,follow,listen,attend,connection,archived,mediaLease)
         if (!event) continue
@@ -332,6 +337,31 @@ export const qqProtocol:ProtocolFactory=({config,token,check,followups=new QQFol
       ]
       const id=await sendMessage(group,message,signal,guard)
       recordQQPart(event,id,first)
+    },
+    attachments:{
+      async prepare(files,signal) {
+        signal.throwIfAborted()
+        if (!config.allowDirect || files.some(file=>file.kind!=='image' || !file.contentHash))
+          throw new ChannelDeliveryError('QQ 私聊图片未核实，未发送本轮回复。')
+        return files
+      },
+      async send(event,file,signal,guard) {
+        // The reply permit names the original owner. Never take a destination,
+        // URL or filesystem path from the model's text or a OneBot segment.
+        const lease=qqLease()
+        const check=()=>{
+          signal.throwIfAborted()
+          guard()
+          if (!lease() || event.groupId!==undefined || !owner(config,event.senderId))
+            throw Error('QQ 私聊绑定已变化。')
+        }
+        check()
+        const data=await readOutboundMedia(file,signal)
+        const type=imageType(data)
+        if (!type || type!==file.mediaType || createHash('sha256').update(data).digest('hex')!==file.contentHash)
+          throw Error('QQ 图片已变化。')
+        await sendMessage(undefined,[{type:'image',data:{file:'base64://'+data.toString('base64')}}],signal,check)
+      },
     },
     async sendAudio(event,{data},signal,guard) {
       const message=[{type:'record',data:{file:'base64://'+data.toString('base64')}}]

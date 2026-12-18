@@ -124,7 +124,7 @@ function updateProfile(partner) {
   activity.toggleAttribute('data-due',Boolean(m?.activityUnread));
   summary('mood',!enabled||m?.enabled===false?'已暂停':m?.label || '平静');
   const lengthLabel=get('partner-length').querySelector('option[value="'+(identity.length||'adaptive')+'"]')?.textContent;
-  summary('voice',[lengthLabel,identity.narration===false?'无旁白':''].filter(Boolean).join(' · '));
+  summary('voice',[lengthLabel,(identity.chatStyleEnabled!==false&&identity.chatStyle)||identity.voice?'自定义':identity.narration===false?'无旁白':''].filter(Boolean).join(' · '));
   summary('memory',m?.pending?m.pending+' 条待确认':!enabled||!m||m.policy==='paused'?'已暂停':
     m.count?m.count+' 条记忆':memoryActive?'自动记录中':'旧版确认中');
   get('home-memory').toggleAttribute('data-new',Boolean(m?.pending));
@@ -146,7 +146,7 @@ function openProfile(partner,keepGallery=false) {
 
 get('condition').onclick=()=>openEditor(profilePartner,'enabled');
 get('home-persona').onclick=()=>openEditor(profilePartner,'roleText');
-get('home-voice').onclick=()=>openEditor(profilePartner,'length');
+get('home-voice').onclick=()=>openEditor(profilePartner,'chatStyleEnabled');
 get('home-address').onclick=()=>openEditor(profilePartner,'address');
 get('home-timeline').onclick=()=>openMind('journal');
 
@@ -249,7 +249,7 @@ const finder=settingsQuery.parentElement;
 finder.prepend(mark('search'));
 // The panel catalog is intentionally narrower than the supported transports.
 const channelDirectory=[
-  ['qq','QQ','连接与归属 OneBot 本人 QQ 号 机器人 私聊与主会话 直连 私聊续接 回执 群聊与自主接话 群号 全群参与 本人每条 本人上下文 互相 @ 跟进追问 喊名字 表情与语音 音色 SnowLuma 能力授权 权限 QQ 空间 群管理 说说 最近操作 群相册 收藏表情 群聊自动选用收藏表情包 聊天互动 拍一拍 群资料 群公告 群文件 好友资料 BGE-small-zh BGE 模型 一键训练 接话训练 本地识别 下载模型 重新下载 恢复内置'],
+  ['qq','QQ','连接与归属 OneBot 本人 QQ 号 机器人 私聊与主会话 直连 私聊续接 回执 群聊与自主接话 群号 全群参与 本人每条 本人上下文 互相 @ 跟进追问 喊名字 表情与语音 音色 SnowLuma 能力授权 权限 QQ 空间 群管理 说说 最近操作 群相册 收藏表情 群聊自动选用收藏表情包 自动收藏和整理表情包 改标签 删除表情包 聊天互动 拍一拍 群资料 群公告 群文件 好友资料 BGE-small-zh BGE 模型 一键训练 接话训练 本地识别 下载模型 重新下载 恢复内置'],
   ['wechat','微信','扫码'],
 ];
 const hasChannelTab=id=>channelDirectory.some(([key])=>key===id);
@@ -267,9 +267,12 @@ function turnLabel(turn) {
   if(turn.source==='main')return '主会话';
   return turn.source==='direct'?'专属账号私聊':'';
 }
+function replyCategory(query){
+  return Object.keys(habitKinds).find(key=>habitKinds[key][0]===query);
+}
 const settingsGroups=[
   ['角色设定','persona',[
-    ['role','人物设定','roleText','角色试聊 试答 私聊试聊 群聊人设 群聊设定 群聊设置 公开性格 群里说话 群聊试聊 群聊试答 别名 小名 群聊喊名 身份与人格 人设 经历 动机 相处约定 行为准则 行为约定 长任务转后台 工具调用 生图 边界 规则 指令 背景设定 关键词 世界书 兴趣','性格、唤醒外号与行为约定'],
+    ['role','人物设定','roleText','角色试聊 试答 私聊试聊 群聊人设 群聊设定 群聊设置 公开性格 群里说话 群聊试聊 群聊试答 主动接话试聊 别名 小名 群聊喊名 身份与人格 人设 经历 动机 相处约定 行为准则 行为约定 长任务转后台 工具调用 生图 边界 规则 指令 背景设定 关键词 世界书 兴趣','性格、唤醒外号与行为约定'],
     ['address','专属关系','address','昵称 专属称呼 怎么称呼你 关系设定','你们的称呼与关系'],
     ['basic','名字与卡面','name','改名 立绘 上传 随机 个人介绍 本人参考照 专属账号 我的照片 我的参考照 参考图','形象类型与主页简介'],
     ['persona','角色开关','enabled','启用 暂停 角色设定','启用或暂停这个角色'],
@@ -277,11 +280,11 @@ const settingsGroups=[
   ['交流与渠道','dialogue',[
     ['channels','消息渠道',()=>openChannels(matchedChannel()||'qq',settingsQuery.value),serviceDirectory.flat().join(' '),'QQ、微信、B 站与通用语音'],
     ['notifications','主动通知',()=>openMind('activity','notifications'),'主动消息 主动发送 通知渠道 通知方式 通知去向 主会话通知 留言同步 变动通知 变化通知 最近联系的私聊 最近私聊 指定私聊 QQ私聊 QQ 私聊 微信私聊 微信 私聊','留言和关注变化送到哪里'],
-    ['expression','表达方式','length','回复方式 表达习惯 说话方式 语气 聊天偏好 回复篇幅 回复长度 旁白','回复长度与旁白'],
+    ['expression','表达方式','chatStyleEnabled','自定义回复 回复配置 Brain 回复方式 怎么回复 如何回复 回复风格 聊天风格 表达习惯 说话方式 语气 聊天偏好 回复偏好 回复篇幅 回复长度 旁白','如何回应、对话示例与语气'],
     ['segmentedReplies','分段回复',null,'分条发送 消息分段','在消息渠道按段发送'],
   ]],
   ['主动与作息','moon',[
-    ['activity','主动活动',()=>openMind('activity','settings'),'闲时自主活动 主动联系 私密留言 创作 闲置 浏览空间 QQ 空间 发表说说 点赞 评论','闲时留言、创作与空间互动'],
+    ['activity','主动活动',()=>openMind('activity','settings'),'闲时自主活动 主动联系 私密留言 创作 闲置 浏览空间 QQ 空间 发表说说 点赞 评论 B 站 视频 搜索 热度 热门 热点 新闻 资料 项目 探索','留言、探索与平台互动'],
     ['watch','持续关注',()=>openMind('activity','watches'),'话题 关键词 GitHub Issue PR 评论 版本订阅 仓库 本地文件 QQ 空间 群公告 关注 置顶 结案 检查时间 检查间隔 由同伴决定','话题、文件、仓库与 QQ 更新'],
     ['activityLog','活动记录',()=>openMind('activity','history'),'动态与关注 近期动态 历史 已读 发送状态 通知记录','回看动态和关注进展'],
     ['life','作息与惦记',()=>openMind('life','routine'),'主动联系 留言 休息 叫醒 睡眠 时区','休息时间和心里惦记的事'],
@@ -321,8 +324,9 @@ function editorTarget(key,field,query,identity) {
   }
   if (key==='expression') {
     if (/说话|语气/.test(query) && identity.voice) return 'voice';
-    if (/聊天偏好/.test(query) && identity.chatStyle) return 'chatStyle';
+    if (/说话|语气|偏好|习惯|风格|回复方式|怎么回复|如何回复/.test(query)) return 'chatStyle';
     if (/旁白/.test(query)) return 'narration';
+    if (/长度|篇幅/.test(query)) return 'length';
   }
   return field;
 }
@@ -353,11 +357,19 @@ function openConfiguration(restore,feedback) {
   const position=key=>({query:settingsQuery.value,top:body.scrollTop,key,expanded,returnToActivity});
   function visit(key,action) {
     const saved=position(key);
+    const category=key==='expression' && replyCategory(saved.query.trim());
+    if(category){
+      setSettingsBack(inspector,()=>openConfiguration(saved));
+      void openMind('habits',undefined,category);
+      return;
+    }
     if (typeof action==='string') {
       inspector.close();
       const target=editorTarget(key,action,saved.query,identityFor(profilePartner));
       openEditor(profilePartner,target,message=>{editor.close();openConfiguration(saved,message)});
-      if (key==='role' && /试聊|试答/.test(saved.query)) openTrial(saved.query.includes('群')?'group':'direct');
+      if (key==='role' && /试聊|试答/.test(saved.query)) {
+        openTrial(saved.query.includes('接话')?'ambient':saved.query.includes('群')?'group':'direct');
+      }
     } else {
       setSettingsBack(inspector,()=>openConfiguration(saved));
       if (key==='recent' && /续接|共享私聊/.test(saved.query)) openPrivateHistory(()=>openConfiguration(saved));
@@ -369,7 +381,8 @@ function openConfiguration(restore,feedback) {
     const mind=view.partner.mind;
     const text=make('span','setting-label',label);
     if (hint) text.append(make('small','subtle',hint));
-    const terms=[label,aliases,hint].join(' ').toLowerCase();
+    const categories=key==='expression'?Object.values(habitKinds).map(([label])=>label):[];
+    const terms=[label,aliases,hint,...categories].join(' ').toLowerCase();
     if (action) {
       const button=command('',()=>visit(key,action),icon?'setting-action':'setting-row');
       button.dataset.entry=key;

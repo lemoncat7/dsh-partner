@@ -9,7 +9,7 @@ import { belongs, qqIdText, qqObject } from '../qq-scope.js'
 import { fileMediaType, identifier } from './protocol.js'
 
 const hints={image:'[图片]',file:'[文件]',video:'[视频]',record:'[语音]'}
-export type QQMediaPart=DirectMedia & {kind:keyof typeof hints}
+export type QQMediaPart=DirectMedia & {kind:keyof typeof hints;sticker?:true}
 
 export function groupUpload(raw:any):boolean {
   return raw?.post_type==='notice' && raw.notice_type==='group_upload'
@@ -27,7 +27,9 @@ export function incomingPart(part:any,id:unknown,index:number,senderId:string):Q
   if (!qqObject(data)) return
   const messageId=Number(id)
   const origin=Number.isSafeInteger(messageId) && messageId!==0 ? {messageId,index,senderId} : undefined
-  const media=qqMediaPart(part,origin)
+  const sticker=part.type==='mface' || (part.type==='image' &&
+    (data.sub_type===1 || data.sub_type==='1' || data.subType===1 || !!data.emoji_id))
+  const media=qqMediaPart(part.type==='mface'?{type:'image',data}:part,origin)
   if (!media?.kind) return
   const size=data.file_size??data.size
   if (size!==undefined) {
@@ -49,7 +51,7 @@ export function incomingPart(part:any,id:unknown,index:number,senderId:string):Q
         (identifier(data.file,4096) && !/[\\/:]/.test(data.file))))) return
     delete media.name
   }
-  return {...media,kind:media.kind}
+  return {...media,kind:media.kind,...(sticker && {sticker:true})}
 }
 
 function describe(file:PartnerInboundAttachment,ref:QQMediaPart) {
@@ -107,5 +109,45 @@ export function offerMedia(refs:QQMediaPart[],connection:OneBotConnection,config
 
 export function mediaHint(refs:QQMediaPart[]) {
   if (refs.length>DIRECT_MEDIA_MAX_COUNT || refs.reduce((sum,ref)=>sum+(ref.size??0),0)>PARTNER_MEDIA_MAX_BYTES) return
-  return refs.map(ref=>hints[ref.kind]).join(' ')
+  return refs.map(ref=>ref.sticker?'[表情包]':hints[ref.kind]).join(' ')
+}
+
+// The optional group window holds positions and types only. Do not retain
+// signed URLs, filenames, bytes or quote-supplied metadata for passive posts.
+export function referenceMedia(parts:QQMediaPart[],connection:OneBotConnection,config:ChannelConfig,account:string,
+  sender:string,group:string,valid:()=>boolean,id:string,time:number):IncomingMedia|undefined {
+  const positions=parts.flatMap(({qq,kind})=>qq?[{index:qq.index,kind}]:[])
+  if (positions.length!==parts.length) return
+  return {
+    async receive(signal,guard) {
+      const live=AbortSignal.any([signal,AbortSignal.timeout(12000)])
+      const check=()=>{
+        live.throwIfAborted()
+        guard()
+        if (!valid() || !config.attentionGroups?.includes(group) ||
+            (sender!==config.senderId && !config.communityGroups?.includes(group))) throw Error('群附件来源已失效。')
+      }
+      check()
+      // The ordinary admission already checks the owner and current sender.
+      // A referenced guest can be a third person, so check the original author.
+      if (sender!==config.senderId) {
+        const member=await connection.call('get_group_member_info',{group_id:Number(group),user_id:Number(sender)},live,check)
+        check()
+        if (qqIdText(member?.user_id)!==sender || qqIdText(member?.group_id)!==group) throw Error('群成员已变更。')
+      }
+      const row=await connection.call('get_msg',{message_id:Number(id)},live,check)
+      check()
+      if (!belongs(config,row,{group_id:group},true) || qqIdText(row?.message_id)!==id ||
+          (row.time!==undefined && row.time!==time) || row.anonymous || row.anonymous_flag ||
+          qqIdText(row.user_id??row.sender?.user_id)!==sender ||
+          (row.sender?.user_id!==undefined && qqIdText(row.sender.user_id)!==sender) ||
+          !Array.isArray(row.message)) throw Error('群附件原消息已变更。')
+      const refs=positions.map(({index,kind})=>{
+        const item=incomingPart(row.message[index],id,index,sender)
+        if (!item || item.kind!==kind) throw Error('原附件已变更。')
+        return item
+      })
+      return offerMedia(refs,connection,config,account,sender,group,valid).receive(signal,guard)
+    },
+  }
 }

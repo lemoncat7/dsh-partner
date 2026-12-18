@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { ActivityResult } from '../activity.js'
+import type { VisitResult } from '../idle-options.js'
+import { selectResult } from '../idle-explore.js'
 import { publicText } from '../activity-qq.js'
 import { same } from '../concerns.js'
 import { conversationTime } from '../conversation-time.js'
@@ -9,25 +10,27 @@ import type { BilibiliGrant } from './index.js'
 
 type PublicChoice={
   llm:Context['llm'];selection:{provider:string;model:string};zone:string;persona:string
-  privateTerms:GroupIdentity;valid:()=>boolean;onSubmit:()=>void
+  readOnly?:boolean;privateTerms:GroupIdentity;valid:()=>boolean;onSubmit:()=>void
 }
-const viewed={kind:'bilibili',text:'浏览了 B 站热门视频列表。'} as const
+function source(video:{bvid:string;title:string}) {
+  return {title:video.title,url:'https://www.bilibili.com/video/'+video.bvid}
+}
 
 // The private idle picker chooses only whether to visit. A separate request
 // sees public titles and can point to one row, never an arbitrary video ID.
-export async function idleBilibili(grant:BilibiliGrant,choice:PublicChoice,signal:AbortSignal):Promise<ActivityResult> {
+export async function idleBilibili(grant:BilibiliGrant,choice:PublicChoice,signal:AbortSignal,keyword?:string):Promise<VisitResult> {
   const guard=()=>{
     signal.throwIfAborted()
     if (!choice.valid() || !grant.current()) throw Error('B 站活动授权已变化。')
   }
   guard()
-  if (!grant.actions.includes('hot')) return {kind:'quiet'}
-  const result=await grant.call('hot',{},signal,guard) as {videos?:unknown[]}
+  const action=keyword?'search':'hot'
+  if (!grant.actions.includes(action)) return {kind:'failed'}
+  const result=await grant.call(action,keyword?{keyword}:{},signal,guard) as {videos?:unknown[]}
   guard()
   if (!Array.isArray(result?.videos)) return {kind:'failed'}
   if (!result.videos.length) return {kind:'quiet'}
   const modes=['like','comment'].filter(k=>grant.actions.includes(k))
-  if (!modes.length) return viewed
   const allowed=groupCheck(choice.privateTerms)
   const videos=result.videos.slice(0,8).flatMap(row=>{
     if (!row || typeof row!=='object' || !('bvid' in row) || !('title' in row)) return []
@@ -35,7 +38,13 @@ export async function idleBilibili(grant:BilibiliGrant,choice:PublicChoice,signa
     if (!title || !allowed(title,'fact') || typeof row.bvid!=='string' || !/^BV[a-zA-Z0-9]{10}$/.test(row.bvid)) return []
     return [{bvid:row.bvid,title}]
   })
-  if (!videos.length) return viewed
+  if (!videos.length) return {kind:'quiet'}
+  const first=keyword?await selectResult(choice,keyword,videos,signal):videos[0]
+  guard()
+  if (!first) return {kind:'quiet'}
+  const viewed:VisitResult={kind:keyword?'biliSearch':'bilibili',source:source(first),
+    text:(keyword?'在 B 站搜了「'+keyword+'」':'逛了 B 站热门')+'，列表里有《'+first.title+'》。'}
+  if (keyword || choice.readOnly || !modes.length) return viewed
   const options=['{"kind":"quiet"}']
   if (modes.includes('like')) options.push('{"kind":"like","index":0}')
   if (modes.includes('comment')) options.push('{"kind":"comment","index":0,"text":"对标题所述话题的公开短评，80 字以内"}')
@@ -63,7 +72,7 @@ export async function idleBilibili(grant:BilibiliGrant,choice:PublicChoice,signa
   choice.onSubmit()
   try {
     await grant.call(item.kind,{bvid:video.bvid,...(like?{status:true}:{text})},signal,guard)
-    return {kind:'bilibili',text:like?text:'在 B 站评论了「'+text+'」'}
+    return {kind:'bilibili',source:source(video),text:like?text:'在 B 站评论了「'+text+'」'}
   } catch {
     return {kind:'unknown'}
   }

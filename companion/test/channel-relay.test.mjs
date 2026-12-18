@@ -256,7 +256,7 @@ test('the next short QQ question carries one public turn only and cannot start a
   assert.equal(roster.revision,baseline)
 })
 
-test('newer owner intent wins across accounts, another speaker or a privacy request cancels the pending continuation',async t=>{
+test('owner follow-ups survive an intervening speaker, newer owner intent and privacy requests still supersede them',async t=>{
   const {emit,prompts,sends,roster,idle}=await fixture(t,[{followGroups:[group]},{followGroups:[group]}],()=> '我看看。')
   emit(0,21)
   await wait(()=>sends.length===1)
@@ -273,24 +273,28 @@ test('newer owner intent wins across accounts, another speaker or a privacy requ
   await idle()
   emit(1,25,[],'我也可以吗？','919191')
   emit(1,26,[],'还能去吗？')
+  await wait(()=>sends.length===5)
+  await idle()
+  assertCurrent(prompts[4],'本人','还能去吗？')
+  assert.doesNotMatch(dialogue(prompts[4]),/我也可以吗/)
   emit(1,27,[bot(1)],'这个不要记住')
-  await wait(()=>sends.length>=5)
+  await wait(()=>sends.length>=6)
   await idle()
   emit(1,28,[],'下一步呢？')
   emit(1,29,[bot(1)],'新的话题')
-  await wait(()=>sends.length>=6)
+  await wait(()=>sends.length>=7)
   await idle()
   const current=roster.channelProfile(partner(1))
   roster.change('save',{entry:current.entry,version:current.version,identity:{groupPersona:'已更新'}},'')
   emit(1,30,[],'下一步呢？')
   emit(1,31,[bot(1)],'到此为止')
-  await wait(()=>sends.length>=7)
+  await wait(()=>sends.length>=8)
   await idle()
-  assert.equal(prompts.length,7)
-  assertCurrent(prompts[4],'本人','这个不要记住')
-  assertCurrent(prompts[5],'本人','新的话题')
-  assert.doesNotMatch(dialogue(prompts[5]),/这个不要记住/)
-  assert.equal(dialogue(prompts[6]),'【当前群内发言】\n[时间] 本人：到此为止')
+  assert.equal(prompts.length,8)
+  assertCurrent(prompts[5],'本人','这个不要记住')
+  assertCurrent(prompts[6],'本人','新的话题')
+  assert.doesNotMatch(dialogue(prompts[6]),/这个不要记住/)
+  assert.equal(dialogue(prompts[7]),'【当前群内发言】\n[时间] 本人：到此为止')
 })
 
 test('follow-up authorization is time limited, never follows a multi-at, and is scoped to an exact socket and room',t=>{
@@ -639,6 +643,7 @@ test('community QQ shares public multi-speaker context, silently declines a turn
   assert.equal(dialogue(prompts[2]),[
     '【群聊历史】','#1 [时间] 群友1：大家觉得周末去哪儿玩?',
     '#2（回复 #1） [时间] 伙伴回复群友1：先确定一下路线。','#3 [时间] 群友2：我也想去山里走走',
+    '〔本轮发言人〕群友2，说了 #3。另一人群友1说了 #1。你最近已发 #2 → 群友1。',
     '','【当前群内发言】','[时间] 群友2：那还要带什么？',
   ].join('\n'))
   assert.match(dialogue(prompts[3]),/伙伴回复群友2：再带件雨衣。/)
@@ -680,6 +685,7 @@ test('a BGE-linked follow-up is ordinary speech even on a standalone text-only h
   assert.equal(dialogue(turn),[
     '【群聊历史】','#1 [时间] 群友1对伙伴：小伙伴在吗',
     '#2（回复 #1） [时间] 伙伴回复群友1：'+answer.normalize('NFKC'),
+    '〔本轮发言人〕群友1，说了 #1。你最近已发 #2 → 群友1。',
     '','【当前群内发言】','[时间] 群友1：就想听你说句话',
   ].join('\n'))
   assert.deepEqual(turn.tools,[])
@@ -695,35 +701,31 @@ test('a guest continuation may stay silent and resume from the last actual QQ re
   const turns=[]
   const nativeGroup=async job=>{
     turns.push(job)
-    return {reply:job.prepared??'可以，想看哪张？',guard:job.guard}
+    return {reply:['可以，想看哪张？','','好，就第二张。'][turns.length-1],guard:job.guard}
   }
   const model={enable(){},close(){},status:()=>({phase:'ready'}),
     decide:async()=>({route:'gray',score:.73,linked:'self',linkedIndex:1})}
   const {emit,idle,prompts,sends,records,call}=await fixture(t,[community],
-    (_,i)=>i===1?quiet:'好，就第二张。',undefined,undefined,undefined,nativeGroup,model)
+    ()=>assert.fail('a native turn must never pre-generate'),undefined,undefined,undefined,nativeGroup,model)
   emit(0,2231,[bot(0)],'能看看你的画吗？',guest)
   await wait(()=>sends.length===1)
   await idle()
   emit(0,2232,[],'等我想想',guest)
-  await wait(()=>prompts.length===1)
+  await wait(()=>turns.length===2)
   await idle()
-  assert.match(prompts[0].system,/\{"speak":false\}/u)
-  assert.doesNotMatch(prompts[0].system,/"speak":true/)
+  assert.equal(prompts.length,0)
+  assert.equal(turns[1].origin.member,true)
   assert.match((await call(0,'list')).channels[0].message,/旁听/)
-  assert.equal(turns.length,1)
+  assert.equal(turns.length,2)
   assert.equal(sends.length,1)
   assert.equal(records.length,1)
   emit(0,2233,[],'第二张可以吗？',guest)
   await wait(()=>sends.length===2)
   await idle()
-  assert.equal(prompts.length,2)
-  assert.equal(dialogue(prompts[1]),[
-    '【群聊历史】','#1 [时间] 群友1对伙伴：能看看你的画吗?',
-    '#2（回复 #1） [时间] 伙伴回复群友1：可以,想看哪张?','#3 [时间] 群友1：等我想想',
-    '','【当前群内发言】','[时间] 群友1：第二张可以吗？',
-  ].join('\n'))
-  assert.deepEqual(turns.map(job=>[job.input.group.trigger,job.prepared]),[
-    ['mention',undefined],['continuation','好，就第二张。'],
+  assert.equal(prompts.length,0)
+  assert.deepEqual(turns.map(job=>job.input.group.trigger),['mention','continuation','continuation'])
+  assert.deepEqual(turns[2].input.attention.context.slice(1),[
+    '群友1对伙伴：能看看你的画吗?', '伙伴回复群友1：可以,想看哪张?', '群友1：等我想想',
   ])
   assert.deepEqual(records.map(r=>r.reply),['可以，想看哪张？','好，就第二张。'])
   assert.deepEqual(sends[1].params.message,[at(guest),text(' '),text('好，就第二张。')])
@@ -948,6 +950,30 @@ test('busy community chat cannot block DMs and cannot overwrite private delivery
   await idle()
   assert.equal(await status(),before)
   assert.equal(sends.length,3)
+})
+
+test('a mood update cannot cancel a running group reply, revoking a shared note still can',async t=>{
+  const gates=[Promise.withResolvers(),Promise.withResolvers(),Promise.withResolvers()]
+  const {emit,sends,prompts,idle,roster}=await fixture(t,[community],async(_,i)=>{
+    await gates[i-1].promise
+    return '我在听。'
+  })
+  const id=partner(0)
+  const edit=patch=>roster.change('mind',{id,version:roster.mindVersion(id),...patch},'test')
+  edit({op:'add',kind:'boundary',text:'喜欢淡绿茶'})
+  const noteId=roster.mind(id).notes[0].id
+  edit({op:'group',noteId,enabled:true})
+  for(const [index,sender] of [guest,owner,owner].entries()){
+    emit(0,410+index,[bot(0)],'你在听吗？',sender)
+    await wait(()=>prompts.length===index+1)
+    if(index===0)assert.doesNotMatch(prompts[index].system,/淡绿茶/)
+    else assert.match(prompts[index].system,/淡绿茶/)
+    if(index===2)edit({op:'group',noteId,enabled:false})
+    else edit({op:'mood',mood:index?'calm':'playful'})
+    gates[index].resolve()
+    await idle()
+    assert.equal(sends.length,Math.min(2,index+1))
+  }
 })
 
 test('revoking a group while a reply is pending cancels the outgoing message and queued group work',async t=>{
@@ -1303,7 +1329,9 @@ test('private recall uses same-binding receipts, without raw DSH, group, other c
   direct(0,421,'几点出发？')
   await wait(()=>sends.length===2)
   await idle()
-  assert.deepEqual(prompts[1].messages.map(m=>m.content[0].text),['山顶见','知道了。','几点出发？'])
+  const dated=prompts[1].messages.map(m=>m.content[0].text)
+  assert.match(dated[0],/^〔回复于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}〕\n山顶见$/u)
+  assert.deepEqual(dated.slice(1),['知道了。','几点出发？'])
   assert.match(prompts[1].system,/目前约好去爬山/)
   assert.doesNotMatch(JSON.stringify(prompts[1]),/主会话原话|群聊原话|另一渠道|密钥是|[a-f0-9]{64}/)
   journal.rows.length=journal.summaries.length=0
@@ -1445,7 +1473,6 @@ test('QQ every-owner mode sends the original text to DSH once without a pre-answ
   assert.equal(sends.length,1)
   assert.equal(prompts.length,0)
   assert.equal(turns.length,1)
-  assert.equal(turns[0].prepared,undefined)
   assert.equal(turns[0].input.prompt,'记住我喜欢下雨天')
   assert.equal(turns[0].input.group.fromOwner,true)
   assert.equal(turns[0].input.peers,undefined)
@@ -1712,20 +1739,20 @@ test('only eligible ambient QQ turns read public state, obey manual mood and sta
   emit(0,3803,[bot(0)],'一起画画吗？',guest)
   await wait(()=>sends.length===1)
   await idle()
-  assert.doesNotMatch(prompts[1].system,/精力充沛|自己想接哪一点/)
+  assert.doesNotMatch(prompts[1].system,/精力充沛|很想分享的新东西/)
   roster.change('mind',{id,version:roster.mindVersion(id),op:'mood',mood:'playful'},'')
   emit(0,3804,[],'有人喜欢这张图吗？',guest)
   await wait(()=>prompts.length===3)
   await idle()
-  assert.match(prompts[2].system,/语气参考 "playful"/)
-  assert.doesNotMatch(dialogue(prompts[2]),/语气参考|playful/)
+  assert.match(prompts[2].system,/语气参考 俏皮/)
+  assert.doesNotMatch(dialogue(prompts[2]),/语气参考|playful|俏皮/)
   assert.deepEqual(reads,[id])
   const toggle=enabled=>roster.change('mind',{id,version:roster.mindVersion(id),op:'emotion',enabled},'')
   toggle(false)
   emit(0,3805,[],'大家晚上有空吗？',guest)
   await wait(()=>prompts.length===4)
   await idle()
-  assert.doesNotMatch(prompts[3].system,/语气参考|playful/)
+  assert.doesNotMatch(prompts[3].system,/语气参考|playful|俏皮/)
   assert.deepEqual(reads,[id])
   toggle(true)
   roster.groupExpression=()=>({mood:'calm',manual:false})
@@ -1762,9 +1789,10 @@ test('group Brain guidance is shared, a mood change preserves public turns and a
   assert.equal(dialogue(prompts[1]),[
     '【群聊历史】','#1 [时间] 群友1对伙伴：你会玩这个吗?',
     '#2（回复 #1） [时间] 伙伴回复群友1：左边那个选项。',
+    '〔本轮发言人〕群友1，说了 #1。你最近已发 #2 → 群友1。',
     '','【当前群内发言】','[时间] 群友1：刚才说哪个选项？',
   ].join('\n'))
-  assert.match(prompts[1].system,/语气参考 "playful"/)
+  assert.match(prompts[1].system,/语气参考 俏皮/)
   memoryPolicy(roster,'paused')
   memoryPolicy(roster,'review')
   emit(0,3103,[bot(0)],'从头再来',guest)

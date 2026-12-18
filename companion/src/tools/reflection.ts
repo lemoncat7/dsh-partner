@@ -22,7 +22,7 @@ type Scope={sid:string;active:ReflectionInput;allowed:ReturnType<Roster['capabil
 export function reflectionTool(engine:AnimaRuntime|undefined,valid:(sid:string,turn:NativeTurn)=>boolean,access:ToolAccess<Scope>) {
   const native=!!engine?.enabled
   return scopedTool(access,{
-    name:toolNames.reflect,title:'整理相处感受',output:'string',denied:'只能用于当前伙伴的主会话。',
+    name:toolNames.reflect,title:'整理相处感受',denied:'只能用于当前伙伴的主会话。',
     description: native
       ? '按当前伙伴设定和本轮用户原话，提交一次简短意图和自身情绪。quote 必须逐字连续。没有依据的关系变化为零，拒绝、玩笑或纠正不代表关系受损。仅在明确要求记住或更新时给出 fact 和 key。不能记录凭据、临时任务、他人的话或虚构内容。'
       : '根据人物设定、彼此关系和当轮语境判断伙伴自己的反应。有明确依据时才记录明显的心情变化，或提出值得保留的用户原话。quote 必须是本轮用户原话中的连续短句。不要引用密码、他人、虚构、临时情绪或操作指令。mood 不照抄用户的情绪，不因玩笑、拒绝或纠正推断关系受损。kind 仅提出待用户确认的记忆。普通对话无需调用，不能修改好感度。每轮至多一次。',

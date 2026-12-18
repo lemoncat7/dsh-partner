@@ -6,6 +6,7 @@ import type { NotifyResult } from '../channel-notify.js'
 import type { Connection } from '../channel-store.js'
 import type { ChannelAnswer, ChannelAttachment, Incoming, QQSticker, Transport } from '../channel-types.js'
 import { receiptHash } from '../private-recovery.js'
+import { fileType } from '../task-reply.js'
 import type { Roster } from '../roster.js'
 import type { TtsService } from '../tts/index.js'
 import { VoiceTurn } from '../voice/turn.js'
@@ -20,18 +21,22 @@ type Route={
 }
 type Presentation={next:Transport|undefined;sticker:QQSticker|undefined}
 
+function sendQueue() {
+  let tail=Promise.resolve()
+  return <T>(send:()=>Promise<T>)=>{
+    const batch=tail.then(send)
+    tail=batch.then(()=>{},()=>{})
+    return batch
+  }
+}
+
 // The same socket owns foreground replies, completed work and notices. Only
 // ready batches join this queue. Waiting for a model never blocks a send.
 export class ChannelOutbox {
-  private tail:Promise<void>=Promise.resolve()
+  private readonly enqueue=sendQueue()
+  private readonly qqResults=sendQueue()
   constructor(private readonly ctx:Context,private readonly roster:Roster,
     private readonly config:()=>Connection,private readonly root='') {}
-
-  private enqueue<T>(send:()=>Promise<T>) {
-    const batch=this.tail.then(send)
-    this.tail=batch.then(()=>{},()=>{})
-    return batch
-  }
 
   // The current incoming envelope is the only return address. Synthesis
   // happens outside the queue so waiting on a provider never blocks chat.
@@ -65,23 +70,28 @@ export class ChannelOutbox {
     })
   }
 
-  // All replies use the same transport boundary. Keep QQ group and direct
-  // lanes independent. A text or notice must never split an upload batch.
-  send(route:Route,answer:ChannelAnswer,presentation?:Presentation) {
-    const attachments=channelDefinitions[this.config().channel].attachments && !route.event.groupId
+  // OneBot correlates each reply independently. A slow private completion
+  // must not hold up new conversation. Keep iLink uploads serialized.
+  send(route:Route,answer:ChannelAnswer,presentation?:Presentation,completion=false) {
+    const attachments=!route.event.groupId && channelDefinitions[this.config().channel].attachments
     const run=()=>this.batch(route,answer,attachments,presentation)
+    if (completion && !route.event.groupId && this.config().channel==='qq') return this.qqResults(run)
     return attachments?this.enqueue(run):run()
   }
 
-  private async batch(route:Route,answer:ChannelAnswer,attachments:boolean,presentation?:Presentation) {
+  private async batch(route:Route,answer:ChannelAnswer,attachments:boolean|'images',presentation?:Presentation) {
     const {link,event,signal,guard,segmented}=route
     signal.throwIfAborted()
     // A plain, immediate chat frame enters the transport's guarded send
     // directly. Check standalone turns and queued batches before staging.
     if (!presentation || attachments) guard()
-    const names=answer.files??[]
-    const upload=attachments && !!names.length
-    const text=deliveryText(this.root,answer.reply,names,upload)
+    const originals=answer.files??[]
+    const names=attachments==='images'?originals.filter(path=>fileType(path)==='图片'):originals
+    const upload=!!attachments && !!names.length
+    // Remove links to every local result, including files kept in DSH.
+    let text=deliveryText(this.root,answer.reply,originals,upload)
+    if (upload && names.length<originals.length)
+      text=[text,'其余附件请在 DSH 主会话中查看。'].filter(Boolean).join('\n')
     const send=(files?:readonly ChannelAttachment[])=>link.send(event,text,signal,guard,
       presentation?.next,segmented,files,presentation?.sticker)
     if (upload) {
@@ -91,7 +101,7 @@ export class ChannelOutbox {
           // Verify every staged byte before sending even the first bubble.
           if (files.length!==answer.resendHashes.length || files.some((file,i)=>file.contentHash!==answer.resendHashes![i]))
             throw new ChannelDeliveryError('原附件已经变化，未发送。')
-        } else this.remember(event,names,files)
+        } else if (this.config().channel==='wechat') this.remember(event,names,files)
         return send(files)
       })
       return
@@ -123,7 +133,7 @@ export class ChannelOutbox {
     void completion.then(async answer=>{
       const text=event.groupId?deliveryText(this.root,answer.reply,answer.files??[],false):undefined
       if (text!==undefined && !group?.safe(text)) throw Error('群回复不可公开')
-      await this.send(route,text===undefined?answer:{reply:text})
+      await this.send(route,text===undefined?answer:{reply:text},undefined,true)
       status('后台任务结果已送达')
       if (group && text!==undefined && !signal.aborted && !answer.reply.startsWith('【DSH 状态】')) {
         // Losing an in-memory context hint cannot undo a confirmed delivery.

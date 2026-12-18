@@ -1,4 +1,5 @@
 import { DirectDispatcher } from '../../../src/channels/direct/dispatcher.js'
+import { ReplyQueue } from '../../../src/core/reply-queue.js'
 import { ownerAudience, type ChannelDelivery, type OwnerBinding } from '../account-memory.js'
 import { channelDefinitions } from '../channel-adapters/definition.js'
 import { tracksGroup, type QQListener } from '../channel-follow.js'
@@ -14,6 +15,7 @@ export interface LiveStatus {
   status:'starting'|'running'|'stopped'|'error'
   message:string
   directMessage?:string
+  directResult?:string
   candidate?:string
 }
 
@@ -22,9 +24,9 @@ export interface LiveStatus {
 export class ChannelInbox {
   private readonly lanes
   constructor(private readonly config:Connection,private readonly signal:AbortSignal,
-    private readonly state:LiveStatus,private readonly current:()=>Current) {
+    private readonly state:LiveStatus,private readonly current:(group?:string)=>Current) {
     if(channelDefinitions[config.channel].groups) this.lanes={
-      group:new DirectDispatcher(signal,()=>{state.message='群聊处理失败，请检查渠道状态'}),
+      group:new ReplyQueue<void>(),pending:new Set<string>(),
       direct:new DirectDispatcher(signal,()=>{state.directMessage='私聊处理失败，请检查渠道状态'}),
     }
   }
@@ -43,30 +45,44 @@ export class ChannelInbox {
         await respond(event)
         continue
       }
-      const lane=event.groupId?lanes.group:lanes.direct
-      if (lane.has(event.id)) continue
-      const received=this.current().groupEpoch
-      if (!event.groupId) await lane.waitForCapacity()
-      try {
-        lane.enqueue([event.id],'queue',async()=>{
-          let active=this.current()
-          if (event.groupId) {
-            // A different account may be relaying a turn into this lane.
-            while (active.groupServing) {
-              await active.groupServing
-              signal.throwIfAborted()
-              active=this.current()
-            }
-            if (received!==active.groupEpoch || active.config.groupReplies===false) return
-          } else if (!active.config.allowDirect || (event.receivedAt??0)<active.allowedAt) return
+      const group=event.groupId
+      if (!group) {
+        if(lanes.direct.has(event.id))continue
+        await lanes.direct.waitForCapacity()
+        lanes.direct.enqueue([event.id],'queue',async()=>{
+          const active=this.current()
+          if (!active.config.allowDirect || (event.receivedAt??0)<active.allowedAt) return
           signal.throwIfAborted()
           await respond(event)
         })
-      } catch (error) {
-        // Dropping excess chatter must not suspend private reception.
-        if (!event.groupId || signal.aborted) throw error
-        state.message='群聊消息积压，部分消息未接话。私聊仍可用。'
+        continue
       }
+      if(lanes.pending.has(event.id))continue
+      if(lanes.pending.size>=100){
+        state.message='群聊消息积压，部分消息未接话。私聊仍可用。'
+        continue
+      }
+      // One active reply per room, including transport confirmations. A
+      // queued opportunity to join in can yield to a directed message.
+      const received=this.current(group).groupEpoch
+      const ambient=event.attention?.trigger==='ambient'
+      const kind=event.wakeOnly || (ambient && event.media && event.senderId===config.senderId)
+        ?'ordered':ambient?'ambient':'direct'
+      lanes.pending.add(event.id)
+      void lanes.group.enqueue(group,kind,String(received),async()=>{
+        signal.throwIfAborted()
+        let active=this.current(group)
+        while(active.groupServing){
+          // Another local companion may be handing off in this room.
+          await active.groupServing
+          signal.throwIfAborted()
+          active=this.current(group)
+        }
+        if(received!==active.groupEpoch || active.config.groupReplies===false)return
+        await respond(event)
+      },()=>{}).catch(()=>{
+        if(!signal.aborted)state.message='群聊处理失败，请检查渠道状态'
+      }).finally(()=>lanes.pending.delete(event.id))
     }
   }
 }

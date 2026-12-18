@@ -100,8 +100,8 @@ test('Bilibili discovery can execute directly with normal grants and return all 
   calls.length=0
   const sql=t.mock.method(db,'prepare')
   const work={partner:id,bilibili:b.grant(id),valid:()=>true,signal:signal()}
-  const {tool,guidance}=bilibiliTool(()=>work)
-  assert.match(guidance,/operation=hot/)
+  const tool=bilibiliTool(()=>work)
+  assert.match(tool.guidance,/tool=bilibili.*action:"call",operation:"hot",params:\{\}/)
   const run=args=>tool.execute(args,{agent:{},signal:signal()})
   answers.set('/x/web-interface/popular',()=>response({list:[
     {title:'日落',bvid:bv,owner:{mid:uid,name:'小柠',face:'https://example.com/avatar.png'},stat:{view:100}},
@@ -131,7 +131,7 @@ test('Bilibili tool drops public results if the grant expires while waiting for 
   const {b,save,answers}=await fixture(t)
   await save({enabledActions:['hot']})
   const work={partner:id,bilibili:b.grant(id),valid:()=>true,signal:signal()}
-  const {tool}=bilibiliTool(()=>work)
+  const tool=bilibiliTool(()=>work)
   const start=Promise.withResolvers(),finish=Promise.withResolvers()
   answers.set('/x/web-interface/popular',async()=>{
     start.resolve()
@@ -150,8 +150,8 @@ test('scope and schemas reject invalid actions, identities, stale revisions and 
   const view=await save({privateActions:true,enabledActions:['video','like','user_videos','hot']})
   const work={partner:id,bilibili:b.grant(id),valid:()=>true,signal:signal()}
   const entry=bilibiliTool(()=>work)
-  const run=(action,operation,params)=>entry.tool.execute({action,operation,params},{agent:{},signal:signal()})
-  assert.equal(entry.tool.name,'companions_bilibili')
+  const run=(action,operation,params)=>entry.execute({action,...(operation && {operation}),...(params && {params})},{agent:{},signal:signal()})
+  assert.equal(entry.name,'bilibili')
   assert.equal((await run('list')).actions.some(a=>a.id==='like'),false)
   assert.equal((await run('describe','video_info')).operation,'video')
   await assert.rejects(run('call','like',{status:true,bvid:bv}),/授权/)
@@ -385,7 +385,7 @@ test('disabling autonomous actions while an idle decision is pending prevents su
   assert.ok(!calls.some(([,o])=>o.method==='POST'))
 })
 
-test('existing idle scheduler offers the B station option at the next interval only, never on a manual run',async t=>{
+test('manual idle trials can browse B station read-only and the next scheduled visit still runs',async t=>{
   const {b,save,calls}=await fixture(t)
   let now=Date.UTC(2026,11,15,10,0)
   t.mock.method(Date,'now',()=>now)
@@ -412,8 +412,9 @@ test('existing idle scheduler offers the B station option at the next interval o
   }
   edit('run')
   await wait()
-  assert.equal(calls.length,0)
-  assert.doesNotMatch(prompts[0].system,/bilibili/)
+  assert.equal(activity().status,'done')
+  assert.match(prompts[0].system,/bilibili/)
+  assert.equal(activity().items[0].source.url,'https://www.bilibili.com/video/'+bv)
   detach()
   now+=3_600_000
   detach=start()
@@ -423,7 +424,7 @@ test('existing idle scheduler offers the B station option at the next interval o
   assert.equal(activity().status,'done')
   assert.equal(activity().items[0].kind,'bilibili')
   assert.equal(activity().items[0].delivery,undefined)
-  assert.equal(calls.filter(([p])=>p.endsWith('/popular')).length,1)
+  assert.equal(calls.filter(([p])=>p.endsWith('/popular')).length,2)
 })
 
 test('restart keeps pending writes ambiguous and prevents duplicate sends without reusing live grants',async t=>{
@@ -489,4 +490,27 @@ test('image publication uses a role-local staged file, distinguishes queue accep
   assert.equal(calls.filter(([p])=>p.endsWith('create/dyn')).length,1)
   assert.ok(!JSON.stringify(done).includes(workspace))
   b.close()
+})
+
+test('autonomous Bilibili search is opt-in and read-only even with public interaction grants',async t=>{
+  const {b,login,save,answers,calls}=await fixture(t)
+  await login()
+  await save({autonomousActions:true,privateActions:true,enabledActions:['search','like','comment']})
+  assert.deepEqual(b.grant(id,true).actions,['search'])
+  await save({autonomousActions:true,privateActions:true,enabledActions:['search','hot','like','comment']})
+  answers.set('/x/web-interface/nav',()=>response({wbi_img:{
+    img_url:'https://example.com/'+'a'.repeat(32)+'.png',sub_url:'https://example.com/'+'b'.repeat(32)+'.png',
+  }},-101))
+  answers.set('/x/web-interface/wbi/search/type',()=>response({result:[{title:'<em class="keyword">日落</em>',bvid:bv}]}))
+  const {input,prompts,submitted}=choice(1)
+  const grant=b.grant(id,true)
+  const result=await idleBilibili(grant,input,signal(),'日落')
+  assert.equal(result.kind,'biliSearch')
+  assert.equal(result.source.title,'日落')
+  assert.equal(result.source.url,'https://www.bilibili.com/video/'+bv)
+  const hot=await idleBilibili(grant,{...input,readOnly:true},signal())
+  assert.equal(hot.kind,'bilibili')
+  assert.equal(prompts.length,1)
+  assert.equal(submitted.length,0)
+  assert.ok(!calls.some(([,o])=>o.method==='POST'))
 })

@@ -39,6 +39,29 @@ test('group backlog never stalls private dispatch and stale groups do not resume
   assert.deepEqual(received,['ok','new'])
 })
 
+test('busy rooms protect directed turns until delivery, prioritize callers and leave other rooms free',async()=>{
+  const config={channel:'qq',allowDirect:true,senderId:'owner'}
+  const inbox=new ChannelInbox(config,timeout(),{},()=>({config,groupEpoch:0}))
+  const work=Promise.withResolvers(),received=[]
+  const submit=(...rows)=>inbox.receive(rows,async event=>{
+    received.push(event.id)
+    if(event.id==='first')await work.promise
+  })
+  const ambient=id=>({...group(id),senderId:'guest',attention:{trigger:'ambient',addressed:false}})
+  await submit(ambient('first'))
+  await tick()
+  await submit(ambient('older'),ambient('later'))
+  await submit(group('direct'),group('direct'),{...group('other'),groupId:'second'},ambient('chatter'),group('next'))
+  await tick()
+  assert.deepEqual(received,['first','other'])
+  work.resolve()
+  await tick()
+  assert.deepEqual(received,['first','other','direct','next'])
+  await submit(ambient('fresh'))
+  await tick()
+  assert.equal(received.at(-1),'fresh')
+})
+
 test('unbound login can select a candidate but cannot start a turn, private-only channels remain ordered',async()=>{
   const state={},received=[]
   const accept=async event=>{received.push(event.id)}

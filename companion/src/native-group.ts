@@ -1,85 +1,59 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { GenerateOptions, LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmRuntime, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { NativeGroup } from './channel-types.js'
 import type { GroupLinks } from './group-links.js'
-import { channelPrompt, channelReply, publicPersona } from './channel-reply.js'
-import { mayListen } from './group-dialogue.js'
+import { channelPrompt, textReply, publicPersona } from './channel-reply.js'
+import { groupContent, mayListen, type GroupContent } from './group-dialogue.js'
+import { groupSystem } from './model-system.js'
+import { ConversationFailure } from './model-text.js'
+import { confirmation } from './model-stream.js'
 import { stickerStream } from './qq-expression.js'
 import { groupReplyCheck } from './memory.js'
 import { runNativeTurn } from './native-direct.js'
 
 type Job=Parameters<NativeGroup>[0]
 
-// The full group context is useful for conversation, but only the verified
-// speaker's own exchange can resolve "do that in the background".
-export function ownerThread(input:Job['input']) {
-  if(!input.group?.fromOwner || input.previous)return []
-  const {attention}=input
-  if(!attention)return input.follow?[input.follow.prompt,input.follow.reply]:
-    (input.recentGroup??[]).filter(item=>item.name===input.entry.name).flatMap(item=>[item.prompt,item.reply])
-  const {timeline,peer,context}=attention
-  if(!peer || !timeline || timeline.length+1!==context.length)return []
-  const lines:string[]=[]
-  for(let i=timeline.length-1;i>=0 && lines.length<6;i--){
-    const row=timeline[i]!
-    if(row.actor!==peer)continue
-    if(row.target==='other' || row.target==='unknown')break
-    lines.unshift(context[i+1]!)
-  }
-  return lines
-}
-
-// Only the display alias and the verified trigger belong in the transcript
-// heading. A model deciding to join the conversation is not a QQ mention.
-function groupHeading({origin,input}:Job,name:string,repeat:boolean) {
-  const author=origin.member?'群友':'我'
-  const trigger=input.group?.trigger ?? input.attention?.trigger ??
-    (input.previous?'relay':input.follow?'follow':input.attention?.addressed===false?'ambient':'mention')
-  switch (trigger) {
-    case 'check-name':return author+'发言 · '+name+'回应'
-    case 'ambient':return author+'发言 · '+name+'主动接话'
-    case 'ordinary':return author+'发言 · '+name+'回应'
-    case 'name':return author+'点名了'+name
-    case 'reply':return author+'引用了'+name+'的消息'
-    case 'continuation':
-    case 'follow':return author+'和'+name+'继续聊'
-    case 'relay':return name+'接力回应'
-    case 'mention':return repeat?'继续回应 · @'+name:author+' → @'+name
+// Keep speaker permissions separate from admission. The group agent runs
+// the turn and owns its model, retries, usage and public transcript. Buffer
+// untrusted text until the public reply and optional sticker are validated.
+async function* guestReply(llm:LlmRuntime,options:GenerateOptions,input:Job['input'],
+  request:NonNullable<ReturnType<typeof channelPrompt>>,signal:AbortSignal,guard:()=>void):AsyncGenerator<StreamChunk>{
+  let usage:TokenUsage|undefined
+  try {
+    const answer=textReply(llm,options,input,request,signal,{usage:value=>{usage=value}}).then(text=>{
+      signal.throwIfAborted()
+      guard()
+      if(!text && !mayListen(input))throw Error('群回复不可用')
+      return text
+    })
+    yield* confirmation(answer,()=>usage)
+  } catch(error){
+    if(!(error instanceof ConversationFailure))throw error
+    if(usage)yield {type:'usage',usage}
+    yield error.finish
   }
 }
 
-// A community member, relay or repeated reply has no authority to
-// execute actions. Validate the entire public response before yielding it
-// to the host. The model's decision envelope never enters the transcript.
-async function* publicReply(ctx:Context,job:Job,options:GenerateOptions,signal:AbortSignal):AsyncGenerator<StreamChunk>{
-  const text=job.prepared??await channelReply(ctx,job.input,signal,options)
-  signal.throwIfAborted()
-  job.guard()
-  if(!text || !groupReplyCheck(job.input.identity)(text))throw Error('群回复不可用')
-  yield {type:'block-start',index:0,blockType:'text'}
-  yield {type:'text-delta',index:0,text}
-  yield {type:'block-end',index:0,block:{type:'text',text}}
-  yield {type:'finish',reason:{kind:'stop'}}
-}
-
-// Preserve the group session's model, host instructions, tool schemas and
-// approvals. Never replay the session's local-only browser discussion, old
-// tool data, another group's messages or unverified speaker instructions.
-function ownerReply(llm:LlmRuntime,job:Job,options:GenerateOptions,signal:AbortSignal,index:number,guidance?:string){
+function groupStream(llm:LlmRuntime,job:Job,options:GenerateOptions,signal:AbortSignal,
+    index:number,body:GroupContent,owner:boolean,guidance?:string) {
   const {sessionId:_id,toolHistory:_history,messages,...settings}=options
-  const projection=channelPrompt(job.input,options.provider,options.model,true)
+  const instructions=[guidance,job.voice && !job.voice.closed &&
+    '群语音只能说适合公开的内容，不能发送本地音频文件。'].filter(Boolean).join('\n')
+  const projection=channelPrompt(job.input,options.provider,options.model,owner,instructions,body)
   if(!projection)throw Error('群消息不适合公开')
+  if(!owner)return guestReply(llm,options,job.input,projection,signal,job.guard)
+  // The original agent can use tools only for the bound sender. Preserve
+  // this turn's tool loop, without replaying earlier DSH history or local chat.
   const current=messages.slice(index+1).filter(message=>{
     if(message.role==='assistant'||message.role==='tool')return true
     if(message.role!=='user'||!message.source||'principal' in message.source)return false
     return ['skill-invocation','skill-catalog','time-context','latest-reminder','agent-instructions'].includes(message.source.kind)
   })
   const stream=llm.stream({...settings,signal,
-    system:[options.system,projection.system,guidance,job.voice && !job.voice.closed &&
-      '群语音只能说适合公开的内容，不能发送本地音频文件。'].filter(Boolean).join('\n'),
-    messages:[...messages.filter(m=>m.role==='system'),...projection.messages,...current]})
-  return job.input.stickers || mayListen(job.input) ? stickerStream(stream,job.input.stickers):stream
+    system:[options.system,projection.system].filter(Boolean).join('\n'),
+    messages:[...groupSystem(messages),...projection.messages,...current]})
+  return job.input.stickers || job.input.collection || mayListen(job.input) ? stickerStream(stream,job.input.stickers,job.input.collection):stream
 }
 
 export async function nativeGroupTurn(ctx:Context,links:GroupLinks,session:SessionId,job:Job,
@@ -93,25 +67,27 @@ export async function nativeGroupTurn(ctx:Context,links:GroupLinks,session:Sessi
       throw Error('群会话或授权已变更')
   }
   guard()
-  const actor=links.resolve(session)?.members.find(m=>m.id===origin.partner)
-  if(!actor || input.audience!=='group' || input.prompt!==origin.prompt)throw Error('群聊成员已变更')
-  const heading=groupHeading(job,actor.name,repeat)
-  const text=repeat?heading:heading+'\n'+origin.prompt
-  const owner=!repeat && !origin.member && !input.previous && !job.prepared
-  const allowSilence=owner && mayListen(input)
+  const members=links.resolve(session)?.members
+  const actor=members?.find(m=>m.id===origin.partner)
+  if(!actor || input.audience!=='group' || input.prompt!==origin.prompt || !input.prompt.trim() ||
+      input.prompt.length>16000 || input.identity.enabled===false)throw Error('群聊成员或输入已变更')
+  const owner=!repeat && !origin.member && !input.previous
+  const body=groupContent(input,owner,Date.now(),members && members.length>1?actor.name:undefined)
+  if(!body)throw Error('群消息不适合公开')
+  const allowSilence=mayListen(input)
   let routed=false
-  const turn=await runNativeTurn(ctx,session,{signal,guard,digest,status,text,channel:'qq-group',
-    ...(!repeat && job.inbound && {inbound:job.inbound}),
+  const turn=await runNativeTurn(ctx,session,{signal,guard,digest,status,text:body.text,allowSilence,channel:'qq-group',
+    ...(!repeat && job.inbound && {inbound:job.inbound,...(job.collection && {collection:job.collection})}),
     ...(owner && {
-      partner:origin.partner,publicPersona:publicPersona(input),voice:job.voice,allowSilence,
+      partner:origin.partner,groupPrompt:input.prompt,publicPersona:publicPersona(input),voice:job.voice,
       ...(input.group?.fromOwner && {verifiedGroupOwner:true as const}),
     }),
-    bind(match,route,media){
+    bind(match,route,media,text){
       if(links.incoming.has(session))throw Error('群会话正在处理其他消息')
-      const projected={...job,input:{...input,...media}}
+      const projected={...job,guard,input:{...input,...media}}
+      const submitted={...body,text}
       if(route?.verifiedGroupOwner){
         route.groupOwner=JSON.stringify([origin.groupId,origin.accountId,origin.senderId])
-        if(input.attention?.addressed!==false)route.ownerThread=ownerThread(input)
       }
       links.incoming.set(session,(llm,options)=>{
         const id=match()
@@ -120,10 +96,7 @@ export async function nativeGroupTurn(ctx:Context,links:GroupLinks,session:Sessi
         const index=options.messages.findIndex(m=>m.role==='user' && m.id===id)
         if(index<0)throw Error('无法确认群消息来源')
         const active=options.signal?AbortSignal.any([signal,options.signal]):signal
-        // A single group message can address multiple bots. Only the
-        // first one can act on it, the others contribute public text.
-        const stream=owner ? ownerReply(llm,projected,options,active,index,route?.toolGuidance)
-          : publicReply(ctx,projected,options,active)
+        const stream=groupStream(llm,projected,options,active,index,submitted,owner,route?.toolGuidance)
         routed=true
         return stream
       })

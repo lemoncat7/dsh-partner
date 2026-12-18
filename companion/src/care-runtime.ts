@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { AgentDefaultModelConfig } from '@deepseek-ai/dsh-agent-default-model'
 import type { CareLetter } from './life.js'
 import { canStoreExchange } from './memory.js'
+import { replyInstructions } from './reply-style.js'
 import type { Roster } from './roster.js'
 
 type Job = NonNullable<ReturnType<Roster['nextLetter']>>
@@ -13,7 +14,7 @@ export function privatePersona(job:Pick<Job,'identity'|'entry'>) {
   const safe=(text?:string)=>text && canStoreExchange(text)?text:undefined
   return {名字:safe(entry.name),性格:safe((i.roleText || entry.bio)?.slice(0,1800)),
     称呼:safe(i.address),关系:safe(i.initialRelation?.slice(0,300)),语气:safe(i.voice?.slice(0,300)),
-    表达偏好:safe(i.chatStyle?.slice(0,300)),约定:safe(i.boundary?.slice(0,300))}
+    表达偏好:safe(replyInstructions(i)?.slice(0,300)),约定:safe(i.boundary?.slice(0,300))}
 }
 
 export function safeLetter(text:string) {

@@ -149,3 +149,18 @@ test('uninstalled, installing or closed runtimes never return stale public guida
   assert.equal(await result,'')
   assert.equal(runtime.guidance,undefined)
 })
+
+test('trial instructions stay out of shared guidance and never create a prepared turn',async()=>{
+  const calls=[]
+  const rt=fixture(async data=>{
+    calls.push(data)
+    return {ok:true,guidance:data.replyInstructions||'default'}
+  })
+  assert.equal(await rt.publicGuidance(),'default')
+  for(const draft of ['A','B','A'])assert.equal(await rt.trialGuidance(draft),draft)
+  assert.equal(await rt.trialGuidance(),'default')
+  assert.equal(await rt.publicGuidance(),'default')
+  assert.deepEqual(calls,[{op:'public-guidance'},...['A','B','A'].map(replyInstructions=>({op:'trial-guidance',replyInstructions}))])
+  assert.equal(rt.turns.size,0)
+  rt.close()
+})

@@ -1,4 +1,4 @@
-import { current, byPriority, groupCheck, type GroupIdentity, type Note, type Policy } from './memory.js'
+import { current, byPriority, groupCheck, sharedNoteAllowed, styleValue, type GroupIdentity, type Note, type Policy } from './memory.js'
 import { isPlatform, type Platform } from './channel-adapters/definition.js'
 
 // A DSH roster has one owner. A trusted channel binding aliases its verified
@@ -44,7 +44,8 @@ const projections = new WeakMap<Note, {kind:string; text:string}>()
 function project(note: Note) {
   let value = projections.get(note)
   if (!value) {
-    value = Object.freeze({kind:note.style?'style':note.kind,text:note.text})
+    const style=note.style ? styleValue(note) : note.text
+    value = Object.freeze({kind:note.style?'style':note.kind,text:typeof style==='string'?style:JSON.stringify(style)})
     projections.set(note,value)
   }
   return value
@@ -53,6 +54,6 @@ export function channelMemories(notes: Note[], policy: Policy, audience: Audienc
   if (policy === 'paused' || (audience !== 'direct' && audience !== 'group')) return []
   const allowed = audience==='group' ? groupCheck(identity) : undefined
   return notes.filter(n=>n.status === 'active' && current(n,now) &&
-    (!allowed || (n.groupAllowed === true && allowed(n.text,n.kind))))
+    (!allowed || (n.groupAllowed === true && sharedNoteAllowed(n,allowed))))
     .sort(byPriority).map(project)
 }

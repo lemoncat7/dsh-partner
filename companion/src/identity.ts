@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { nativeContext, propose, validReflectionQuote, type NativeTurn } from './anima-reflection.js'
+import { nativeContext, relationshipGuidance, type NativeTurn } from './anima-reflection.js'
 import type { AnimaRuntime } from './anima-runtime.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { SessionTools } from './scoped-tool.js'
-import { toolNames } from './tools/names.js'
 import { reflectionTool, type ReflectionInput } from './tools/reflection.js'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
@@ -15,15 +14,16 @@ import type { Entry } from './shared-state.js'
 import type { Roster } from './roster.js'
 import { canStoreExchange, safeInput } from './memory.js'
 import type { BrainResult } from './mind.js'
-import { currentCue, distress, reportedInput } from './attunement.js'
+import { currentCue, reportedInput } from './attunement.js'
 import { registerTurnObserver } from './turn-observer.js'
+import { stickerStream } from './qq-expression.js'
 import { hostLlm } from './host-llm.js'
-import { backgroundActive, turnOutputs, turnPersonas, workRoutes } from './work-route.js'
-import { mentionsBackground } from './background-request.js'
-import { appreciation, conversational, firstText, greeting, recentTask, smallTalk, spokenHistory, withoutNotices } from './conversation-input.js'
+import { currentToolCatalog } from './model-system.js'
+import { deliveryPersonas, turnOutputs, turnPersonas, workRoutes } from './work-route.js'
+import { taskContext, spokenHistory } from './conversation-input.js'
 import { habitRequest } from './habits.js'
-import { expectsConcern } from './concern-tool.js'
-import { conversationTime, historyTimes, lastMainExchange, replyTimes } from './conversation-time.js'
+import { localReplyStyle } from './reply-style.js'
+import { conversationTime, lastMainExchange, messageTimes } from './conversation-time.js'
 
 const fields = [
   ['roleText', '人物设定', 48000],
@@ -38,7 +38,7 @@ const fields = [
 // Preserve old greetings for round trips, but never inject them. A group
 // description is opt-in and must not override a private persona either.
 const storedFields = [...fields, ['greeting','旧问候',1000], ['groupPersona','群聊人设',400]] as const
-const switches = ['enabled','narration','segmentedReplies','stickersEnabled','shortVoiceReplies','forceBackground'] as const
+const switches = ['enabled','narration','segmentedReplies','stickersEnabled','shortVoiceReplies','forceBackground','chatStyleEnabled'] as const
 const lengths = { adaptive: '', short: '日常对话优先短句', balanced: '日常对话自然简洁', rich: '适合时展开细节' }
 export interface Lore { title: string; keywords: string[]; content: string; enabled: boolean }
 type Identity = Partial<Record<(typeof storedFields)[number][0], string> & Record<typeof switches[number], boolean>> &
@@ -103,13 +103,14 @@ export function roleDescription(entry: Entry, identity: Identity = {}, withTools
   if (!identity.roleText && entry.role && entry.role !== entry.name && entry.role !== '新伙伴') details.push('身份：' + entry.role)
   if (!identity.roleText && entry.bio) details.push('简介：' + entry.bio)
   for (const [key, label] of fields) {
+    // The SDK applies the private preference once, independently of persona.
+    if (key==='chatStyle') continue
     if (identity[key]) details.push(label + '：' + identity[key])
   }
-  details.push('性格体现在你对眼前这件事的反应里。名字和关系以设定和本人更正为准。')
-  details.push('角色设定描述性格、兴趣和想象。实际经历看记录，任务进度看回执，完成和对方收到是两件事。')
+  details.push('按人物的年纪、性格和习惯说话。关系设定只说明彼此的身份。实际经历看记录，任务进度看回执，完成和对方收到是两件事。')
   if (identity.length && lengths[identity.length]) details.push(lengths[identity.length] + '，以当前明确要求为准。')
   if (identity.segmentedReplies) details.push(segmentGuidance)
-  if (withTools && identity.forceBackground!==false) details.push('预计耗时的任务通过 '+toolNames.background+' 直接交给后台。普通短任务前台最多执行三次工具，生图和超出次数的调用由同伴接手。不要轮询、重复执行或自行宣布已启动。')
+  if (withTools && identity.forceBackground!==false) details.push('生图直接调用 generate_image。前两次短工具调用在前台，第 3 次起和生图自动转后台。不要轮询、重复执行或自行宣布已启动。')
   if (withTools) details.push('用 generate_image 画你自己时（包括合影、续画和自由创作中你决定画自己时），在 referenceImages 中写 "companion:card" 表示使用你的卡面。其他人物、纯场景或要求不用参考图时不要写。用户的参考照只由系统按本轮明确要求提供。不要猜路径。若工具要求补齐 referenceImages，请保持顺序按提示重试。不要在回复中展示参考图路径。')
   if (identity.narration === false) details.push('避免动作和心理旁白。')
   if (identity.stickersEnabled || identity.shortVoiceReplies) {
@@ -117,7 +118,7 @@ export function roleDescription(entry: Entry, identity: Identity = {}, withTools
     details.push('表达偏好包括' + media.join('、') + '。只有当前用户明确需要且宿主提供相应功能时才使用，否则用文字，不能编造已发送或已收藏。')
   }
   if (withTools) details.push('只使用本伙伴在工作区内的 ./' + entry.id + '/ 存放个人资料。请勿查阅其他伙伴目录或插件内部数据库。')
-  details.push('当下的明确要求、纠正和边界优先于旧印象和心情。拿不准就留余地，别替对方下结论。无需固定追问或建议，不播报分析、心情分数或改进计划。')
+  details.push('尊重对方当下的表达、更正和边界，不披露内部记录或分数。')
   return details.join('\n')
 }
 
@@ -136,6 +137,7 @@ export function world(lore: Lore[], input: string) {
   return lines.join('\n')
 }
 
+type LiveFrame={spoken:ReturnType<typeof spokenHistory>;pending:boolean}
 interface ActiveInput extends ReflectionInput {
   hostStarted?:boolean
   times?:ReadonlyMap<string,number>
@@ -143,6 +145,7 @@ interface ActiveInput extends ReflectionInput {
   qqStyle?:string
   localOnly?:boolean
   admitted?: boolean
+  messageId?: string
   delivered?: boolean
   signal?: AbortSignal
   continuity?: ReturnType<Roster['nativeWindow']>
@@ -167,6 +170,7 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
   function valid(sid:string, turn:NativeTurn) {
     const binding = linked(sid)
     return !stopped && binding?.id===turn.id && binding.text===turn.persona &&
+      binding.replyInstructions===turn.replyInstructions &&
       store.mindVersion(turn.id)===turn.profile.version
   }
   async function prepare(sid:string, active:ActiveInput) {
@@ -178,11 +182,12 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
     if (!profile) return
     const result = await engine.prepare(binding.id, {
       request:randomUUID(), name:binding.name, persona:binding.chat.slice(0,16000),
+      replyInstructions:binding.replyInstructions,
       input:active.text, policy:profile.policy, emotion:profile.emotion, notes:profile.notes,
     })
-    return { ...result, profile, persona:binding.text }
+    return { ...result, profile, persona:binding.text,replyInstructions:binding.replyInstructions }
   }
-  function instructions(sid: string, active: ActiveInput, task=false,chat=false,spoken:ReturnType<typeof spokenHistory>['pairs']=[]) {
+  function instructions(sid: string, active: ActiveInput, task=false,frame?:LiveFrame) {
     const binding = linked(sid)
     if (!binding || inputs.get(sid)!==active) return ''
     const native = active.native && valid(sid,active.native) ? active.native : undefined
@@ -190,19 +195,23 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
     // different day, so it receives a fresh clock when the reply is composed.
     const now=Date.now()
     const zone=native?.profile.zone??binding.zone
-    const at=spoken.at(-1)?.at
-    const previous=at && at>0 && at<=now?at:lastMainExchange(native?.context,now)
+    const at=frame?.spoken.pairs.at(-1)?.at
+    const archived=native?.lastMainAt
+    const previous=Math.max(at && at>0 && at<=now?at:0,lastMainExchange(native?.context,now)??0,
+      archived && archived<=now?archived:0)
     const time=!task && conversationTime(zone,'main',previous,now)
+    const attunement=active.request?.attunement as {intent?:string}|undefined
     const memory = native
-      ? nativeContext(native,active.text,task || chat,{
+      ? nativeContext(native,active.text,task,{
           currentDate:time?time.date:null,now,
-          ...(!task && active.admitted && active.agent && {background:backgroundActive(active.agent)}),
-          hasRelationship:binding.hasRelationship,spoken,reflected:!!active.request || !!active.hint,
+          task,reaction:{mood:active.hint?.mood,intent:attunement?.intent},
+          ...(frame && {background:frame.pending,history:frame.spoken.aligned}),
+          reflected:!!active.request || !!active.hint,
         }) : store.context(binding.id,active.text)
     // A delayed task reply must not retain a revocable channel transcript.
-    return [task || chat?binding.chat:binding.text,world(binding.lore,active.text),memory,
-      !task && active.continuity?.context(),!task && active.qqStyle,active.admitted && time && time.text,
-      !native && time && historyTimes(zone,spoken,now)].filter(Boolean).join('\n')
+    return [task?binding.chat:binding.text,!native?.guidance && localReplyStyle(binding.replyInstructions),
+      world(binding.lore,active.text),memory,
+      !task && active.continuity?.context(),!task && active.qqStyle,active.admitted && time && time.text].filter(Boolean).join('\n')
   }
   const enrich = ctx.on('system-prompt/assemble', async (_, context, next) => {
     const view = await next()
@@ -230,7 +239,7 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
     }
     if (durable && context.session===session && context.agent && !active.times) {
       active.agent=context.agent
-      active.times=await replyTimes(session).catch(()=>new Map<string,number>())
+      active.times=await messageTimes(session).catch(()=>new Map<string,number>())
     }
     if (active.eligible && engine?.enabled) {
       active.pending ??= prepare(id, active).catch(()=>undefined)
@@ -244,66 +253,63 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
     else if (context.session===session && context.signal) active.signal=context.signal
     return view
   })
-  function takePersona(id:string,signal:AbortSignal|undefined,task=false,chat=false,spoken:ReturnType<typeof spokenHistory>['pairs']=[]) {
+  function takePersona(id:string,signal:AbortSignal|undefined,task=false,frame?:LiveFrame) {
     const active=inputs.get(id)
     if (!active?.admitted || !active.signal || active.signal!==signal || active.signal.aborted) return ''
-    const text=instructions(id,active,task,chat,spoken)
+    const text=instructions(id,active,task,frame)
     if (text) active.delivered=true
     return text
   }
   turnPersonas.set(ctx,(id,signal)=>takePersona(id,signal,true))
+  // This hook runs only inside the signed result turn. The preceding
+  // exchange can still be committing after DSH releases its foreground slot.
+  deliveryPersonas.set(ctx,async(sid,partner,input,signal)=>{
+    await saving.get(sid)
+    signal.throwIfAborted()
+    const binding=linked(sid)
+    if (stopped || binding?.id!==partner) return ''
+    const profile=engine?.enabled && store.brainProfile(partner)
+    const snapshot=profile && await engine?.deliveryContext?.(partner,binding.replyInstructions).catch(()=>undefined)
+    signal.throwIfAborted()
+    const current=linked(sid)
+    if (stopped || current?.id!==partner || current.text!==binding.text ||
+        current.replyInstructions!==binding.replyInstructions) return ''
+    // Confirmed facts and habits come from the current, revocable projection.
+    // An edit during the worker read invalidates only that read.
+    const native=profile && snapshot && store.mindVersion(partner)===profile.version ? snapshot : undefined
+    const state=native?.context
+    const tone=profile && profile.emotion && state?.relationship_note
+      ? ['Anima Brain · 当前状态，仅供把握语气，不披露内部字段和分数。',JSON.stringify(state),
+         relationshipGuidance,profile.mood].filter(Boolean).join('\n') : undefined
+    return [current.chat,native?.guidance || localReplyStyle(current.replyInstructions),
+      world(current.lore,input),store.context(partner,input,tone)].filter(Boolean).join('\n')
+  })
   const stream = ctx.on('llm/stream',function(options,next) {
     const id=options.sessionId
     if (!id || options.purpose!==undefined || !hostLlm()?.isAgentLoopRequest(options)) return next()
     const active=inputs.get(id)
     if (!active?.text) return next()
     const input=active.text
-    const first=!active.hostStarted && !mentionsBackground(input) && firstText(options.messages,input)
-    const praise=appreciation(input)
-    const state=recentTask(options.messages,praise)
-    const concern=expectsConcern(input)
-    const casual=first && !concern && (greeting(input) || praise || distress.test(input))
-    const native=active.native
-    const assess=native && valid(id,native) && validReflectionQuote(input,input)
-    const flexible=first && !casual && assess && conversational(input)
-    const social=casual || flexible
-    const spoken=spokenHistory(options.messages,input,active.times)
-    const text=takePersona(id,options.signal,false,social,spoken.pairs)
-    if (!text) return next()
-    const host=()=>{
-      options.signal?.throwIfAborted()
-      if (inputs.get(id)!==active || (social && (!native || !valid(id,native))))
-        throw Error('会话或角色设定已变更。')
-      const persona=social?takePersona(id,options.signal,false,false,spoken.pairs):text
-      if (!persona) throw Error('会话已变更。')
-      // The original loop envelope is frozen. Do not copy the signed marker
-      // or session ID to the nested request. All real tools stay with DSH.
-      active.hostStarted=true
-      const {sessionId: _session, ...request}=options
-      const handover=active.outputDir &&
-        '历史交接和结果不代表新请求，不主动重做或补发。保留必要的正文和说明。用脚本或转换工具制作的成品保存在本轮目录 '+active.outputDir+'/（按需创建），用 present 指定成品；若无法使用 present，每个成品单独写一行 ATTACHMENT: 工作区相对路径。不要列原件、临时文件、参考图或旧文件。'
-      const guidance=active.agent && tools.guidance(active.agent)
-      return this.stream({...request,messages:withoutNotices(request.messages),system:[options.system,persona,state,handover,guidance].filter(Boolean).join('\n')})
-    }
-    if (social) {
-      const reaction=native && assess ? {
-        emotion:native.profile.emotion,
-        valid:()=>inputs.get(id)===active && active.signal===options.signal && valid(id,native),
-        stage(data:Record<string,unknown>) {
-          if (inputs.get(id)!==active || !valid(id,native) || options.signal?.aborted) return
-          // Only the genuine current message can be cited. No relationship
-          // deltas, memory proposals or model-authored cues in a short reply.
-          try {
-            const proposal=propose(data,input,input,native)
-            active.hint=proposal.hint
-            active.request=proposal.request
-          } catch { /* A bad assessment must never replace the spoken answer. */ }
-        },
-      }:undefined
-      const actions=flexible && active.agent?tools.guidance(active.agent,'handoff'):undefined
-      return smallTalk(this,options,text,input,state,reaction,flexible?host:undefined,spoken.history,actions)
-    }
-    return host()
+    const continuing=active.hostStarted?active.messageId:undefined
+    const native=active.native && valid(id,active.native)?active.native:undefined
+    const spoken=spokenHistory(options.messages,input,active.times,native?.context.recent,native?.profile.zone??linked(id)?.zone,Date.now(),continuing)
+    const {pending,text:state}=taskContext(active.agent,options.messages,continuing)
+    const persona=takePersona(id,options.signal,false,{spoken,pending})
+    if (!persona) return next()
+    // Preserve DSH's full tool registry, program mode, skill and attachment
+    // context on every step. Only the signed outer call owns the session.
+    active.hostStarted=true
+    const {sessionId: _session, ...request}=options
+    const handover=active.outputDir &&
+      '历史交接和结果不代表新请求，不主动重做或补发。保留必要的正文和说明。用脚本或转换工具制作的成品保存在本轮目录 '+active.outputDir+'/（按需创建），用 present 指定成品；若无法使用 present，每个成品单独写一行 ATTACHMENT: 工作区相对路径。不要列原件、临时文件、参考图或旧文件。'
+    const guidance=active.agent && tools.guidance(active.agent)
+    const route=active.agent && workRoutes.get(active.agent)
+    const collection=route?.collection && !route.signal.aborted && options.messages.some(m=>
+      m.role==='user' && m.id===active.messageId && m.source?.kind==='user' &&
+      'rpcId' in m.source && m.source.rpcId===route.requestId) ? route.collection : undefined
+    const output=this.stream({...request,messages:currentToolCatalog(spoken.full()),
+      system:[options.system,persona,state,handover,guidance,collection?.prompt()].filter(Boolean).join('\n')})
+    return collection?stickerStream(output,undefined,collection,true):output
   })
   function abandon(active:ActiveInput) {
     void active.pending?.then(turn=>turn && engine?.finish(turn)).catch(()=>{})
@@ -371,15 +377,15 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
         if (active.agent && workRoutes.get(active.agent)?.voice?.transcript) active.delivered=true
       }
       return active
-    }, abandon, id => {
+    }, abandon, (id,_prompt,messageId) => {
       const active=inputs.get(id)
-      if (active) active.admitted=true
+      if (active) { active.admitted=true; active.messageId=messageId }
     })
   tools.add(reflectionTool(engine,valid,agent=>{
     const {session}=agent
     if (!session || session.header?.origin==='subagent') return
     const active=inputs.get(session.id)
-    if (!active) return
+    if (!active || (active.agent && active.agent!==agent)) return
     const binding=linked(session.id)
     if (!binding) return
     const allowed=store.capabilities(binding.id)
@@ -387,5 +393,5 @@ export function registerIdentity(ctx: Context, workspace: Workspace, store: Rost
       return {sid:session.id,active,allowed}
   }))
   const detach=shared?undefined:tools.mount(ctx)
-  return () => { stopped=true; turnPersonas.delete(ctx); detach?.(); stream(); enrich(); observer(); inputs.clear(); section() }
+  return () => { stopped=true; turnPersonas.delete(ctx); deliveryPersonas.delete(ctx); detach?.(); stream(); enrich(); observer(); inputs.clear(); section() }
 }

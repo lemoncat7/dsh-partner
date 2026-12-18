@@ -5,11 +5,12 @@ import type { ChannelConfig, Incoming, QQSticker } from './channel-types.js'
 
 // SnowLuma lists the saved IDs once, then slices to count. It has no offset.
 // The existing QQ catalog parser accepts at most 200 entries in each call.
-const catalogLimit=10_000, pageSize=200
+export const catalogLimit=10_000
+const pageSize=200
 type Row = QQSticker & {nativeId:string}
 type Cache = {valid:()=>boolean;until:number;rows:Promise<Row[]|undefined>}
 
-function catalog(data:unknown,excluded?:string[]) {
+export function stickerCatalog(data:unknown,excluded?:string[]) {
   // Exclude by stable ID before caching. Tags can change or be shared by
   // several different stickers. Counts and offers use the same rows.
   const seen=new Set(excluded), rows:Row[]=[]
@@ -35,8 +36,10 @@ export class QQStickers {
   constructor(private config:ChannelConfig,private connection:OneBotConnection,
       private lease:()=>()=>boolean,private messageId:(value:unknown)=>boolean) {}
 
+  invalidate() { this.cache=undefined }
+
   reset() {
-    this.cache=undefined
+    this.invalidate()
     this.changedAt=Date.now()
   }
 
@@ -51,7 +54,7 @@ export class QQStickers {
     // Share a bounded read across concurrent turns, never one caller's signal.
     const rows=this.connection.call('fetch_custom_face_detail',{count:catalogLimit},AbortSignal.timeout(2000),()=>{
       if (!valid()) throw Error('QQ 收藏表情授权已变化。')
-    }).then(data=>catalog(data,this.config.excludedStickerIds)).catch(()=>{
+    }).then(data=>stickerCatalog(data,this.config.excludedStickerIds)).catch(()=>{
       if (this.cache?.rows===rows) this.cache.until=Date.now()+15_000
       return undefined
     })

@@ -91,15 +91,9 @@ test('DSH durable loop supplies the first owner turn privately and does not repl
     async *stream(options){
       requests.push(options)
       if(requests.length===1) {
-        const call={type:'tool-call',name:'companions_use_dsh',id:'route',arguments:'{}'}
-        yield {type:'block-start',index:0,blockType:'tool-call'}
-        yield {type:'block-end',index:0,block:call}
-        yield {type:'finish',reason:{kind:'tool-calls'}}
-        return
-      }
-      if(requests.length===2) {
-        const call={type:'tool-call',name:'companions_reflect',id:'reflect',
-          arguments:JSON.stringify({quote:'纸船在哪里',intent:'answer',cue:'纸船'})}
+        const call={type:'tool-call',name:'companions',id:'reflect',
+          arguments:JSON.stringify({action:'call',tool:'reflect',
+            arguments:{quote:'纸船在哪里',intent:'answer',mood:'curious',intensity:1,disclosure:0}})}
         yield {type:'block-start',index:0,blockType:'tool-call'}
         yield {type:'tool-call-delta',index:0,id:call.id,name:call.name,argumentsDelta:call.arguments}
         yield {type:'block-end',index:0,block:call}
@@ -128,32 +122,37 @@ test('DSH durable loop supplies the first owner turn privately and does not repl
     return requests.at(-1)
   }
   const second=await ask('纸船在哪里')
-  const [chat,first]=requests
-  assert.deepEqual(chat.tools.map(t=>t.name),['companions_reply','companions_use_dsh'])
-  assert.match(chat.system,/私密的人物设定/)
-  assert.match(chat.system,/私密的角色背景/)
-  assert.match(chat.system,/仅在本人渠道出现的内容/)
-  assert.match(chat.system,/仅供本轮的记忆/)
+  const [first]=requests
+  assert.equal(requests.length,2)
   assert.equal(first.messages.find(m=>m.source?.kind==='user').content[0].text,'纸船在哪里')
-  assert.doesNotMatch(JSON.stringify(first),/companions_use_dsh/)
-  const reflected=req=>req.tools?.some(t=>t.name==='companions_reflect')??false
+  assert.doesNotMatch(JSON.stringify(first),/companions_use_dsh|companions_reflect/)
+  const offered=req=>(req.tools??[]).map(t=>t.name).filter(n=>n==='companions'||n.startsWith('companions_'))
   assert.match(first.system,/私密的人物设定/)
   assert.match(first.system,/私密的角色背景/)
   assert.match(first.system,/仅在本人渠道出现的内容/)
   assert.match(first.system,/仅供本轮的记忆/)
-  assert.match(first.system,/companions_reflect/)
-  assert.doesNotMatch(second.system,/companions_reflect/)
+  assert.equal(first.system.split('tool=reflect').length-1,1)
+  assert.doesNotMatch(second.system,/tool=reflect/)
+  const projection=req=>JSON.parse(req.system.split('Anima Brain · ')[1].split('\n')[1])
+  assert.equal(projection(first).response,undefined)
+  assert.deepEqual(projection(second).response,{mood:'curious',intent:'answer'})
   assert.match(second.system,/私密的人物设定/)
   assert.match(second.system,/仅供本轮的记忆/)
   assert.deepEqual(prepared,['纸船在哪里'])
   assert.equal(finished.length,1)
   assert.equal(finished[0]?.reply,'你也好')
-  const result=agent.session.snapshotEvents().find(e=>e.type==='tool/result')
-  assert.ok(result && !result.data.message.isError)
-  assert.equal(reflected(first),true)
+  assert.equal(finished[0].attunement.intent,'answer')
+  assert.equal(finished[0].appraisal.emotion,'curious')
+  const results=agent.session.snapshotEvents().filter(e=>e.type==='tool/result')
+  assert.equal(results.length,1)
+  const result=results[0].data.message
+  assert.ok(!result.isError)
+  assert.equal(result.toolCallId,'reflect')
+  assert.deepEqual(result.content,[block('已暂存，将在本轮回复完成后提交。')])
+  assert.deepEqual(offered(first),['companions'])
   assert.equal(window().history.at(-1).prompt,'纸船在哪里')
   const foreign=await ask('纸船在哪里',guest)
-  assert.equal(reflected(foreign),false)
+  assert.deepEqual(offered(foreign),[])
   assert.doesNotMatch(JSON.stringify(foreign),/私密的|仅在本人渠道|仅供本轮/)
   assert.deepEqual(prepared,['纸船在哪里'])
   assert.equal(window().history.length,2)
@@ -161,6 +160,7 @@ test('DSH durable loop supplies the first owner turn privately and does not repl
   store.privateWindows({op:'clear',id,channel:'qq',version:clear.version})
   const again=await ask('再来一轮')
   assert.match(again.system,/私密的人物设定/)
+  assert.equal(projection(again).response,undefined)
   assert.doesNotMatch(again.system,/私密的角色背景|仅在本人渠道/)
   const complete=ctx.systemPrompt.section({name:'exclusive',text:'host only',order:0,complete:true})
   const exclusive=await ask('主机专用')
@@ -168,8 +168,8 @@ test('DSH durable loop supplies the first owner turn privately and does not repl
   assert.equal(exclusive.system,undefined)
   assert.deepEqual(window().history.map(row=>row.prompt),['再来一轮'])
   assert.deepEqual(prepared,['纸船在哪里','再来一轮'])
-  assert.equal(requests.length,6)
+  assert.equal(requests.length,5)
   assert.equal(observed.length,5)
   assert.doesNotMatch(JSON.stringify([agent.session.snapshotEvents(),observed]),/私密的|仅在本人渠道|仅供本轮|companions_use_dsh|companions_reply/)
-  assert.equal(ctx.tools.get('companions_reflect',agent),undefined)
+  assert.equal(ctx.tools.get('companions',agent),undefined)
 })

@@ -7,21 +7,23 @@ import type { TurnFiles } from './turn-files.js'
 import { hostLlm } from './host-llm.js'
 import { confirmation } from './model-stream.js'
 import { atIdle, observeReply } from './native-direct.js'
+import { taskFailure, taskSummary } from './task-state.js'
 import { fileKind, taskReply, type TaskVoice } from './task-reply.js'
 
 // The persisted trigger contains no user request, instructions, persona or
 // filenames. Only the exact live claim can resolve it to the worker result.
 export function foregroundDelivery(ctx:Context,agent:Agent,origin:string,voice:TaskVoice,
     outcome:BackgroundResult,outputs:TurnFiles,signal:AbortSignal,guard:()=>void,
-    updates?:(messages:GenerateOptions['messages'])=>string[]) {
+    project:(messages:GenerateOptions['messages'],signal:AbortSignal)=>Promise<Pick<TaskVoice,'persona'|'zone'|'followups'>>) {
   return atIdle(agent,signal,guard,async aborted=>{
     const sdk=hostLlm()
     if (!sdk) throw Error('无法使用 DSH 原会话。')
     const result=outcome.files.length && (await outputs.verified(outcome.files)).length!==outcome.files.length
-      ?{ok:false,text:'附件已经变化，没能核实原件。',files:[]}:outcome
+      ?taskFailure('执行未完成','附件已经变化，没能核实原件。')
+      :outcome.ok?outcome:taskFailure('执行未完成',outcome.text)
     guard()
     const files=voice.target==='group'?[]:result.files
-    const summary=!result.ok?'任务未完成':files.length?'已备好 '+files.length+' 份'+fileKind(files):'任务已返回结果'
+    const summary=taskSummary(result.ok,files.length,fileKind(files))
     const trigger=sdk.createUserMessage({
       source:{kind:'plugin:@lemoncat7/dsh-companions',form:'notice',summary,taskOrigin:origin},
       content:[{type:'text',text:summary}],
@@ -42,8 +44,12 @@ export function foregroundDelivery(ctx:Context,agent:Agent,origin:string,voice:T
       // Use this foreground step's provider. Filter the full model answer
       // before publishing it to either DSH or the original channel.
       let usage:TokenUsage|undefined
-      composed??=taskReply({...voice,llm:this,selection,followups:updates?.(options.messages)??[],
-        onUsage:value=>{usage=value}},active,result).then(async text=>{
+      composed??=project(options.messages,active).then(current=>{
+        active.throwIfAborted()
+        guard()
+        if (watch.active()!==trigger.id) throw Error('交付回合已变更。')
+        return taskReply({...voice,...current,llm:this,selection,onUsage:value=>{usage=value}},active,result)
+      }).then(async text=>{
         if (files.length && (await outputs.verified(files)).length!==files.length) throw Error('附件已变更。')
         active.throwIfAborted()
         guard()
@@ -63,7 +69,8 @@ export function foregroundDelivery(ctx:Context,agent:Agent,origin:string,voice:T
       if (files.length) agent.session.append('deliverables/presented',{
         turn:completed.turn,callId:('companions-background:'+trigger.id) as ToolCallId,files:files.map(path=>({path})),
       })
-      return {reply:completed.reply,...(voice.target==='wechat' && files.length && {files})}
+      const direct=voice.target==='wechat' || voice.target==='qq'
+      return {reply:completed.reply,...(direct && files.length && {files})}
     } finally {
       block()
       off()

@@ -21,6 +21,7 @@ export interface ChannelConfig {
   allGroups?: string[]
   facesEnabled?: boolean
   groupStickersEnabled?: boolean
+  collectStickers?: boolean
   // Server-side exclusions for this binding, using qqCustomCatalog hashes.
   excludedStickerIds?: string[]
   replyVoiceEnabled?: boolean
@@ -46,7 +47,7 @@ export interface IncomingMedia {
   receive:(signal:AbortSignal, guard:()=>void)=>Promise<PartnerInboundAttachment[]>
 }
 export type InboundBlock=Extract<ContentBlock,{type:'image'|'file'}>
-export type InboundBatch={inbound?:PartnerInboundAttachment[]}
+export type InboundBatch={inbound?:PartnerInboundAttachment[];collection?:import('./qq-collect.js').StickerChoice}
 export interface Incoming {
   id: string
   senderId: string
@@ -62,7 +63,7 @@ export interface Incoming {
   // Captured at arrival. A later archive must not wake from an old queue.
   archivedGroup?: string
   wakeOnly?: true
-  attention?: Attention & {valid:()=>boolean;decision?:Promise<AttentionDecision>}
+  attention?: Attention & {reference?:IncomingMedia;valid:()=>boolean;decision?:Promise<AttentionDecision>}
   follow?: FollowContext
   context?: string
 }
@@ -88,8 +89,8 @@ export type NativeDirect=(input:InboundBatch & {
   voice?:VoiceTurn|undefined
   guard:()=>void;status:(message:string)=>void
 })=>Promise<NativeResult>
-export type AttentionDecision='skip'|'gray'|'reply'|'fallback'|'name'|'check-name'|'continuation'
-type Cue='mention'|'reply'|'name'|'ambient'|'check-name'|'continuation'
+export type AttentionDecision='skip'|'gray'|'reply'|'fallback'|'name'|'check-name'|'continuation'|'supplement'
+type Cue='mention'|'reply'|'name'|'ambient'|'check-name'|'continuation'|'supplement'
 export interface Attention {
   context:string[];reason:string;mood?:string;addressed:boolean;trigger?:Cue
   peer?:string
@@ -98,11 +99,13 @@ export interface Attention {
   // actor is the author of a member line or the recipient of our reply.
   // replyTo is an index in context (0 is reserved for the speaker heading).
   timeline?:{at:number;kind:'member'|'self';actor?:string;target?:Recipient;continuation?:true;
-    replyTo?:number;quoted?:true;skipped?:number}[]
+    replyTo?:number;quoted?:true;attachmentSource?:true;skipped?:number;afterArrival?:true}[]
 }
 export type Recipient='mention'|'self'|'other'|'unknown'|'name'
 // Only the in-memory listener receives protocol identifiers.
-export type QQAddress={target?:string;quoted?:boolean;quotedSelf?:true;messageId?:string;quotedId?:string}
+export type QQAddress={target?:string;quoted?:boolean;quotedSelf?:true;messageId?:string;quotedId?:string
+  media?:{hint:string;only:boolean;reference:IncomingMedia}
+}
 export type Attend=(group:string,text:string,sender:string,recipient?:Recipient,sentAt?:number,address?:QQAddress)=>Incoming['attention']
 export interface QQOrigin {
   member?:true
@@ -121,7 +124,7 @@ export interface QQGroupRecovery {
 }
 export interface QQExchange extends QQOrigin {reply:string}
 export type NativeGroup=(input:InboundBatch & {
-  origin:QQOrigin;digest:string;input:ReplyInput;signal:AbortSignal;prepared?:string
+  origin:QQOrigin;digest:string;input:ReplyInput;signal:AbortSignal
   voice?:VoiceTurn|undefined
   guard:()=>void;status:(message:string)=>void
 })=>Promise<NativeResult>
@@ -155,6 +158,7 @@ export interface Transport {
   close(): void
 }
 export interface ReplyInput {
+  collection?:import('./qq-collect.js').StickerChoice
   attachments?:InboundBlock[]
   mediaFailed?:boolean
   trial?:true

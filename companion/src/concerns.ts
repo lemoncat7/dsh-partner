@@ -6,7 +6,7 @@ import type { qqSources } from './activity-qq.js'
 import { httpError } from './http.js'
 import { canStoreExchange } from './memory.js'
 
-export type Access={rolePaused:boolean; memory:boolean; qq:ReturnType<typeof qqSources>}
+export type Access={rolePaused:boolean; memory:boolean; bili?:string[]; qq:ReturnType<typeof qqSources>}
 export const watchSources={topic:'本人提及',github:'GitHub 正式版',issues:'GitHub Issue 和 PR',npm:'npm 下载量',notice:'群公告',qzone:'空间动态',file:'专属文件'}
 export type Watch = {
   id:string; kind:keyof typeof watchSources; subject:string; paused:boolean; since:number

@@ -5,7 +5,7 @@ import type { QQFollowups, QQListener } from '../channel-follow.js'
 import { qqFaceLabel } from '../qq-faces.js'
 import { qqIdText } from '../qq-scope.js'
 import { plain, type ArchivedGroup } from './protocol.js'
-import { groupUpload, incomingPart, mediaHint, offerMedia, uploadId, type QQMediaPart } from './qq-media.js'
+import { groupUpload, incomingPart, mediaHint, offerMedia, referenceMedia, uploadId, type QQMediaPart } from './qq-media.js'
 
 export function qqId(value:unknown) {
   const id=qqIdText(value)
@@ -16,7 +16,7 @@ export function qqMessageId(value: unknown) {
     (typeof value === 'string' && /^-?[1-9]\d{0,18}$/.test(value))
 }
 
-const attentionPriority={fallback:1,gray:2,reply:3,'check-name':4,continuation:5,skip:0,name:0}
+const attentionPriority={fallback:1,gray:2,reply:3,'check-name':4,continuation:5,skip:0,name:0,supplement:0}
 
 // Settle local scores before the OneBot membership lookup or send permits.
 // A skipped line can still wake an archived DSH session, without a reply.
@@ -50,6 +50,10 @@ export async function settleAttention(messages:Incoming[]) {
       delete m.attention
       delete m.media
       m.wakeOnly=true
+    } else if(route==='supplement'){
+      // A possible addition to a pending question is not a fresh mention.
+      m.attention.addressed=false
+      m.attention.trigger=route
     } else if(route==='name' || route==='check-name' || route==='continuation'){
       // A continuation is anchored to an actual reply to this sender in
       // this room. Admit it like a quote, even in a busy polling batch.
@@ -128,7 +132,11 @@ export function qqEvent(raw: any, account: string, config: ChannelConfig, since:
   }
   const hints=mediaHint(media)
   if (hints===undefined) return
-  const text = plain(body) || (body.length<=16_000 && /^[ \r\n\t]*$/.test(body) && hints)
+  // QQ can include the original author's @ next to a real @ of this
+  // companion. Only a verified reply can disambiguate that pair.
+  if (author && author!==account && mentions.size===2 && mentions.has(account)) mentions.delete(author)
+  const emptyQuote=track && author && mentions.has(account) && !hints && !body.trim()
+  const text = plain(body) || (body.length<=16_000 && /^[ \r\n\t]*$/.test(body) && (hints || (emptyQuote?'[引用消息]':'')))
   if (!text || /\[CQ:/i.test(text)) return
   const attachments=media.length?{media:offerMedia(media,connection!,config,account,sender,groupId,mediaLease!)}:{}
   // Some adapters assign each bot a different message_id for one group
@@ -154,17 +162,22 @@ export function qqEvent(raw: any, account: string, config: ChannelConfig, since:
       return {...message,mentions:Object.freeze([...mentions])}
     }
     if (track) {
-      const to=mentions.has(account)?'mention':mentions.size?'other':recipient
+      // Quoting one's own upload doesn't address a different participant.
+      // With no @ the same name/BGE decision applies as for an ordinary post.
+      const to=mentions.has(account)?'mention':mentions.size?'other':author===sender?undefined:recipient
       const [mention]=mentions
       // A direct @ decides routing. If another person was quoted alongside
       // it, retain that context without turning the quote into an invitation.
       const target=mention && mention!==account ? mention : author!==account ? author : undefined
       const quote=!mention || mention===account || author===mention ? quotedId : undefined
+      const reference=attachments.media && (upload ? attachments.media :
+        referenceMedia(media,connection!,config,account,sender,groupId,mediaLease!,String(raw.message_id),raw.time))
       const attention=attend(groupId,text,sender,to,sentAt,{
+        ...(reference && {media:{hint:hints,only:!body.trim(),reference}}),
         ...(!upload && {messageId:String(raw.message_id)}),...(target && {target}),
         ...(quote && {quoted:true,quotedId:quote,...(author===account && {quotedSelf:true as const})}),
       })
-      if(to==='other'||to==='unknown')return
+      if(to==='other'||to==='unknown'||(emptyQuote && !attention?.reference))return
       if(attention)return attention.addressed?{...message,attention}:passive({...message,attention})
       if(!member && to==='mention')return message
       return passive()

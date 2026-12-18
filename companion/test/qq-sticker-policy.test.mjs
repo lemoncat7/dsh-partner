@@ -65,3 +65,19 @@ test('QQ group sticker grants cannot transfer to another owner, endpoint or bot'
     assert.throws(()=>rebind({...grants,groupStickersEnabled:true}),/重新授权/)
   }
 })
+
+test('one collection preference, independent of sending, is cleared on grant or owner change',()=>{
+  const enabledActions=['fetch_custom_face_detail','add_custom_face','modify_custom_face']
+  const change={...body,...grants,enabledActions,collectStickers:true,groupStickersEnabled:false}
+  const next=updateQQRules(prior,change)
+  assert.equal(next.collectStickers,true)
+  assert.equal(next.groupStickersEnabled,false)
+  assert.equal(updateQQRules(next,body).collectStickers,true)
+  assert.equal(qqRules({...body,senderId:'800002'},baseUrl,accountId,next).collectStickers,undefined)
+  for(const op of enabledActions){
+    const reduced=enabledActions.filter(id=>id!==op)
+    assert.throws(()=>updateQQRules(prior,{...change,enabledActions:reduced}),/授权/)
+    assert.equal(updateQQRules(next,{...body,...grants,enabledActions:reduced}).collectStickers,false)
+  }
+  assert.throws(()=>updateQQRules(next,{...body,collectStickers:'yes'}),/开关/)
+})

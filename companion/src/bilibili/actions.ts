@@ -10,7 +10,7 @@ type Fields=Record<string,unknown>
 const media=new Set(['upload_health','upload_status','upload_draft','publish_video','image_dynamic'])
 const jobId=/^[a-f0-9]{32}$/
 
-function parameters(op:BiliAction,raw:Fields) {
+export function biliParameters(op:BiliAction,raw:Fields) {
   const p=structuredClone(raw)
   validateActionParams(op.schema,p,'B 站')
   for (const key of ['job_id','draft_id']) if (p[key]!==undefined && !jobId.test(String(p[key]))) throw Error('媒体任务编号无效。')
@@ -51,6 +51,22 @@ async function localMedia(workspace:string,c:Binding,p:Fields) {
   return root
 }
 
+// Discovery rows have complementary fields, with highlighted search
+// titles and avatar URLs on the popular feed. Keep every row and its IDs
+// for follow-up actions, without copying HTML into a reply.
+function discovery(data:unknown) {
+  const rows=(data as {videos?:Record<string,unknown>[]} | undefined)?.videos
+  if (!Array.isArray(rows)) throw Error('B 站未返回视频列表。')
+  return {videos:rows.map(row=>{
+    const item=Object.fromEntries(Object.entries(row).filter(([,v])=>v!=null && v!==''))
+    if (typeof item.title==='string') item.title=item.title.replace(/<\/?em(?: class=["']keyword["'])?>/gi,'')
+    if (item.owner && typeof item.owner==='object') {
+      item.owner=Object.fromEntries(Object.entries(item.owner).filter(([key])=>key==='name' || key==='mid'))
+    }
+    if (item.description===item.desc) delete item.description
+    return item
+  })}
+}
 function bounded(value:unknown,depth=0):unknown {
   if (depth>8) return null
   if (typeof value==='string') return value.slice(0,12000)
@@ -71,7 +87,7 @@ export async function callBilibili(runtime:Runtime,c:Binding,operation:string,ra
   const op=BILI_ACTION_MAP.get(operation)
   if (!op || !c.enabled || !c.enabledActions.includes(operation) || (op.login && (!c.accountId || !c.privateActions)))
     throw Error('B 站操作未授权。')
-  const p=parameters(op,raw)
+  const p=biliParameters(op,raw)
   const cwd=operation==='image_dynamic' || operation==='upload_draft'?await localMedia(workspace,c,p):undefined
   guard()
   let receipt=''
@@ -96,7 +112,7 @@ export async function callBilibili(runtime:Runtime,c:Binding,operation:string,ra
       store.failedUpload(c,String(p.job_id))
     const safe=bounded(result)
     if (JSON.stringify(safe).length>500_000) throw Error('B 站返回内容过大，请缩小查询范围。')
-    return safe
+    return operation==='hot' || operation==='search'?discovery(safe):safe
   } catch (error) {
     const e=error as {notSubmitted?:boolean;loginRequired?:boolean}
     if (!lifetime.aborted) {

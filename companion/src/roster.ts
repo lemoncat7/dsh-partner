@@ -12,9 +12,10 @@ import { whenAwake } from './life.js'
 import { Minds, type BrainResult, type Reflection } from './mind.js'
 import type { ObservedTurn } from './turn-observer.js'
 import { identityFields, roleDescription, type Lore } from './identity.js'
+import { replyInstructions } from './reply-style.js'
 import { ChannelStore, type Connection } from './channel-store.js'
 import { TtsStore } from './tts/store.js'
-import { BilibiliStore } from './bilibili/store.js'
+import { BilibiliStore, idleActions } from './bilibili/store.js'
 import { PrivateContinuity } from './private-continuity.js'
 import { Rooms } from './rooms.js'
 import type { CareLetter } from './life.js'
@@ -22,7 +23,7 @@ import { groupCheck } from './memory.js'
 import { ownerAudience, type OwnerBinding, type ChannelDelivery } from './account-memory.js'
 import { isPartnerId, isUpload, maxImageBytes, type Entry, type Preferences, type Snapshot } from './shared-state.js'
 
-type Binding = { zone:string; id: string; name:string; text: string; chat: string; hasRelationship:boolean; lore: Lore[] }
+type Binding = { zone:string; id: string; name:string; text: string; chat: string; replyInstructions: string|undefined; lore: Lore[] }
 type Fields = Record<string, unknown>
 interface Row {
   entry: string
@@ -209,6 +210,7 @@ export class Roster {
     this.activities = new Activities(this.db,id=>({
       rolePaused:this.profileFor(id)?.identity.enabled===false,
       memory:this.capabilities(id).memory,
+      bili:idleActions(this.bilibili.get(id)),
       qq:this.sources.get(id)??qqSources(undefined),
     }),id=>this.notificationOptions?.(id)??[])
     const shared = new WeakMap<object,ReturnType<Minds['roomNotes']> & { mind:number; persona:string }>()
@@ -251,7 +253,7 @@ export class Roster {
       const profile = storedIdentity(String(row.prefs))
       result.set(session, result.has(session) ? null :
         { id: entry.id, name: entry.name, text: roleDescription(entry, profile), chat:roleDescription(entry,profile,false),
-          hasRelationship:!!profile?.initialRelation, lore: profile?.lore ?? [] })
+          replyInstructions:replyInstructions(profile),lore: profile?.lore ?? [] })
     }
     return result
   }
@@ -262,9 +264,9 @@ export class Roster {
   private activityContext(id:string,input:string,now:number) {
     return this.minds.capabilities(id).memory?this.activities.context(id,input,this.minds.zone(id),now,this.minds.automatic(id)):''
   }
-  context(id:string,input:string) {
+  context(id:string,input:string,brainTone?:string) {
     const now=Date.now()
-    return [this.minds.context(id,input,now),this.activityContext(id,input,now)].filter(Boolean).join('\n')
+    return [this.minds.context(id,input,now,brainTone),this.activityContext(id,input,now)].filter(Boolean).join('\n')
   }
   brainProfile(id:string,input='') {
     const now=Date.now()

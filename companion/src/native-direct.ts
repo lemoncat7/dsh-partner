@@ -18,11 +18,12 @@ type Request=Pick<Parameters<NativeDirect>[0],'text'|'signal'|'guard'|'status'|'
   digest:string
   partner?:string
   verifiedGroupOwner?:true
+  groupPrompt?:string
   allowSilence?:boolean
   publicPersona?:string
   qqStyle?:string
   // The group model projection can only read the matching, admitted input.
-  bind?:(match:()=>string|undefined,route:WorkRoute|undefined,media:Pick<ReplyInput,'attachments'|'mediaFailed'>)=>()=>void
+  bind?:(match:()=>string|undefined,route:WorkRoute|undefined,media:Pick<ReplyInput,'attachments'|'mediaFailed'>,text:string)=>()=>void
 }
 type Open=(id:string,source:string)=>Promise<{session:SessionId}>
 
@@ -80,9 +81,13 @@ export async function runNativeTurn(ctx:Context,session:SessionId,input:Request)
       partner:input.partner,group:input.channel==='qq-group',requestId,signal,guard,
       outputs:new TurnFiles(agent.session.header?.cwd,input.partner),
       ...(media.attachments.length && {attachments:media.attachments}),
+      ...(input.channel==='qq-group' && input.groupPrompt && {groupPrompt:input.groupPrompt}),
       ...(input.channel==='qq-group' && input.verifiedGroupOwner && {verifiedGroupOwner:true}),
       ...(input.voice && {voice:input.voice}),
-      ...(input.channel==='qq' && input.qqStyle && {qqStyle:input.qqStyle}),
+      ...(input.channel==='qq' && media.projection.collection && {collection:media.projection.collection}),
+      ...(input.channel==='qq' && {qqStyle:[input.qqStyle,
+        '当前是 QQ 私聊。本轮工具生成并核实的图片会随回复发送，其他文件保留在 DSH。当前能力看工具和渠道说明，送达以回执为准。'
+      ].filter(Boolean).join('\n')}),
       ...(input.publicPersona && {publicPersona:input.publicPersona}),
     }:undefined
     if (route) workRoutes.set(agent,route)
@@ -213,7 +218,7 @@ async function submit(ctx:Context,agent:Agent,input:Request,requestId:SessionReq
   })
   let unbind:(()=>void)|undefined
   try {
-    unbind=input.bind?.(watch.active,route,media.projection)
+    unbind=input.bind?.(watch.active,route,media.projection,text)
     const result=await ctx.sessionController.prompt({sessionId:agent.session.id,requestId,
       mode:'queue',content:[{type:'text',text},...media.parts]},signal)
     if(!result.accepted)throw Error('会话未接收来信')
@@ -232,9 +237,9 @@ async function submit(ctx:Context,agent:Agent,input:Request,requestId:SessionReq
     if((!reply && !files.length && !input.allowSilence) || /\[CQ:|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\p{Bidi_Control}]/iu.test(reply))
       throw Error('未取得本轮的独立文字答复')
     // DSH already owns the final words. Strip verified local links and
-    // transport markers for WeChat instead of generating a second answer.
+    // transport markers for private channels without another model call.
     let textReply=reply
-    if (input.channel==='wechat') {
+    if (input.channel==='wechat' || input.channel==='qq') {
       if (files.length && !route?.resend) {
         const text=deliveryText(agent.session.header?.cwd??'',reply,files,true)
         textReply=directAttachmentText(text,files)

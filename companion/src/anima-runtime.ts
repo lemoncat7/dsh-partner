@@ -6,6 +6,7 @@ import { childEnv, ensureEnvironment, pythonPath, script, type Environment } fro
 import { promisify } from 'node:util'
 import { createInterface } from 'node:readline'
 import { httpError } from './http.js'
+import type { styleValue } from './memory.js'
 
 const run = promisify(execFile)
 const commit = /^[0-9a-f]{40}$/
@@ -172,6 +173,13 @@ export class AnimaRuntime {
       return await this.pipe.send(data)
     } finally { this.running-- }
   }
+  async trialGuidance(replyInstructions?:string) {
+    if (!replyInstructions) return this.publicGuidance()
+    if (!this.enabled) return ''
+    // A draft is private to one preview. Never put it in the public cache.
+    const answer=await this.request({op:'trial-guidance',replyInstructions}).catch(()=>undefined)
+    return answer?.ok && typeof answer.guidance==='string' ? answer.guidance : ''
+  }
   publicGuidance():Promise<string> {
     if (!this.enabled || !this.active) return Promise.resolve('')
     const {commit} = this.active
@@ -218,9 +226,15 @@ export class AnimaRuntime {
       throw error
     }
   }
-  async journal(id:string, data:Message & {op:'days'|'record'|'recall'|'history'|'sources'|'save'|'invalidate'}) {
+  async journal(id:string, data:Message & {op:'days'|'record'|'recall'|'idle-context'|'history'|'sources'|'save'|'invalidate'}) {
     if (this.retired.has(id)) throw httpError(409,'这位伙伴已被移除。')
     return this.send(id,data)
+  }
+  async deliveryContext(id:string,replyInstructions?:string) {
+    if (this.retired.has(id)) return
+    const {context,guidance}=await this.send(id,{op:'delivery-context',now:Date.now(),replyInstructions})
+    if (!this.enabled || this.retired.has(id) || typeof guidance!=='string' || !context || typeof context!=='object') return
+    return {guidance,context:context as BrainContext}
   }
   async prepare(id:string, data:Message) {
     if (this.retired.has(id)) throw Error('Partner removed')
@@ -230,7 +244,9 @@ export class AnimaRuntime {
     if (typeof result.turn!=='string' || !result.context || typeof result.context!=='object' ||
         typeof result.guidance!=='string') throw Error('Invalid Anima Brain result')
     this.turns.set(result.turn,id)
-    return {id,turn:result.turn,context:result.context as BrainContext,guidance:result.guidance}
+    const {lastMainAt}=result
+    return {id,turn:result.turn,context:result.context as BrainContext,guidance:result.guidance,
+      ...(data.policy==='automatic' && typeof lastMainAt==='number' && Number.isSafeInteger(lastMainAt) && lastMainAt>0 && {lastMainAt})}
   }
   async finish({id,turn}:Prepared, data?:Message) {
     if (!this.turns.delete(turn)) return
@@ -275,14 +291,16 @@ export class AnimaRuntime {
   close() { this.closed = true; this.resetWorker(); this.turns.clear() }
 }
 export type BrainContext = {
+  relationship_note?:string
+  recent?:unknown[]
   current_date?:string
   current_facts?: Array<{id:string; key:string; revision:number; text:string; category:string}>
   reaction_feedback?: 'boundary' | 'rejected_strategy' | 'correction' | 'acceptance'
-  response_style?: string[]
+  response_style?: ReturnType<typeof styleValue>[]
 }
 export type Assessment = {
   attuned:boolean
   appraisal:'disabled'|'missing'|'neutral'|'applied'
   replayed:boolean
 }
-export type Prepared = {id:string;turn:string;context:BrainContext;guidance?:string}
+export type Prepared = {id:string;turn:string;context:BrainContext;guidance?:string;lastMainAt?:number}
